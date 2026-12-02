@@ -12,11 +12,12 @@ from support import Server, info
 
 BINARY = ROOT / 'bin/eski'
 WORKERS = 2
+COMPUTE_THREADS = 0
 
 
 class HfeWorkers(unittest.TestCase):
     def setUp(self):
-        self.server = Server(BINARY, workers=0, arguments=('--keyspace-threads', str(WORKERS)), queue_ping=WORKERS > 0)
+        self.server = Server(BINARY, workers=COMPUTE_THREADS, arguments=('--keyspace-threads', str(WORKERS)), queue_ping=WORKERS > 0)
         self.addCleanup(self.server.close)
         self.server.start()
         self.client = self.server.client()
@@ -99,12 +100,14 @@ class HfeWorkers(unittest.TestCase):
 
 
 def main():
-    global BINARY, WORKERS
+    global BINARY, WORKERS, COMPUTE_THREADS
     parser = argparse.ArgumentParser(description='Private worker hash-field expiry ownership and RESP framing regressions.')
     parser.add_argument('--server', type=Path, default=BINARY)
     parser.add_argument('--keyspace-threads', type=int, choices=(0, 2), default=2)
+    parser.add_argument('--compute-threads', type=int, default=0)
     args = parser.parse_args()
     BINARY, WORKERS = args.server.resolve(), args.keyspace_threads
+    COMPUTE_THREADS = args.compute_threads
     signal.alarm(120)
     return 0 if unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(HfeWorkers)).wasSuccessful() else 1
 

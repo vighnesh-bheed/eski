@@ -1,5 +1,6 @@
 package main
 
+import "base:runtime"
 import zt "zsettype"
 import st "settype"
 import ht "hashtype"
@@ -35,7 +36,7 @@ zset_object_move :: proc "contextless" (obj: rawptr, from: ^Db, to: ^Db) -> int 
 		return 0
 	}
 	zt.maintenance_bind(z, to.zctx)
-	return z.acct
+	return z.chg if labels_on else z.acct
 }
 
 zset_object_acct :: proc "contextless" (obj: rawptr) -> int {
@@ -56,7 +57,13 @@ zset_obj_encoding :: proc "contextless" (z: zt.Zset) -> Obj_Encoding {
 zset_sync :: proc "contextless" (db: ^Db, z: zt.Zset) {
 	zt.maintenance_bind(z, db.zctx)
 	n := zt.memory_usage(z)
-	object_account(db, n - z.acct)
+	if labels_on {
+		c := zt.charge(z)
+		object_charged(db, n - z.acct, c - z.chg)
+		z.chg = c
+	} else {
+		object_account(db, n - z.acct)
+	}
 	z.acct = n
 }
 
@@ -86,17 +93,17 @@ zset_lookup :: proc(key: []u8, read: bool) -> (e: ^Entry, z: zt.Zset, wrong: boo
 
 zset_attach_new :: proc(key: []u8, z: zt.Zset) -> ^Entry {
 	e, _ := db_upsert(key)
-	zt.maintenance_bind(z, e.db.zctx)
 	z.acct = zt.memory_usage(z)
 	entry_object_attach(e, z, .Zset, zset_obj_encoding(z), z.acct)
+	zt.maintenance_bind(z, e.db.zctx)
 	return e
 }
 
 zset_store :: proc(db: ^Db, key: []u8, z: zt.Zset) {
 	e, _ := db_upsert_in(db, key)
-	zt.maintenance_bind(z, db.zctx)
 	z.acct = zt.memory_usage(z)
 	entry_object_attach(e, z, .Zset, zset_obj_encoding(z), z.acct)
+	zt.maintenance_bind(z, db.zctx)
 	entry_set_expire(e, 0)
 }
 
@@ -931,9 +938,9 @@ zset_copy_dup :: proc(src: ^Entry) -> (obj: rawptr, extra: u64, ok: bool) {
 
 zset_copy_attach :: proc(dst: ^Entry, key: []u8, obj: rawptr, extra: u64) {
 	z := cast(zt.Zset)obj
-	zt.maintenance_bind(z, dst.db.zctx)
 	z.acct = zt.memory_usage(z)
 	entry_object_attach(dst, z, .Zset, zset_obj_encoding(z), z.acct)
+	zt.maintenance_bind(z, dst.db.zctx)
 	block_signal_key(dst.db, key, .Zset)
 }
 
@@ -970,10 +977,10 @@ zset_resize_tick :: proc "contextless" () {
 	scans, moves, grants := 4096, 256, 64
 	empty, visits := 0, 0
 	finished := false
-	for grants > 0 && empty < len(dbs) && visits < 128 && !finished {
+	for grants > 0 && empty < len(db_parts) && visits < 128 && !finished {
 		visits += 1
-		d := &dbs[zset_resize_db_next]
-		zset_resize_db_next = (zset_resize_db_next + 1) % len(dbs)
+		d := db_parts[zset_resize_db_next]
+		zset_resize_db_next = (zset_resize_db_next + 1) % len(db_parts)
 		if d.zctx.resize_head == nil {
 			empty += 1
 			continue
@@ -993,6 +1000,10 @@ zset_resize_tick :: proc "contextless" () {
 				break
 			}
 		}
+	}
+	if owners_on && len(owner_active[.Zset_Resize]) > 0 && now_ns() < deadline {
+		context = runtime.default_context()
+		owner_resize_tick(.Zset_Resize, deadline)
 	}
 	zt.maintenance_release(deadline_ns = now_ns() + 50_000)
 }

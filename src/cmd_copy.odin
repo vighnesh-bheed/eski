@@ -25,13 +25,26 @@ cmd_copy :: proc(c: ^Conn, argv: [][]u8) {
 		reply_int(c, 0)
 		return
 	}
-	if db_find_in(target, destination) != nil {
-		if !replace {
+	if labels_on {
+		labelled, refusal, occupied := label_copy_target(target.id, destination, replace)
+		if occupied {
 			reply_int(c, 0)
 			return
 		}
-		db_remove_in(target, destination)
-		block_note_removed()
+		if refusal != "" {
+			reply_error(c, refusal)
+			return
+		}
+		target = labelled
+	}
+	exists := db_find_in(target, destination) != nil
+	if exists && !replace {
+		reply_int(c, 0)
+		return
+	}
+	if found := db_find_notouch(source); found != nil && entry_type(found) == .Vectorset {
+		reply_error(c, ERR_VSET_COPY)
+		return
 	}
 	src := db_find_notouch(source)
 	if src == nil {
@@ -54,6 +67,10 @@ cmd_copy :: proc(c: ^Conn, argv: [][]u8) {
 			reply_int(c, 0)
 			return
 		}
+	}
+	if exists {
+		db_remove_in(target, destination)
+		block_note_removed()
 	}
 	e, _ := db_upsert_timed_in(target, destination, expire)
 	if kind == .String {

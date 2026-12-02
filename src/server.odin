@@ -26,6 +26,7 @@ Conn :: struct {
 	protected_check: bool,
 	lua_debug_mode: u8,
 	lua_debug_detached: bool,
+	served:      u32,
 	id:          i64,
 	rbuf:        [^]u8,
 	rcap:        int,
@@ -77,7 +78,7 @@ Conn :: struct {
 	mbulk_max:   int,
 	inline_owner: ^Request_Inline_Owner,
 	partial_owner: ^Request_Partial_Owner,
-	compute:     ^Lcs_Task,
+	compute:     ^Compute_Task,
 	compute_token: u64,
 	read_eof:    bool,
 	lua_busy_bytes: int,
@@ -85,6 +86,10 @@ Conn :: struct {
 	keyspace_token: u64,
 	keyspace_ready: bool,
 	keyspace_waiting: bool,
+	keyspace_inline_turn: u8,
+	input_hold: u8,
+	label:       ^Access_Conn_State,
+	search_profile: ^Search_Profile,
 }
 
 Server :: struct {
@@ -118,6 +123,7 @@ Server :: struct {
 }
 
 srv: Server
+debug_hash_seed: i64
 events: [MAX_EVENTS]linux.EPoll_Event
 
 update_clock :: #force_inline proc() {
@@ -376,6 +382,9 @@ server_relisten :: proc() -> bool {
 }
 
 epoll_set :: proc(fd: linux.Fd, op: linux.EPoll_Ctl_Opcode, want_out: bool, id: i64) -> linux.Errno {
+	when sysclock.SIMULATION {
+		return .NONE
+	}
 	ev := linux.EPoll_Event {
 		events = {.IN, .OUT} if want_out else {.IN},
 		data = {u64 = u64(u32(fd)) | u64(u32(id)) << 32},
@@ -440,6 +449,41 @@ protected_peer_denied :: proc(local: bool) -> bool {
 	return cfg.protected_mode && !local && acl_default != nil && .Nopass in acl_default.attributes
 }
 
+conn_allocate :: #force_inline proc(fd: linux.Fd, kind: Conn_Kind) -> ^Conn {
+	c := new(Conn)
+	c.fd = fd
+	srv.next_id += 1
+	c.id = srv.next_id
+	c.rbuf = mem_alloc(RBUF_INIT)
+	c.rcap = RBUF_INIT
+	c.wbuf = mem_alloc(WBUF_INIT)
+	c.wcap = WBUF_INIT
+	c.wpeak = WBUF_INIT
+	c.wpeak_reset_ms = srv.now_ms - max(reply_buffer_peak_reset_ms, 0)
+	conn_mem += size_of(Conn) + RBUF_INIT + WBUF_INIT
+	c.ctime_ms = lua_connection_clock()
+	c.atime_ms = c.ctime_ms
+	c.last_cmd = "NULL"
+	c.db = &dbs[0]
+	c.resp = RESP2
+	c.kind = kind
+	if kind == .Memcached {
+		mc_stats.total_conns += 1
+	}
+	return c
+}
+
+conn_register :: #force_inline proc(c: ^Conn) {
+	fd := c.fd
+	acl_conn_init(c)
+	if int(fd) >= len(srv.conns) {
+		resize(&srv.conns, max(int(fd) + 1, len(srv.conns) * 2))
+	}
+	srv.conns[fd] = c
+	srv.nconns += 1
+	if !c.protected_check { srv.stat_conns += 1 }
+}
+
 accept_clients :: proc(lfd: linux.Fd, kind: Conn_Kind) {
 	budget := 1024 if kind == .Memcached else int(cfg.max_new_tls_connections_per_cycle) if transport_tls_listener(lfd) else int(cfg.max_new_connections_per_cycle)
 	for _ in 0 ..< budget {
@@ -472,26 +516,7 @@ accept_clients :: proc(lfd: linux.Fd, kind: Conn_Kind) {
 			linux.close(fd)
 			continue
 		}
-		c := new(Conn)
-		c.fd = fd
-		srv.next_id += 1
-		c.id = srv.next_id
-		c.rbuf = mem_alloc(RBUF_INIT)
-		c.rcap = RBUF_INIT
-		c.wbuf = mem_alloc(WBUF_INIT)
-		c.wcap = WBUF_INIT
-		c.wpeak = WBUF_INIT
-		c.wpeak_reset_ms = srv.now_ms
-		conn_mem += size_of(Conn) + RBUF_INIT + WBUF_INIT
-		c.ctime_ms = lua_connection_clock()
-		c.atime_ms = c.ctime_ms
-		c.last_cmd = "NULL"
-		c.db = &dbs[0]
-		c.resp = RESP2
-		c.kind = kind
-		if kind == .Memcached {
-			mc_stats.total_conns += 1
-		}
+		c := conn_allocate(fd, kind)
 		c.addr_len = transport_format(c.addr[:], &peer)
 		c.transport = transport_listener_kind(lfd)
 		c.local_peer = transport_peer_local(&peer)
@@ -502,13 +527,7 @@ accept_clients :: proc(lfd: linux.Fd, kind: Conn_Kind) {
 			mem_free(c.rbuf); mem_free(c.wbuf); free(c)
 			continue
 		}
-		acl_conn_init(c)
-		if int(fd) >= len(srv.conns) {
-			resize(&srv.conns, max(int(fd) + 1, len(srv.conns) * 2))
-		}
-		srv.conns[fd] = c
-		srv.nconns += 1
-		if !c.protected_check { srv.stat_conns += 1 }
+		conn_register(c)
 	}
 }
 
@@ -548,8 +567,15 @@ conn_close :: proc(c: ^Conn) {
 	if c.tx != nil {
 		tx_conn_closed(c)
 	}
+	if c.label != nil {
+		access_conn_closed(c)
+	}
 	transport_connection_close(c)
-	linux.close(c.fd)
+	when sysclock.SIMULATION {
+		simulation_transport.close(c.fd)
+	} else {
+		linux.close(c.fd)
+	}
 	if int(c.fd) < len(srv.conns) {
 		srv.conns[c.fd] = nil
 	}
@@ -574,7 +600,7 @@ conn_kill :: proc(c: ^Conn) {
 	conn_close(c)
 }
 
-conn_flush :: proc(c: ^Conn) -> bool {
+conn_flush :: proc(c: ^Conn, before_ready_turn: bool = false) -> bool {
 	if c.tls != nil && !c.tls.ready { return true }
 	c.wpeak = max(c.wpeak, c.wlen - c.wpos)
 	if len(aof.buf) > 0 {
@@ -588,6 +614,10 @@ conn_flush :: proc(c: ^Conn) -> bool {
 		stat_obuf_disconnections += 1
 		conn_close(c)
 		return false
+	}
+	if before_ready_turn && c.keyspace_ready && c.keyspace_inline_turn == KEYSPACE_CONN_DEPTH && c.wpos == 0 && c.wlen > 0 && c.wcap == WBUF_INIT && !c.want_write && c.tls == nil {
+		if client_buckets_on { client_bucket_track(c) }
+		return true
 	}
 	for c.wpos < c.wlen {
 		n, err := conn_net_write(c, c.wbuf[c.wpos:c.wlen])
@@ -609,6 +639,58 @@ conn_flush :: proc(c: ^Conn) -> bool {
 		if c.wpos < c.wlen {
 			break
 		}
+	}
+	if c.wpos >= c.wlen {
+		c.wpos = 0
+		c.wlen = 0
+		if c.close_after {
+			conn_close(c)
+			return false
+		}
+		if c.want_write {
+			epoll_set(c.fd, .MOD, false, c.id)
+			c.want_write = false
+		}
+		if c.wcap > WBUF_INIT && reply_buffer_resizing {
+			conn_write_resize(c, WBUF_INIT)
+		}
+	} else {
+		if obuf_normal_limited && c.kind == .Redis && .Subscribed not_in c.ps && obuf_normal_over(c) {
+			conn_close(c)
+			return false
+		}
+		if !c.want_write {
+			epoll_set(c.fd, .MOD, true, c.id)
+			c.want_write = true
+		}
+	}
+	if client_buckets_on {
+		client_bucket_track(c)
+	}
+	return true
+}
+
+conn_flush_hold :: proc(c: ^Conn) -> bool {
+	when sysclock.SIMULATION { return false }
+	if c.tls != nil || c.kind != .Redis || c.wpos >= c.wlen || c.wcap > WBUF_INIT || c.want_write || c.close_after || keyspace_conn_busy(c) ||
+	   c.mbulk_max == 0 || c.lua_debug_mode != 0 || obuf_normal_limited || len(aof.buf) > 0 {
+		return false
+	}
+	c.wpeak = max(c.wpeak, c.wlen - c.wpos)
+	return true
+}
+
+conn_flush_settle :: proc(c: ^Conn, n: int, err: linux.Errno) -> bool {
+	if err != .EAGAIN {
+		if err != .NONE {
+			conn_close(c)
+			return false
+		}
+		c.wpos += n
+		c.lua_busy_bytes = max(0, c.lua_busy_bytes-n)
+		stat_writes_processed += 1
+		stat_net_output_bytes += i64(n)
+		c.atime_ms = max(c.atime_ms, lua_connection_clock())
 	}
 	if c.wpos >= c.wlen {
 		c.wpos = 0
@@ -762,17 +844,25 @@ resume_held_clients :: proc() {
 	}
 }
 
-process_input :: proc(c: ^Conn) {
+process_input :: proc(c: ^Conn, input: ^Socket_Input = nil) {
+	frame_index := 0
+	taken := 0
 	batch: Batch = ---
 	batch.ahead = c.rpos
 	batch.count, batch.next, batch.keys, batch.owned = 0, 0, 0, 0
+	c.keyspace_inline_turn = 0
 	for !c.close_after && c.rpos < c.rlen && c.blocked == .None && c.compute == nil {
-		if keyspace_pending > 0 && !keyspace_admits(c) {
+		if keyspace_pending > 0 && !keyspace_admits(c) || c.keyspace_inline_turn == KEYSPACE_CONN_DEPTH {
 			break
 		}
 		start := c.rpos
-		r := parse_command(c)
-		if r != .Command {
+		slot: ^Cmd_Slot
+		if input != nil && frame_index < input.count {
+			frame := &input.frames[frame_index]
+			argc, c.rpos, slot = frame.argc, frame.end, frame.slot
+			copy(argv_buf[:argc], frame.args[:argc])
+			frame_index += 1
+		} else if parse_command(c) != .Command {
 			break
 		}
 		if argc == 0 {
@@ -785,8 +875,10 @@ process_input :: proc(c: ^Conn) {
 				break
 			}
 		} else {
-			execute_slot(c, argv_buf[:argc], batch_command_slot(c, &batch, start, argv_buf[0]))
+			if slot == nil { slot = batch_command_slot(c, &batch, start, argv_buf[0]) }
+			execute_slot(c, argv_buf[:argc], slot)
 		}
+		taken += 1
 		if block_work != 0 && block_after_command(c, start) {
 			break
 		}
@@ -804,6 +896,7 @@ process_input :: proc(c: ^Conn) {
 		c.need = max(0, c.need - c.rpos)
 		c.rpos = 0
 	}
+	socket_input_note(c, taken)
 	if c.need > c.rcap && !c.close_after {
 		conn_read_reserve(c, c.need)
 	}
@@ -847,12 +940,12 @@ clients_replybuf_cron :: proc() {
 		if c == nil || c.kind != .Redis {
 			continue
 		}
+		if reply_buffer_resizing && c.wlen == 0 {
+			conn_write_resize(c, max(1024, min(WBUF_INIT, c.wpeak)))
+		}
 		if reply_buffer_peak_reset_ms >= 0 && srv.now_ms - c.wpeak_reset_ms >= reply_buffer_peak_reset_ms {
 			c.wpeak = c.wlen - c.wpos
 			c.wpeak_reset_ms = srv.now_ms
-		}
-		if reply_buffer_resizing && c.wlen == 0 {
-			conn_write_resize(c, max(1024, min(WBUF_INIT, c.wpeak)))
 		}
 	}
 }
@@ -878,7 +971,7 @@ querybuf_target_capacity :: proc(c: ^Conn) -> (capacity: int, shrink: bool) {
 	if c.rcap <= QUERYBUF_RESIZE_THRESHOLD || c.rcap / 2 <= recent {
 		return c.rcap, false
 	}
-	return max(RBUF_INIT, recent), true
+	return recent, true
 }
 
 clients_querybuf_cron :: proc() {
@@ -926,6 +1019,10 @@ conn_read :: proc(c: ^Conn) {
 			break
 		}
 	}
+	conn_read_finish(c, eof)
+}
+
+conn_read_finish :: proc(c: ^Conn, eof: bool, input: ^Socket_Input = nil, stage: ^Socket_Output_Stage = nil) {
 	c.rwindow_peak = max(c.rwindow_peak, c.rlen)
 	if c.rlen > c.rpeak {
 		c.rpeak = c.rlen
@@ -936,7 +1033,7 @@ conn_read :: proc(c: ^Conn) {
 	}
 	if c.rlen > c.rpos {
 		if c.kind == .Redis {
-			process_input(c)
+			process_input(c, input)
 		} else {
 			keyspace_fence()
 			mc_process_input(c)
@@ -962,7 +1059,10 @@ conn_read :: proc(c: ^Conn) {
 		aof_defer_conn(c)
 		return
 	}
-	conn_flush(c)
+	if stage != nil && socket_output_hold(stage, c) {
+		return
+	}
+	conn_flush(c, before_ready_turn = true)
 }
 
 conn_protected_ready :: proc(c: ^Conn) -> bool {
@@ -1012,12 +1112,15 @@ handle_event :: proc(c: ^Conn, evs: linux.EPoll_Event_Set) {
 }
 
 server_cron :: proc() {
+	keyspace_quiet()
 	clients_querybuf_cron()
 	clients_replybuf_cron()
 	lua_cache_reap(16)
+	ft_cursor_reap()
 	mem_cron()
 	persist_cron()
 	db_active_expire()
+	json_pack_cron()
 	pubsub_cron()
 	if cfg.timeout > 0 && srv.now_ms - srv.last_timeout_ms >= 1000 {
 		srv.last_timeout_ms = srv.now_ms
@@ -1025,6 +1128,9 @@ server_cron :: proc() {
 	}
 	config_update_dynamic_hz()
 	stats_cron()
+	if len(label_contexts) > 0 {
+		label_context_cron()
+	}
 }
 
 ignore_sigpipe :: proc() {
@@ -1042,7 +1148,11 @@ server_run :: proc() -> bool {
 	srv.start_ms = srv.now_ms
 	srv.next_cron_ms = srv.now_ms + cron_interval_ms()
 	srv.pid = i64(linux.getpid())
-	rng_state ~= u64(srv.now_ms) * 0x2545F4914F6CDD1D ~ u64(srv.pid)
+	if debug_hash_seed != 0 {
+		rng_state = u64(debug_hash_seed) << 1 | 1
+	} else {
+		rng_state ~= u64(srv.now_ms) * 0x2545F4914F6CDD1D ~ u64(srv.pid)
+	}
 	hex := "0123456789abcdef"
 	for i in 0 ..< 40 {
 		srv.run_id[i] = hex[rng_next() & 15]
@@ -1094,6 +1204,7 @@ server_run :: proc() -> bool {
 	compute_start()
 	defer compute_shutdown()
 	defer keyspace_shutdown()
+	defer ft_cursor_shutdown()
 	log_startup()
 	maxmemory_startup_warning()
 	diagnostics_work_end()
@@ -1144,7 +1255,16 @@ server_run :: proc() -> bool {
 			}
 			n = 0
 		}
-		for i in 0 ..< int(n) {
+		if keyspace_threads > 0 && n > 0 && !labels_on && !owners_on {
+			socket_order_events(events[:int(n)])
+		}
+		for i := 0; i < int(n); i += 1 {
+			if keyspace_threads > 0 && i + 1 < int(n) {
+				if consumed := socket_input_events(events[i:int(n)]); consumed > 0 {
+					i += consumed - 1
+					continue
+				}
+			}
 			ev := events[i]
 			fd := linux.Fd(u32(ev.data.u64))
 			if u32(ev.data.u64 >> 32) == 0 {

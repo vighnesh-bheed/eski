@@ -19,6 +19,9 @@ Hash_Object :: struct {
 	hfe: ^Hfe_Meta,
 	acct: int,
 	encoding: Encoding,
+	using charged: bit_field [7]u8 {
+		chg: int | 56,
+	},
 }
 
 Hash :: ^Hash_Object
@@ -84,10 +87,12 @@ create :: proc "contextless" () -> Hash {
 release_storage :: proc "contextless" (h: Hash) {
 	maintenance_cancel(h)
 	registry_remove(h)
-	if h.encoding == .Hashtable {
-		table_free(h.table)
-	} else {
+	if h.encoding != .Hashtable {
 		lp.lp_free(h.lp)
+	} else if h.table == nil {
+		mem_free(h.lp)
+	} else {
+		table_free(h.table)
 	}
 	h.lp = nil
 	h.table = nil
@@ -127,10 +132,12 @@ memory_usage :: proc "contextless" (h: Hash) -> int {
 		return 0
 	}
 	n := mem_usable_size(h) + mem_usable_size(h.hfe)
-	if h.encoding == .Hashtable {
-		n += table_memory(h.table)
-	} else {
+	if h.encoding != .Hashtable {
 		n += lp.lp_malloc_size(h.lp)
+	} else if h.table == nil {
+		n += mem_usable_size(h.lp)
+	} else {
+		n += table_memory(h.table)
 	}
 	return n
 }
@@ -154,6 +161,9 @@ length :: #force_inline proc(h: Hash) -> int {
 		return 0
 	}
 	if h.encoding == .Hashtable {
+		if h.table == nil {
+			return int(compact_of(h).count)
+		}
 		return h.table.count
 	}
 	cached := lp.lp_get_num_elements(h.lp)
@@ -175,25 +185,45 @@ length_live :: proc(h: Hash, now: u64) -> int {
 	return n
 }
 
-convert :: proc(h: Hash, presize: int = 0) {
+convert :: proc(h: Hash, presize: int = 0, room: int = 0) {
 	if h.encoding == .Hashtable {
-		table_reserve(h.table, max(presize, length(h)))
+		wanted := max(presize, length(h))
+		if h.table == nil {
+			if cap_for(wanted) <= int(compact_of(h).cap) {
+				return
+			}
+			compact_inflate(h)
+		}
+		table_reserve(h.table, wanted)
+		settle(h)
 		return
 	}
-	t := table_make(max(length(h), presize))
+	staged: Hash_Object
+	staged.encoding = .Hashtable
+	table_begin(&staged, max(length(h), presize), room)
 	it := iterator(h)
 	for next(&it) {
 		fb, vb: [lp.DECIMAL_BUFFER_BYTES]u8
-		b := table_add_new(t, value_bytes(current_field(&it), &fb), value_bytes(current_value(&it), &vb))
+		field := value_bytes(current_field(&it), &fb)
+		value := value_bytes(current_value(&it), &vb)
 		expiry := current_expire(&it)
+		if staged.table == nil {
+			if expiry == DEADLINE_UNSET {
+				compact_add_new(&staged, field, value)
+				continue
+			}
+			compact_inflate(&staged)
+		}
+		b := table_add_new(staged.table, field, value)
 		if expiry != DEADLINE_UNSET {
-			vol_set(t, b, expiry)
+			vol_set(staged.table, b, expiry)
 		}
 	}
 	lp.lp_free(h.lp)
-	h.lp = nil
-	h.table = t
+	h.lp = staged.lp
+	h.table = staged.table
 	h.encoding = .Hashtable
+	settle(h)
 }
 
 PACK_ENTRY_HEADROOM :: 16
@@ -210,7 +240,11 @@ pack_admits :: proc(h: Hash, args: [][]u8) -> bool {
 
 try_conversion :: proc(h: Hash, args: [][]u8) {
 	if h.encoding != .Hashtable && !pack_admits(h, args) {
-		convert(h, length(h) + len(args) / 2)
+		room := max(lp.lp_bytes(h.lp) - lp.PACK_HEADER_BYTES - 1, 0) + len(args) / 2 * COMPACT_ROW_HEADER
+		for arg in args {
+			room += len(arg)
+		}
+		convert(h, length(h) + len(args) / 2, room)
 	}
 }
 
@@ -220,7 +254,11 @@ lp_find_field :: #force_inline proc(zl: [^]u8, field: []u8, skip: u32) -> [^]u8 
 
 get_raw :: proc(h: Hash, field: []u8) -> (v: Value, expire: u64, found: bool) {
 	if h.encoding == .Hashtable {
-		if s := table_find(h.table, field, hash_field(field)); s != nil {
+		if h.table == nil {
+			if held, present := compact_lookup(h, field); present {
+				return Value{str = held}, DEADLINE_UNSET, true
+			}
+		} else if s := table_find(h.table, field, hash_field(field)); s != nil {
 			return Value{str = blob_value(s.blob)}, table_field_expire(h.table, s.blob), true
 		}
 	} else if h.encoding == .Listpack_Ex {
@@ -278,12 +316,21 @@ field_strlen :: proc(h: Hash, field: []u8, now: u64, delete_expired := true) -> 
 }
 
 set :: proc(h: Hash, field, value: []u8, keep_ttl := false) -> (updated: bool) {
-	if h.encoding != .Hashtable {
+	packed := h.encoding != .Hashtable
+	if packed {
 		args := [2][]u8{field, value}
 		try_conversion(h, args[:])
 	}
 	if h.encoding == .Hashtable {
-		updated = table_set(h.table, field, value, keep_ttl)
+		if h.table == nil {
+			updated = compact_set(h, field, value, keep_ttl)
+		} else {
+			updated = table_set(h.table, field, value, keep_ttl)
+		}
+		settle(h)
+		if packed {
+			compact_trim(h)
+		}
 	} else if h.encoding == .Listpack_Ex {
 		fp, vp, ttl, ok := lpex_locate(h, field)
 		if ok {
@@ -314,11 +361,15 @@ set :: proc(h: Hash, field, value: []u8, keep_ttl := false) -> (updated: bool) {
 }
 
 hset :: proc(h: Hash, args: [][]u8) -> (created: int) {
+	packed := h.encoding != .Hashtable
 	try_conversion(h, args)
 	for i := 0; i + 1 < len(args); i += 2 {
 		if !set(h, args[i], args[i + 1]) {
 			created += 1
 		}
+	}
+	if packed {
+		compact_trim(h)
 	}
 	return
 }
@@ -338,7 +389,12 @@ hsetnx :: proc(h: Hash, field, value: []u8, now: u64) -> bool {
 delete_field :: proc(h: Hash, field: []u8) -> bool {
 	removed := false
 	if h.encoding == .Hashtable {
-		removed = table_delete(h.table, field)
+		if h.table == nil {
+			removed = compact_delete(h, field)
+		} else {
+			removed = table_delete(h.table, field)
+		}
+		settle(h)
 	} else {
 		p := lp_find_field(h.lp, field, u32(pack_stride(h) - 1))
 		if p != nil {
@@ -377,12 +433,41 @@ clone_table :: proc(h: Hash) -> ^Table {
 	return copied
 }
 
+clone_rows :: proc(d: Hash, h: Hash) {
+	if h.table != nil && h.table.vol_len > 0 {
+		d.table = clone_table(h)
+		return
+	}
+	room: int
+	if h.table == nil {
+		source := compact_of(h)
+		room = int(source.used) - size_of(Compact) - 2 * int(source.cap)
+	} else if h.table.blob_content > compact_limit() {
+		room = -1
+	} else {
+		room = h.table.blob_content - 2 * COMPACT_ROW_HEADER * h.table.count
+	}
+	table_begin(d, length(h), room)
+	rows := iterator(h)
+	for next(&rows) {
+		field := current_field(&rows).str
+		value := current_value(&rows).str
+		if d.table == nil {
+			compact_add_new(d, field, value)
+		} else {
+			table_add_new(d.table, field, value)
+		}
+	}
+	settle(d)
+	compact_trim(d)
+}
+
 duplicate :: proc(h: Hash) -> (d: Hash, min_expire: u64) {
 	d = cast(Hash)mem_alloc(size_of(Hash_Object))
 	d.encoding = h.encoding
 	switch h.encoding {
 	case .Hashtable:
-		d.table = clone_table(h)
+		clone_rows(d, h)
 	case .Listpack, .Listpack_Ex:
 		d.lp = lp.lp_dup(h.lp)
 	}

@@ -16,12 +16,13 @@ from rdbcmp import crc64
 BINARY = ROOT / 'bin/eski'
 REFERENCE_PORT = None
 WORKERS = 0
+COMPUTE_THREADS = 0
 
 
 class DatatypeParity(unittest.TestCase):
     def setUp(self):
         if REFERENCE_PORT is None:
-            self.server = Server(BINARY, workers=0, arguments=('--keyspace-threads', str(WORKERS)))
+            self.server = Server(BINARY, workers=COMPUTE_THREADS, arguments=('--keyspace-threads', str(WORKERS)))
             self.addCleanup(self.server.close)
             self.server.start()
             self.port = self.server.port
@@ -274,7 +275,7 @@ class DatatypeParity(unittest.TestCase):
     def test_exact_trims_with_limit_from_an_append_only_file_load(self):
         if REFERENCE_PORT is not None:
             self.skipTest('needs a server started from a prepared append only file')
-        server = Server(BINARY, workers=0, arguments=('--appendonly', 'yes', '--stream-node-max-entries', '2', '--keyspace-threads', str(WORKERS)), queue_ping=WORKERS > 0)
+        server = Server(BINARY, workers=COMPUTE_THREADS, arguments=('--appendonly', 'yes', '--stream-node-max-entries', '2', '--keyspace-threads', str(WORKERS)), queue_ping=WORKERS > 0)
         self.addCleanup(server.close)
         folder = server.directory / 'appendonlydir'
         folder.mkdir()
@@ -311,13 +312,15 @@ class DatatypeParity(unittest.TestCase):
 
 
 def main():
-    global BINARY, REFERENCE_PORT, WORKERS
+    global BINARY, REFERENCE_PORT, WORKERS, COMPUTE_THREADS
     parser = argparse.ArgumentParser(description='Data type replies, signalling and change counts that match the reference.')
     parser.add_argument('--server', type=Path, default=BINARY)
     parser.add_argument('--reference-port', type=int, help='explicitly isolated localhost reference fixture')
     parser.add_argument('--keyspace-threads', type=int, choices=(0, 2), default=0)
+    parser.add_argument('--compute-threads', type=int, default=0)
     args = parser.parse_args()
     BINARY, REFERENCE_PORT, WORKERS = args.server.resolve(), args.reference_port, args.keyspace_threads
+    COMPUTE_THREADS = args.compute_threads
     if REFERENCE_PORT is None and not BINARY.is_file():
         parser.error('existing binary required')
     signal.alarm(300)

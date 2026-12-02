@@ -63,13 +63,16 @@ lpex_min_expire :: proc(zl: [^]u8) -> u64 {
 
 fields_with_expire :: proc(h: Hash) -> bool {
 	if h.encoding == .Hashtable {
-		return h.table.vol_len > 0
+		return h.table != nil && h.table.vol_len > 0
 	}
 	return h.encoding == .Listpack_Ex && lpex_min_expire(h.lp) != DEADLINE_UNSET
 }
 
 earliest_deadline :: proc(h: Hash) -> u64 {
 	if h.encoding == .Hashtable {
+		if h.table == nil {
+			return DEADLINE_UNSET
+		}
 		return vol_min(h.table)
 	}
 	if h.encoding == .Listpack_Ex {
@@ -82,7 +85,9 @@ dump_min_expire :: proc "contextless" (h: Hash) -> u64 {
 	booked := DEADLINE_UNSET
 	switch h.encoding {
 	case .Hashtable:
-		booked = vol_min(h.table)
+		if h.table != nil {
+			booked = vol_min(h.table)
+		}
 	case .Listpack_Ex:
 		booked = registered_expire(h)
 	case .Listpack:

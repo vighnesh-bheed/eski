@@ -82,13 +82,22 @@ table_insert :: proc "contextless" (key: string, cmd: ^Command) #no_bounds_check
 	}
 }
 
-register_command :: proc "contextless" (cmd: ^Command) #no_bounds_check {
+@(private = "file")
+module_keys: [32][CMD_NAME_MAX]u8
+
+@(private = "file")
+module_key_count: int
+
+register_command :: proc "contextless" (cmd: ^Command, module := false) #no_bounds_check {
 	if len(cmd.name) == 0 || len(cmd.name) > CMD_NAME_MAX {
 		register_fail("name must be 1 to 32 bytes", cmd.name)
 	}
 	for b in transmute([]u8)cmd.name {
-		if b >= 'A' && b <= 'Z' {
+		if !module && b >= 'A' && b <= 'Z' {
 			register_fail("name must be lowercase", cmd.name)
+		}
+		if module && b >= 'a' && b <= 'z' {
+			register_fail("module command names must be uppercase", cmd.name)
 		}
 	}
 	if cmd.handler == nil || cmd.arity == 0 {
@@ -97,19 +106,37 @@ register_command :: proc "contextless" (cmd: ^Command) #no_bounds_check {
 	if cmd_count >= CMD_TABLE_SIZE / 2 {
 		register_fail("command table is full", cmd.name)
 	}
-	h := cmd_home(cmd.name)
+	key := cmd.name
+	if module {
+		if module_key_count >= len(module_keys) {
+			register_fail("too many module commands", cmd.name)
+		}
+		folded := &module_keys[module_key_count]
+		module_key_count += 1
+		for b, i in transmute([]u8)cmd.name {
+			folded[i] = lower(b)
+		}
+		key = string(folded[:len(cmd.name)])
+	}
+	h := cmd_home(key)
 	for cmd_table[h].cmd != nil {
-		if cmd_table[h].key == cmd.name {
+		if cmd_table[h].key == key {
 			register_fail("registered twice", cmd.name)
 		}
 		h = (h + 1) & CMD_TABLE_MASK
 	}
-	table_insert(cmd.name, cmd)
+	table_insert(key, cmd)
 }
 
 register_commands :: proc "contextless" (cmds: []Command) {
 	for &cmd in cmds {
 		register_command(&cmd)
+	}
+}
+
+register_module_commands :: proc "contextless" (cmds: []Command) {
+	for &cmd in cmds {
+		register_command(&cmd, true)
 	}
 }
 
@@ -199,7 +226,15 @@ execute :: #force_inline proc(c: ^Conn, argv: [][]u8) {
 	execute_slot(c, argv, lookup_entry(argv[0]))
 }
 
-execute_slot :: proc(c: ^Conn, argv: [][]u8, slot: ^Cmd_Slot) {
+execute_slot :: proc(c: ^Conn, argv_in: [][]u8, slot_in: ^Cmd_Slot) {
+	argv, slot := argv_in, slot_in
+	if labels_on {
+		ok: bool
+		argv, slot, ok = access_enter(c, argv, slot)
+		if !ok {
+			return
+		}
+	}
 	resolved := slot.cmd if slot != nil else nil
 	diagnostics_command_begin(resolved.name if resolved != nil else "unknown", argv)
 	defer diagnostics_command_end()
@@ -250,9 +285,10 @@ execute_slot :: proc(c: ^Conn, argv: [][]u8, slot: ^Cmd_Slot) {
 	}
 	stat_cur = &st.stats
 	t0 := mono_now()
+	settled := compute_settle_ticks
 	cmd.handler(c, argv)
-	ticks := mono_now() - t0
-	deferred := compute_note_deferred(c, cmd, st, t0)
+	ticks := compute_own_ticks(t0, settled)
+	deferred := compute_note_deferred(c, cmd, st, ticks)
 	if deferred {
 		stat_cur = nil
 	} else if ticks < st.limit_ticks {
@@ -276,6 +312,9 @@ execute_gate :: #force_no_inline proc(c: ^Conn, cmd: ^Command, st: ^Cmd_Hot, arg
 
 @(cold)
 execute_hooked :: #force_no_inline proc(c: ^Conn, slot: ^Cmd_Slot, argv: [][]u8) {
+	if labels_on && !access_admit(c, slot, argv) {
+		return
+	}
 	cmd := slot.cmd
 	st := slot.stats
 	stat_cur = nil
@@ -290,7 +329,8 @@ execute_hooked :: #force_no_inline proc(c: ^Conn, slot: ^Cmd_Slot, argv: [][]u8)
 	}
 	memory_ok := true
 	if maxmemory_bytes != 0 {
-		memory_ok = perform_evictions() != .Fail
+		memory_ok = perform_evictions(request_bytes(argv)) != .Fail
+		memory_arrival_over = !memory_ok
 	}
 	if c.ps != {} && !pubsub_before(c, cmd, argv) {
 		stat_reject(st, argv)
@@ -337,6 +377,19 @@ execute_hooked :: #force_no_inline proc(c: ^Conn, slot: ^Cmd_Slot, argv: [][]u8)
 		return
 	}
 	db_cur = c.db
+	if labels_on {
+		if refusal := keyspace_label_enter(c, cmd, argv); refusal != "" {
+			keyspace_label_leave()
+			stat_cur = nil
+			reply_error(c, refusal)
+			tx_flag(c)
+			stat_reject(st, argv)
+			if ps_exec != nil {
+				pubsub_after(c, nil, nil)
+			}
+			return
+		}
+	}
 	store_no_touch = .No_Touch in c.flags && cmd.handler != cmd_touch
 	pending := c.wlen - c.wpos
 	dirty := pst.dirty
@@ -347,13 +400,18 @@ execute_hooked :: #force_no_inline proc(c: ^Conn, slot: ^Cmd_Slot, argv: [][]u8)
 	ps_hooked = true
 	stat_cur = &st.stats
 	t0 := mono_now()
+	settled := compute_settle_ticks
 	if len(monitors) > 0 && lua_is_eval(cmd) {
 		monitor_feed_raw(c, argv)
 	}
 	cmd.handler(c, argv)
-	ticks := mono_now() - t0
+	if labels_on {
+		keyspace_label_leave()
+		access_pin_ran(c)
+	}
+	ticks := compute_own_ticks(t0, settled)
 	ps_hooked = false
-	deferred := compute_note_deferred(c, cmd, st, t0)
+	deferred := compute_note_deferred(c, cmd, st, ticks)
 	if deferred {
 		stat_cur = nil
 	} else if ticks < st.limit_ticks {
@@ -366,7 +424,7 @@ execute_hooked :: #force_no_inline proc(c: ^Conn, slot: ^Cmd_Slot, argv: [][]u8)
 	if ps_exec != nil {
 		pubsub_after(c, cmd, argv)
 	}
-	if len(monitors) > 0 && !lua_is_eval(cmd) {
+	if len(monitors) > 0 && !lua_is_eval(cmd) && !compute_feed_deferred(c) {
 		monitor_feed(c, cmd, argv)
 	}
 	if client_buckets_on {

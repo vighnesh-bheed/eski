@@ -47,7 +47,20 @@ next :: proc "contextless" (it: ^Iterator) -> bool {
 	}
 	for {
 		it.expire = DEADLINE_UNSET
-		if it.h.encoding == .Hashtable {
+		if it.h.encoding == .Hashtable && it.h.table == nil {
+			c := compact_of(it.h)
+			held := compact_slots(c)
+			for {
+				it.idx += 1
+				if it.idx >= int(c.cap) {
+					return false
+				}
+				if held[it.idx] != 0 {
+					it.at_field = compact_row(c, int(held[it.idx]))
+					break
+				}
+			}
+		} else if it.h.encoding == .Hashtable {
 			for {
 				slots, cap := table_bank(it.h.table, it.bank)
 				it.idx += 1
@@ -102,6 +115,9 @@ next :: proc "contextless" (it: ^Iterator) -> bool {
 
 current_field :: proc "contextless" (it: ^Iterator) -> Value {
 	if it.h.encoding == .Hashtable {
+		if it.h.table == nil {
+			return Value{str = compact_field(it.at_field)}
+		}
 		return Value{str = blob_field(it.blob)}
 	}
 	return value_from_lp(it.at_field)
@@ -109,6 +125,9 @@ current_field :: proc "contextless" (it: ^Iterator) -> Value {
 
 current_value :: proc "contextless" (it: ^Iterator) -> Value {
 	if it.h.encoding == .Hashtable {
+		if it.h.table == nil {
+			return Value{str = compact_value(it.at_field)}
+		}
 		return Value{str = blob_value(it.blob)}
 	}
 	return value_from_lp(it.at_value)

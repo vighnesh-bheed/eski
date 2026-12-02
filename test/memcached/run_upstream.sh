@@ -21,7 +21,7 @@ MPORT="${ESKI_UPSTREAM_MC_PORT:-11311}"
 REF_PORT="${ESKI_UPSTREAM_REF_PORT:-11312}"
 PROXY_PORT="${ESKI_UPSTREAM_PROXY_PORT:-11313}"
 PERL_IMAGE="${ESKI_PERL_IMAGE:-docker.io/library/perl:5.40-slim}"
-MC_IMAGE="${ESKI_MEMCACHED_IMAGE:-docker.io/library/memcached:1.6}"
+MC_IMAGE="${ESKI_MEMCACHED_IMAGE:-docker.io/library/memcached:1.6@sha256:a395a1bcf5e0e2b0fa4a0142e12b4e24a2320ba4b7c6ffa8655a1a86e8f29dee}"
 FILE_TIMEOUT="${ESKI_UPSTREAM_TIMEOUT:-300}"
 DEFAULT_FILES="getset.t cas.t incrdecr.t noreply.t flags.t expirations.t flush-all.t touch.t getandtouch.t bogus-commands.t malicious-commands.t strtol-testing.t quit.t stats.t multiversioning.t chunked-items.t item_size_max.t issue_3.t issue_29.t issue_41.t issue_61.t issue_68.t issue_70.t issue_104.t issue_108.t issue_152.t issue_183.t issue_192.t"
 if [ "$#" -gt 0 ]; then

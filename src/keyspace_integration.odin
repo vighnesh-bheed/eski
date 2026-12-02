@@ -8,6 +8,7 @@ import "core:sys/linux"
 KEYSPACE_INDEX_SLOTS :: 512
 KEYSPACE_KEY_INDICES :: 32
 KEYSPACE_CONN_DEPTH :: 16
+KEYSPACE_QUIET_US :: 1_000_000
 
 Keyspace_Slot :: struct {
 	record: ^ks.Record,
@@ -82,6 +83,8 @@ keyspace_max_memory: i64 = 128 * 1024 * 1024
 keyspace_initialized: bool
 keyspace_registered: bool
 keyspace_notified: bool
+keyspace_wanted: bool
+keyspace_stopped: bool
 keyspace_in_fence: bool
 keyspace_index_fixed: [KEYSPACE_INDEX_SLOTS]Keyspace_Slot
 keyspace_index: []Keyspace_Slot
@@ -101,7 +104,12 @@ keyspace_sets: i64
 keyspace_fallbacks: i64
 keyspace_inline: i64
 keyspace_barriers: i64
+keyspace_quiet_mark: i64
+keyspace_quiet_since: u64
 keyspace_worker_ns: i64
+keyspace_task_buffer: [RBUF_INIT / size_of(u128)]u128
+keyspace_task_buffer_charge: int
+#assert(align_of(u128) >= align_of(Keyspace_Task))
 keyspace_retries: [dynamic]^Keyspace_Task
 keyspace_ready: [dynamic]Keyspace_Ready
 keyspace_waiting: [dynamic]Keyspace_Ready
@@ -348,7 +356,28 @@ keyspace_constant :: #force_inline proc "contextless" (op: Keyspace_Op, arity, a
 }
 
 keyspace_lone :: #force_inline proc "contextless" (c: ^Conn, slot: ^Cmd_Slot, op: Keyspace_Op, argc: int) -> bool {
-	return c.rpos >= c.rlen && keyspace_constant(op, slot.cmd.arity, argc)
+	if c.rpos < c.rlen { return false }
+	if argc == 3 && (op == .Sismember || slot.cmd.handler == cmd_zscore) { return true }
+	return keyspace_constant(op, slot.cmd.arity, argc)
+}
+
+keyspace_inline_candidate :: proc(c: ^Conn, slot: ^Cmd_Slot, op: Keyspace_Op, argv: [][]u8) -> bool {
+	#partial switch op {
+	case .Get, .Strlen, .Type, .Exists, .Ttl, .Pttl, .Expiretime, .Pexpiretime:
+		if len(argv) != 2 { return false }
+	case .Set:
+		if len(argv) != 3 || len(argv[2]) > RBUF_INIT { return false }
+	case .Hget, .Sismember:
+		if len(argv) != 3 { return false }
+	case .Zset:
+		if len(argv) != 3 || slot.cmd.handler != cmd_zscore { return false }
+	case:
+		return false
+	}
+	if c.ps != {} || c.reply != {} || c.pubsub != nil || c.db.mc != nil || key_hooks || tracking_clients != 0 || len(ps_conns) != 0 || ps_held_count != 0 || tx_multi_count != 0 || len(monitors) != 0 || block_count() != 0 || len(search_registry) != 0 || aof.feed || pst.child_pid > 0 || cfg.maxmemory_clients != 0 {
+		return false
+	}
+	return maxmemory_bytes == 0 || u128(mem_used_current()) + u128(keyspace_max_memory) + RBUF_INIT < u128(maxmemory_bytes)
 }
 
 keyspace_candidate :: #force_inline proc(slot: ^Cmd_Slot, argv: [][]u8) -> bool {
@@ -363,7 +392,7 @@ keyspace_eligible :: proc(c: ^Conn) -> bool {
 	if lua_active != nil {
 		return false
 	}
-	return keyspace_threads > 0 && keyspace_max_memory > 0 && !keyspace_in_fence && !keyspace_replay_needed && c.fd >= 0 && c.kind == .Redis && c.db != nil && c.compute == nil && c.keyspace_inflight < KEYSPACE_CONN_DEPTH && c.blocked == .None && !c.held && !c.close_after && c.ps - {.Tracking} == {} && .Multi not_in c.txf && tx_exec_conn == nil && !deny_blocking && (ps_exec == nil || ps_exec == c) && !ps_hooked && memory_worker_admissible() && !pst.loading && !pst.serve_while_loading && !pst.in_child && !aof.loading
+	return keyspace_threads > 0 && keyspace_max_memory > 0 && !labels_on && !keyspace_in_fence && !keyspace_replay_needed && c.fd >= 0 && c.kind == .Redis && c.db != nil && c.compute == nil && c.keyspace_inflight < KEYSPACE_CONN_DEPTH && c.blocked == .None && !c.held && !c.close_after && c.ps - {.Tracking} == {} && .Multi not_in c.txf && tx_exec_conn == nil && !deny_blocking && (ps_exec == nil || ps_exec == c) && !ps_hooked && memory_worker_admissible() && !pst.loading && !pst.serve_while_loading && !pst.in_child && !aof.loading
 }
 
 keyspace_start :: proc() -> bool {
@@ -385,6 +414,7 @@ keyspace_start :: proc() -> bool {
 		}
 		keyspace_registered = true
 	}
+	keyspace_stopped = false
 	return true
 }
 
@@ -494,6 +524,16 @@ keyspace_fence_idle :: #force_inline proc "contextless" () -> bool {
 	return keyspace_records == 0 && keyspace_pending == 0 && keyspace_completion_count == 0 && len(keyspace_retries) == 0 && !keyspace_replay_needed && keyspace_publish_sequence == keyspace_next_sequence
 }
 
+keyspace_unowned :: proc "contextless" (db: ^Db, key: []u8) -> bool {
+	if keyspace_pending != 0 || keyspace_completion_count != 0 || len(keyspace_retries) != 0 || keyspace_replay_needed || keyspace_publish_sequence != keyspace_next_sequence {
+		return false
+	}
+	if keyspace_records == 0 {
+		return true
+	}
+	return len(key) <= int(max(u32)) && keyspace_index_find(hash_bytes(key) ~ (u64(db.id) * WY_P1), key) == nil
+}
+
 keyspace_fence :: proc() {
 	if !keyspace_initialized || keyspace_in_fence {
 		return
@@ -556,6 +596,7 @@ keyspace_before_fork :: proc() {
 	if keyspace_initialized && !pst.in_child {
 		keyspace_fence()
 		ks.stop(&keyspace_pool)
+		keyspace_stopped = true
 	}
 }
 
@@ -604,6 +645,25 @@ keyspace_tick :: proc() {
 	keyspace_resume(ready, false)
 }
 
+keyspace_quiet :: proc() {
+	if keyspace_records == 0 {
+		return
+	}
+	now := mono_now()
+	if keyspace_submitted != keyspace_quiet_mark {
+		keyspace_quiet_mark = keyspace_submitted
+		keyspace_quiet_since = now
+		return
+	}
+	if now - keyspace_quiet_since < KEYSPACE_QUIET_US * mono_ticks_per_us || keyspace_in_fence || pst.in_child || pst.loading || pst.serve_while_loading || aof.loading || lua_active != nil || tx_exec_conn != nil || srv.pause_end_ms != 0 {
+		return
+	}
+	if keyspace_pending != 0 || keyspace_completion_count != 0 || len(keyspace_retries) != 0 || keyspace_replay_needed || keyspace_publish_sequence != keyspace_next_sequence || len(keyspace_ready) != 0 || len(keyspace_waiting) != 0 {
+		return
+	}
+	keyspace_fence()
+}
+
 keyspace_resume :: proc(tickets: [dynamic]Keyspace_Ready, waiting: bool) {
 	keyspace_draining_ready_bytes += cap(tickets) * size_of(Keyspace_Ready)
 	for ticket in tickets {
@@ -633,7 +693,10 @@ keyspace_task_free :: proc(task: ^Keyspace_Task) {
 	for value in task.values { ks.value_release(value) }
 	for value in task.results { ks.value_release(value) }
 	for state in task.poststates { ks.value_release(state.payload) }
-	if !ks.free(&keyspace_pool, task.region) { store_fatal("keyspace task release invariant") }
+	if raw_data(task.region) == cast([^]u8)&keyspace_task_buffer[0] {
+		ks.release_external(&keyspace_pool, keyspace_task_buffer_charge)
+		keyspace_task_buffer_charge = 0
+	} else if !ks.free(&keyspace_pool, task.region) { store_fatal("keyspace task release invariant") }
 }
 
 keyspace_index_slots :: #force_inline proc "contextless" () -> []Keyspace_Slot {
@@ -752,8 +815,9 @@ keyspace_try :: proc(c: ^Conn, slot: ^Cmd_Slot, argv: [][]u8) -> bool {
 	}
 	op, _ := slot.keyspace.?
 	lone := keyspace_lone(c, slot, op, len(argv))
-	if lone && keyspace_fence_idle() {
+	if (lone || keyspace_inline_candidate(c, slot, op, argv)) && keyspace_unowned(c.db, argv[1]) {
 		keyspace_inline += 1
+		keyspace_wanted = true
 		return false
 	}
 	start := mono_now()
@@ -765,14 +829,23 @@ keyspace_try :: proc(c: ^Conn, slot: ^Cmd_Slot, argv: [][]u8) -> bool {
 	cmd := slot.cmd
 	stats := slot.stats
 	restore := op == .Key && cmd.name == "restore"
+	if restore && len(argv) > 3 && vset_payload_module(argv[3]) { keyspace_fence(); return false }
 	relocate := op == .Key && (cmd.name == "copy" || cmd.name == "move")
 	if (op >= .Hset && op <= .Hpersist) || restore { keyspace_timed = true }
 	if op == .Setex || op == .Psetex || op == .Getex || op == .Expire || op == .Pexpire || op == .Expireat || op == .Pexpireat || (op == .Set && len(argv) > 3) { keyspace_timed = true }
 	if (op == .Mset || op == .Msetnx) && len(argv) % 2 == 0 { keyspace_fence(); return false }
-	spec := cmd_spec_lookup(cmd, argv)
-	if spec == nil || !arity_ok(int(spec.arity), len(argv)) { keyspace_fence(); return false }
 	fixed: [KEYSPACE_KEY_INDICES]int = ---
-	indices := keyspace_key_indices(spec, argv, &fixed)
+	basic := (op == .Get && len(argv) == 2) || (op == .Set && len(argv) == 3)
+	indices: [dynamic]int
+	if basic {
+		cmd_spec_prepare()
+		fixed[0] = 1
+		indices = transmute([dynamic]int)runtime.Raw_Dynamic_Array{data = &fixed, len = 1, cap = len(fixed), allocator = runtime.nil_allocator()}
+	} else {
+		spec := cmd_spec_lookup(cmd, argv)
+		if spec == nil || !arity_ok(int(spec.arity), len(argv)) { keyspace_fence(); return false }
+		indices = keyspace_key_indices(spec, argv, &fixed)
+	}
 	defer delete(indices)
 	target_db := c.db.id
 	if relocate {
@@ -787,16 +860,34 @@ keyspace_try :: proc(c: ^Conn, slot: ^Cmd_Slot, argv: [][]u8) -> bool {
 	for index, i in indices {
 		db := c.db.id
 		if relocate && i == 1 { db = target_db }
-		if keyspace_features_blocked(db, argv[index]) || !mc_worker_key_admissible(&dbs[db], argv[index]) || expiry_deletion_paused() && !keyspace_store_pause_admissible(&dbs[db], argv[index]) { keyspace_fence(); return false }
+		if search_worker_blocked(db, argv[index]) || keyspace_features_blocked(db, argv[index]) || !mc_worker_key_admissible(&dbs[db], argv[index]) || expiry_deletion_paused() && !keyspace_store_pause_admissible(&dbs[db], argv[index]) { keyspace_fence(); return false }
 	}
 
 	event_capacity := 0
-	if key_hooks || cmd_hooks || watch_total > 0 || tracking_on || tracking_clients > 0 || notify_active != {} || len(monitors) > 0 || block_count() > 0 || aof.feed { event_capacity = len(argv) * 8 + 64 }
+	reservation := 0
+	observers := key_hooks || watch_total > 0 || tracking_on || tracking_clients > 0 || notify_active != {} || len(monitors) > 0 || block_count() > 0 || aof.feed
+	if observers || cmd_hooks {
+		capacity := len(argv) * 8 + 64
+		if basic && !observers && len(ps_conns) == 0 && ps_held_count == 0 && tx_multi_count == 0 {
+			reservation = capacity * size_of(Keyspace_Event)
+		} else {
+			event_capacity = capacity
+		}
+	}
 	poststate_capacity := count if aof.feed else 0
 	bytes := u128(event_capacity) * size_of(Keyspace_Event) + u128(poststate_capacity) * size_of(Keyspace_Poststate) + u128(size_of(Keyspace_Task)) + u128(len(argv)) * size_of([]u8) + u128(count) * (size_of(^ks.Record) + 2 * size_of(^ks.Value)) + u128(len(c.name))
 	for arg in argv { bytes += u128(len(arg)) }
 	if bytes > u128(max(int)) { keyspace_fence(); return false }
-	region := ks.allocate(&keyspace_pool, int(bytes))
+	region: []u8
+	if basic && keyspace_pending == 0 && event_capacity == 0 && !aof.feed && keyspace_task_buffer_charge == 0 && bytes <= size_of(keyspace_task_buffer) {
+		charge := ks.allocation_charge(int(bytes), reservation)
+		if charge > 0 && ks.reserve_external(&keyspace_pool, charge) {
+			keyspace_task_buffer_charge = charge
+			region = (cast([^]u8)&keyspace_task_buffer[0])[:int(bytes)]
+		}
+	} else {
+		region = ks.allocate(&keyspace_pool, int(bytes), reservation)
+	}
 	if len(region) == 0 { keyspace_fallbacks += 1; keyspace_fence(); return false }
 	task := cast(^Keyspace_Task)raw_data(region)
 	task^ = Keyspace_Task{region = region, op = op, command_name = cmd.name, command = cmd, capture_poststate = aof.feed, access = memory_worker_access_snapshot(), now = expire_now(), limit = min(string_max_len(), i64(max(u32)) - 2 * STRING_DOUBLING_LIMIT)}
@@ -853,7 +944,13 @@ keyspace_try :: proc(c: ^Conn, slot: ^Cmd_Slot, argv: [][]u8) -> bool {
 	task.suppressed = c.reply & {.Off, .Skip} != {}
 	task.forked = pst.child_pid > 0
 	task.job = ks.Job{op = .Custom, record = task.records[0], records = task.records, context_executor = keyspace_execute_context, clock = access_seconds_now, touch = .No_Touch not_in c.flags && !task.forked, data = task}
-	if lone && keyspace_pending == 0 && keyspace_completion_count == 0 && len(keyspace_retries) == 0 && ks.execute_inline(&keyspace_pool, &task.job) {
+	if basic && !aof.feed {
+		task.job.context_executor = nil
+		task.job.executor = keyspace_execute
+	}
+	task.job.batchable = basic && event_capacity == 0 && !aof.feed && (op == .Get || len(argv[2]) <= RBUF_INIT)
+	buffered := !lone && keyspace_pending == 0 && keyspace_inline_candidate(c, slot, op, argv)
+	if (lone || buffered) && keyspace_pending == 0 && keyspace_completion_count == 0 && len(keyspace_retries) == 0 && ks.execute_inline(&keyspace_pool, &task.job) {
 		task.inline = true
 		keyspace_next_sequence += 1
 		c.keyspace_inflight += 1
@@ -862,6 +959,10 @@ keyspace_try :: proc(c: ^Conn, slot: ^Cmd_Slot, argv: [][]u8) -> bool {
 		stat_cur = nil
 		keyspace_stage(task)
 		keyspace_publish_completions(false)
+		if buffered {
+			c.keyspace_inline_turn += 1
+			if c.keyspace_inline_turn == KEYSPACE_CONN_DEPTH && c.rpos < c.rlen { keyspace_queue_ready(c) }
+		}
 		mem_note_peak()
 		return true
 	}
@@ -881,20 +982,21 @@ keyspace_try :: proc(c: ^Conn, slot: ^Cmd_Slot, argv: [][]u8) -> bool {
 }
 
 keyspace_info :: proc(b: ^[dynamic]u8) {
+	show := !labels_on || access.top
 	info_line_int(b, "keyspace_threads_configured", keyspace_threads)
-	info_line_int(b, "keyspace_threads_active", i64(ks.active_workers(&keyspace_pool)))
-	info_line_int(b, "keyspace_jobs_pending", i64(keyspace_pending))
-	info_line_int(b, "keyspace_memory_used", i64(ks.memory_used(&keyspace_pool)))
-	info_line_int(b, "keyspace_records", i64(keyspace_records))
-	info_line_int(b, "keyspace_jobs_submitted", keyspace_submitted)
-	info_line_int(b, "keyspace_jobs_completed", keyspace_completed)
-	info_line_int(b, "keyspace_gets", keyspace_gets)
-	info_line_int(b, "keyspace_sets", keyspace_sets)
-	info_line_int(b, "keyspace_sync_fallbacks", keyspace_fallbacks)
-	info_line_int(b, "keyspace_inline", keyspace_inline)
-	info_line_int(b, "keyspace_barriers", keyspace_barriers)
-	info_line_int(b, "keyspace_worker_signals", i64(ks.signal_count(&keyspace_pool)))
-	info_line_int(b, "keyspace_worker_nanoseconds", keyspace_worker_ns)
+	info_line_int(b, "keyspace_threads_active", i64(ks.active_workers(&keyspace_pool)) if show else keyspace_threads)
+	info_line_int(b, "keyspace_jobs_pending", i64(keyspace_pending) if show else 0)
+	info_line_int(b, "keyspace_memory_used", i64(ks.memory_used(&keyspace_pool)) if show else 0)
+	info_line_int(b, "keyspace_records", i64(keyspace_records) if show else 0)
+	info_line_int(b, "keyspace_jobs_submitted", keyspace_submitted if show else 0)
+	info_line_int(b, "keyspace_jobs_completed", keyspace_completed if show else 0)
+	info_line_int(b, "keyspace_gets", keyspace_gets if show else 0)
+	info_line_int(b, "keyspace_sets", keyspace_sets if show else 0)
+	info_line_int(b, "keyspace_sync_fallbacks", keyspace_fallbacks if show else 0)
+	info_line_int(b, "keyspace_inline", keyspace_inline if show else 0)
+	info_line_int(b, "keyspace_barriers", keyspace_barriers if show else 0)
+	info_line_int(b, "keyspace_worker_signals", i64(ks.signal_count(&keyspace_pool)) if show else 0)
+	info_line_int(b, "keyspace_worker_nanoseconds", keyspace_worker_ns if show else 0)
 }
 
 Keyspace_Write :: struct {

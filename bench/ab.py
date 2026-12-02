@@ -53,6 +53,8 @@ WORKLOADS = {
 }
 DEFAULT = 'get64-p1-r3k,set64-p1-r3k,get64-p16-r20k,set64-p16-r20k,ping-p16-r20k,get64-p1-r1k,get64-p16-max'
 SYS = Path('/sys')
+PACED = None
+PACED_VALIDITY = ('--max-outstanding', '4096', '--late-limit-us', '100', '--late-share', '0.001')
 THROTTLE_FIELDS = ('core_throttle_count', 'core_throttle_total_time_ms', 'package_throttle_count', 'package_throttle_total_time_ms')
 LIMITS = {
     'concurrent': dict(asym_foreign_pct=5.0, server_foreign_pct=30.0, client_foreign_pct=None, rate_fraction=0.98, freq_deviation=0.10,
@@ -197,12 +199,21 @@ def ac_online(sys_root=SYS):
     return values
 
 
+def process_usec(stat, tick=None):
+    if not stat or ')' not in stat:
+        return None
+    fields = stat.rsplit(')', 1)[1].split()
+    if len(fields) < 13:
+        return None
+    return (int(fields[11]) + int(fields[12])) * 1000000 // (tick or os.sysconf('SC_CLK_TCK'))
+
+
 class Sampler(threading.Thread):
     def __init__(self, server_cpu, sensor, interval=0.5, sys_root=SYS):
         super().__init__(daemon=True)
         self.server_cpu, self.sensor, self.interval, self.sys_root = server_cpu, sensor, interval, Path(sys_root)
         self.freq, self.temp, self.stop_flag = [], [], False
-        self.cgroup, self.cg_usage = None, []
+        self.cgroup, self.cg_usage, self.pid = None, [], None
 
     def run(self):
         path = self.sys_root / ('devices/system/cpu/cpu%d/cpufreq/scaling_cur_freq' % self.server_cpu)
@@ -220,7 +231,39 @@ class Sampler(threading.Thread):
                     m = re.search(r'usage_usec (\d+)', stat)
                     if m:
                         self.cg_usage.append((time.monotonic(), int(m.group(1))))
+            elif self.pid:
+                used = process_usec(read('/proc/%d/stat' % self.pid))
+                if used is not None:
+                    self.cg_usage.append((time.monotonic(), used))
             time.sleep(self.interval)
+
+
+def paced_argv(extra, keys, seconds, cpus, rnd):
+    options = dict(arg.partition('=')[::2] for arg in common(keys) + list(extra))
+    argv = ['--host', '127.0.0.1', '--threads', options['--threads'], '--connections', options['--clients'], '--cpus', cpus,
+            '--key-prefix', options['--key-prefix'], '--key-minimum', options['--key-minimum'], '--key-maximum', options['--key-maximum'],
+            '--data-size', options['--data-size'], '--pipeline', options.get('--pipeline', '1'), '--rates', options['--rate-limiting'],
+            '--seconds', str(seconds), '--repetition', str(rnd), *PACED_VALIDITY]
+    if '--command' in options:
+        argv += ['--command', options['--command']]
+    else:
+        argv += ['--ratio', options['--ratio']]
+    return argv
+
+
+def paced_start(out_dir, name, port, cpus, argv, sampler=None):
+    command = ['taskset', '-c', cpus, 'nice', '-n', '10', PACED, '--port', str(port), '--out', str(out_dir / (name + '.json'))] + argv
+    proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if sampler is not None:
+        sampler.pid = proc.pid
+    return dict(proc=proc, cname=None, out_dir=out_dir, name=name)
+
+
+def client_start(args, out_dir, name, port, cpus, key, seconds, sampler=None, rnd=0):
+    extra, target = WORKLOADS[key]
+    if target is not None and PACED:
+        return paced_start(out_dir, name, port, cpus, paced_argv(extra, args.keys, seconds, cpus, rnd), sampler)
+    return memtier_start(out_dir, name, port, cpus, common(args.keys) + extra + ['--test-time=%d' % seconds], sampler)
 
 
 def memtier_start(out_dir, name, port, cpus, args, sampler=None):
@@ -230,6 +273,7 @@ def memtier_start(out_dir, name, port, cpus, args, sampler=None):
             'memtier_benchmark', '--server=127.0.0.1', '--port=%d' % port, '--protocol=redis', '--hide-histogram',
             '--json-out-file=/out/%s.json' % name] + args
     ACTIVE_CONTAINERS.add(cname)
+    guard(cname, True)
     proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if sampler is not None:
         for _ in range(50):
@@ -249,24 +293,51 @@ def memtier_finish(handle, timeout=900):
     try:
         stdout, stderr = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        remove_container(cname)
+        if cname:
+            remove_container(cname)
+        else:
+            proc.kill()
+            proc.communicate()
         raise
-    ACTIVE_CONTAINERS.discard(cname)
+    if cname:
+        ACTIVE_CONTAINERS.discard(cname)
+        guard(cname, False)
     (out_dir / (name + '.log')).write_text(stdout + '\n----\n' + stderr)
     if proc.returncode:
-        raise RuntimeError('memtier %s rc=%d %s' % (name, proc.returncode, stderr[-500:]))
-    totals = json.loads((out_dir / (name + '.json')).read_text())['ALL STATS']['Totals']
+        raise RuntimeError('%s %s rc=%d %s' % ('memtier' if cname else 'paced client', name, proc.returncode, stderr[-500:]))
+    return client_result(json.loads((out_dir / (name + '.json')).read_text()))
+
+
+def client_result(data):
+    totals = data['ALL STATS']['Totals']
     lat = totals.get('Percentile Latencies', {})
-    return dict(ops=totals.get('Ops/sec'), p50=lat.get('p50.00'), p99=lat.get('p99.00'), p999=lat.get('p99.90'))
+    found = dict(ops=totals.get('Ops/sec'), p50=lat.get('p50.00'), p99=lat.get('p99.00'), p999=lat.get('p99.90'))
+    phases = (data.get('PACED') or {}).get('phases') or []
+    if phases:
+        found.update(client='paced', valid=bool(phases[0].get('valid')), invalid_reasons=[str(reason) for reason in phases[0].get('invalid_reasons') or []],
+                     lateness_us=phases[0].get('lateness_us'), client_cpu_cores=phases[0].get('client_cpu_cores'))
+    return found
 
 
 def memtier(out_dir, name, port, cpus, args, sampler=None, timeout=900):
     return memtier_finish(memtier_start(out_dir, name, port, cpus, args, sampler), timeout)
 
 
+def guard(cname, add):
+    folder = os.environ.get('ESKI_BENCH_GUARD')
+    if not folder:
+        return
+    path = Path(folder) / ('container-' + cname)
+    if add:
+        path.write_text(cname + '\n')
+    elif path.exists():
+        path.unlink()
+
+
 def remove_container(cname):
     subprocess.run(['docker', 'rm', '-f', cname], capture_output=True)
     ACTIVE_CONTAINERS.discard(cname)
+    guard(cname, False)
 
 
 def wait_ready(port, deadline=30):
@@ -365,14 +436,14 @@ def measure_sequential(args, rnd, variant, binary, extra, out_dir, sensor):
     try:
         memtier(out_dir, 'preload', args.port, args.client_cpus, preload(args.keys))
         for key in args.workloads.split(','):
-            extra_args, target = WORKLOADS[key]
-            memtier(out_dir, key + '-warmup', args.port, args.client_cpus, common(args.keys) + extra_args + ['--test-time=%d' % args.warmup])
+            _, target = WORKLOADS[key]
+            memtier_finish(client_start(args, out_dir, key + '-warmup', args.port, args.client_cpus, key, args.warmup, rnd=rnd))
             before = snapshot(args.port, server['proc'].pid, args.server_list)
             cb = cpu_times()
             sampler = Sampler(args.server_list[0], sensor)
             sampler.start()
             t0 = time.monotonic()
-            mt = memtier(out_dir, key, args.port, args.client_cpus, common(args.keys) + extra_args + ['--test-time=%d' % args.seconds], sampler)
+            mt = memtier_finish(client_start(args, out_dir, key, args.port, args.client_cpus, key, args.seconds, sampler, rnd))
             t1 = time.monotonic()
             ca = cpu_times()
             sampler.stop_flag = True
@@ -402,8 +473,8 @@ def measure_concurrent(args, rnd, variants, out, sensor):
         for h in handles:
             memtier_finish(h)
         for key in args.workloads.split(','):
-            extra_args, target = WORKLOADS[key]
-            handles = [memtier_start(l['dir'], key + '-warmup', l['slot']['port'], l['slot']['client_cpus'], common(args.keys) + extra_args + ['--test-time=%d' % args.warmup]) for l in lanes]
+            _, target = WORKLOADS[key]
+            handles = [client_start(args, l['dir'], key + '-warmup', l['slot']['port'], l['slot']['client_cpus'], key, args.warmup, rnd=rnd) for l in lanes]
             for h in handles:
                 memtier_finish(h)
             for l in lanes:
@@ -413,7 +484,7 @@ def measure_concurrent(args, rnd, variants, out, sensor):
             for l in lanes:
                 l['sampler'] = Sampler(l['server_list'][0], sensor)
                 l['sampler'].start()
-            handles = [memtier_start(l['dir'], key, l['slot']['port'], l['slot']['client_cpus'], common(args.keys) + extra_args + ['--test-time=%d' % args.seconds], l['sampler']) for l in lanes]
+            handles = [client_start(args, l['dir'], key, l['slot']['port'], l['slot']['client_cpus'], key, args.seconds, l['sampler'], rnd) for l in lanes]
             results = [memtier_finish(h) for h in handles]
             t1 = time.monotonic()
             ca = cpu_times()
@@ -453,6 +524,8 @@ def flags(row, limits):
         reasons.append('client_cpu_foreign_load')
     if row['target_ops'] and row['memtier']['ops'] < limits['rate_fraction'] * row['target_ops']:
         reasons.append('offered_rate_not_met')
+    if row['memtier'].get('valid') is False:
+        reasons.append('paced_client_invalid')
     if core_throttle_rate(row) > limits['core_throttle_per_s']:
         reasons.append('thermal_throttle')
     if any(v != '1' for v in (row.get('ac') or {}).values()):
@@ -629,11 +702,18 @@ def parser():
     p.add_argument('--freq-pair-tolerance', type=float, default=None)
     p.add_argument('--core-throttle-per-s', type=float, default=None)
     p.add_argument('--min-pairs', type=int, default=None)
+    p.add_argument('--memtier-image', default=MEMTIER, help='local image ID of the pinned memtier_benchmark')
+    p.add_argument('--paced', help='a built bench/paced_client.c: the fixed-rate workloads then come from its evenly paced open-loop schedule instead '
+                                   'of memtier\'s --rate-limiting, which sends each connection\'s requests in bursts; the preload and the maximum-rate '
+                                   'workloads stay on memtier')
     return p
 
 
 def main(argv=None):
+    global MEMTIER, PACED
     args = parser().parse_args(argv)
+    MEMTIER = args.memtier_image
+    PACED = str(Path(args.paced).resolve()) if args.paced else None
     unknown = [k for k in args.workloads.split(',') if k not in WORKLOADS]
     if unknown:
         raise SystemExit('unknown workloads: %s' % ', '.join(unknown))
@@ -667,7 +747,8 @@ def main(argv=None):
                 epp=read(SYS / ('devices/system/cpu/cpu%d/cpufreq/energy_performance_preference' % first)),
                 max_freq=read(SYS / ('devices/system/cpu/cpu%d/cpufreq/scaling_max_freq' % first)),
                 no_turbo=read(SYS / 'devices/system/cpu/intel_pstate/no_turbo'), rounds=args.rounds, seconds=args.seconds, warmup=args.warmup, keys=args.keys,
-                workloads=args.workloads.split(','), limits=limits, memtier_image=MEMTIER, argv=sys.argv if argv is None else ['bench/ab.py'] + list(argv),
+                workloads=args.workloads.split(','), limits=limits, memtier_image=MEMTIER,
+                fixed_rate_client=dict(tool='paced', binary=PACED, sha256=sha(PACED)) if PACED else dict(tool='memtier', rate_limiting=True), argv=sys.argv if argv is None else ['bench/ab.py'] + list(argv),
                 precheck=check, tool_sha256=sha(__file__))
     previous = signal.signal(signal.SIGTERM, interrupt)
     rows = []

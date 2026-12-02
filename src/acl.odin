@@ -44,6 +44,10 @@ Acl_Rule_Error :: enum u8 {
 	Malformed_Hash,
 	Duplicate_User,
 	Subcommand_First_Arg,
+	Labels_Off,
+	Bad_Label,
+	Owners_Off,
+	Bad_Owner,
 }
 
 Acl_User_Flag :: enum u8 {
@@ -103,6 +107,7 @@ Acl_User :: struct {
 	root:            ^Acl_Selector,
 	added_selectors: [dynamic]^Acl_Selector,
 	unrestricted:    bool,
+	labels:          Acl_Label_Rules,
 }
 
 Acl_Channel_Kind :: enum u8 {
@@ -219,6 +224,10 @@ acl_rule_error_text := [Acl_Rule_Error]string {
 	.Malformed_Hash         = "The password hash must be exactly 64 characters and contain only lowercase hexadecimal characters",
 	.Duplicate_User         = "Duplicate user found. A user can only be defined once in config files",
 	.Subcommand_First_Arg   = "Allowing first-arg of a subcommand is not supported",
+	.Labels_Off             = "Labels are not configured on this server",
+	.Bad_Label              = "Invalid label rule",
+	.Owners_Off             = "Owners are not enabled on this server",
+	.Bad_Owner              = "Invalid owner rule",
 }
 
 @(private = "file")
@@ -356,6 +365,12 @@ acl_lookup_name :: proc(name: []u8) -> int {
 	for b, i in name {
 		buf[i] = lower(b)
 	}
+	if id := acl_doc_index(string(buf[:len(name)])); id >= 0 {
+		return id
+	}
+	for b, i in name {
+		buf[i] = b - 32 if b >= 'a' && b <= 'z' else b
+	}
 	return acl_doc_index(string(buf[:len(name)]))
 }
 
@@ -370,7 +385,7 @@ acl_lookup_sub :: proc(base: int, sub: []u8) -> int {
 	buf[n] = '|'
 	n += 1
 	for b in sub {
-		buf[n] = lower(b)
+		buf[n] = command_subcommand_byte(name, b)
 		n += 1
 	}
 	id := acl_doc_index(string(buf[:n]))
@@ -865,7 +880,9 @@ acl_user_clear :: proc(u: ^Acl_User) {
 
 @(private = "file")
 acl_user_free :: proc(u: ^Acl_User) {
+	ft_cursor_remove_user(u)
 	acl_user_clear(u)
+	acl_label_rules_free(&u.labels)
 	delete(u.password_hashes)
 	delete(u.added_selectors)
 	delete(u.username)
@@ -876,6 +893,7 @@ acl_user_free :: proc(u: ^Acl_User) {
 acl_user_copy_into :: proc(dst: ^Acl_User, src: ^Acl_User) {
 	acl_user_clear(dst)
 	dst.attributes = src.attributes
+	acl_label_rules_copy(&dst.labels, &src.labels)
 	append(&dst.password_hashes, ..src.password_hashes[:])
 	dst.root = acl_selector_copy(src.root)
 	for s in src.added_selectors {
@@ -992,6 +1010,7 @@ acl_apply_user_keyword :: proc(u: ^Acl_User, keyword: Acl_User_Keyword) {
 		acl_drop_added_selectors(u)
 	case .Reset:
 		clear(&u.password_hashes)
+		acl_label_rules_reset(&u.labels)
 		u.attributes = {.Disabled, .Sanitize}
 		acl_drop_added_selectors(u)
 		acl_apply_selector_keyword(u.root, .Reset_Keys)
@@ -1030,6 +1049,9 @@ acl_apply_rule :: proc(u: ^Acl_User, rule: []u8) -> Acl_Rule_Error {
 			acl_apply_user_keyword(u, w.keyword)
 			return .None
 		}
+	}
+	if e, handled := acl_label_rule(&u.labels, rule); handled {
+		return e
 	}
 	switch rule[0] {
 	case '>', '<', '#', '!':
@@ -1175,6 +1197,7 @@ acl_describe_user :: proc(b: ^[dynamic]u8, u: ^Acl_User) {
 		sb_bytes(b, pw[:])
 		sb_byte(b, ' ')
 	}
+	acl_label_describe(b, &u.labels)
 	acl_describe_selector(b, u.root)
 	for s in u.added_selectors {
 		sb_str(b, " (")
@@ -1201,6 +1224,34 @@ acl_check_key :: proc(s: ^Acl_Selector, key: []u8, flags: Key_Flags) -> bool {
 		}
 		if glob_match(p.pattern, key, false) {
 			return true
+		}
+	}
+	return false
+}
+
+acl_read_covers_prefix :: proc(user: ^Acl_User, prefix: []u8) -> bool {
+	for i in 0 ..< 1 + len(user.added_selectors) {
+		selector := acl_selector_at(user, i)
+		if .Keys in selector.wildcards {
+			return true
+		}
+		for p in selector.key_patterns {
+			if .Read not_in p.perms || len(p.pattern) == 0 || p.pattern[len(p.pattern)-1] != '*' {
+				continue
+			}
+			if len(p.pattern) == 1 {
+				return true
+			}
+			if len(prefix) == 0 {
+				continue
+			}
+			escaped := false
+			for j := len(p.pattern)-2; j >= 0 && p.pattern[j] == '\\'; j -= 1 {
+				escaped = !escaped
+			}
+			if !escaped && glob_match(p.pattern, prefix, false) {
+				return true
+			}
 		}
 	}
 	return false
@@ -1278,7 +1329,11 @@ acl_selector_key_block :: proc(s: ^Acl_Selector, req: ^Acl_Request) -> (blocked:
 		return false, 0
 	}
 	for k in acl_request_keys(req) {
-		if !acl_check_key(s, req.argv[k.pos], k.flags) {
+		flags := k.flags
+		if .Json in cmd_docs[req.id].acl {
+			flags += {.Access} if .Ro in flags else {.Update}
+		}
+		if !acl_check_key(s, req.argv[k.pos], flags) {
 			return true, k.pos
 		}
 	}
@@ -1413,12 +1468,19 @@ acl_auth_required :: #force_inline proc(c: ^Conn) -> bool {
 
 @(private = "file")
 acl_set_conn_user :: proc(c: ^Conn, u: ^Acl_User, authed: bool) {
+	changed := c.user != u
+	if changed {
+		access_user_changed(c)
+	}
 	c.user = u
 	c.authed = authed
 	if authed {
 		c.ever_authed = true
 	}
 	acl_conn_refresh(c)
+	if changed {
+		access_user_settled(c)
+	}
 }
 
 acl_conn_reset :: proc(c: ^Conn) {
@@ -1717,7 +1779,6 @@ acl_selector_loses_channels :: proc(s: ^Acl_Selector, granted: [][]u8) -> bool {
 	return lost
 }
 
-@(private = "file")
 acl_evict_conn :: proc(c: ^Conn, self: ^Conn) {
 	acl_set_conn_user(c, acl_default, false)
 	c.close_after = true
@@ -1798,6 +1859,11 @@ acl_setuser_apply :: proc(self: ^Conn, existing: ^Acl_User, username: []u8, args
 	acl_user_copy_into(existing, draft)
 	acl_user_free(draft)
 	return ""
+}
+
+acl_label_changed :: proc(self: ^Conn, event: string, username: []u8, rules: [][]u8) {
+	access_acl_changed(self)
+	label_audit_acl(self, event, username, rules)
 }
 
 acl_update_default_password :: proc(password: string) {
@@ -2229,6 +2295,7 @@ acl_cmd_setuser :: proc(c: ^Conn, argv: [][]u8) {
 		return
 	}
 	acl_refresh_all()
+	acl_label_changed(c, "acl-setuser", username, argv[3:])
 	reply_ok(c)
 }
 
@@ -2258,6 +2325,8 @@ acl_cmd_deluser :: proc(c: ^Conn, argv: [][]u8) {
 				acl_evict_conn(other, c)
 			}
 		}
+		label_contexts_drop_login(u.username)
+		acl_label_changed(c, "acl-deluser", u.username, nil)
 		acl_user_free(u)
 		deleted += 1
 	}
@@ -2272,7 +2341,7 @@ acl_cmd_getuser :: proc(c: ^Conn, argv: [][]u8) {
 		reply_null(c)
 		return
 	}
-	reply_map(c, 6)
+	reply_map(c, 10 if owners_on else 9 if labels_on else 6)
 	reply_bulk_str(c, "flags")
 	n := 0
 	for f in Acl_User_Flag {
@@ -2280,11 +2349,17 @@ acl_cmd_getuser :: proc(c: ^Conn, argv: [][]u8) {
 			n += 1
 		}
 	}
+	if labels_on {
+		n += acl_label_flag_count(&u.labels)
+	}
 	reply_set(c, n)
 	for f in Acl_User_Flag {
 		if f in u.attributes {
 			reply_bulk_str(c, acl_user_flag_names[f])
 		}
+	}
+	if labels_on {
+		acl_label_reply_flags(c, &u.labels)
 	}
 	reply_bulk_str(c, "passwords")
 	reply_array(c, len(u.password_hashes))
@@ -2298,6 +2373,9 @@ acl_cmd_getuser :: proc(c: ^Conn, argv: [][]u8) {
 	for s in u.added_selectors {
 		reply_map(c, 3)
 		acl_reply_selector(c, s)
+	}
+	if labels_on {
+		acl_label_reply_fields(c, &u.labels)
 	}
 }
 
@@ -2346,6 +2424,7 @@ acl_cmd_load :: proc(c: ^Conn, argv: [][]u8) {
 		reply_error_bytes(c, scratch[:])
 		return
 	}
+	acl_label_changed(c, "acl-load", nil, nil)
 	reply_ok(c)
 }
 
