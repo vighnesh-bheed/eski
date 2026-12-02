@@ -183,7 +183,7 @@ zzl_last_in_lex_range :: proc(zl: [^]u8, r: ^Lex_Spec) -> [^]u8 {
 }
 
 zzl_find :: proc(zl: [^]u8, member: []u8) -> (eptr: [^]u8, score: f64, found: bool) {
-	p := lp.lp_find(zl, lp.lp_first(zl), member, 1)
+	p := lp.lp_member(zl, member, 1)
 	if p == nil {
 		return nil, 0, false
 	}

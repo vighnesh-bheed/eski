@@ -1,5 +1,8 @@
 package main
 
+import lb "label"
+import ow "owner"
+
 Notify_Class :: enum u16 {
 	Keyspace,
 	Keyevent,
@@ -65,13 +68,13 @@ notify_chan: [dynamic]u8
 
 notify :: #force_inline proc(class: Notify_Class, event: string, key: []u8) {
 	if class in notify_active {
-		notify_publish(event, key, cur_db().id)
+		notify_publish(event, key, cur_db().id, ow.Scope{cur_db().label, cur_db().owner})
 	}
 }
 
 notify_in :: #force_inline proc(class: Notify_Class, event: string, key: []u8, db: ^Db) {
 	if class in notify_active {
-		notify_publish(event, key, db.id)
+		notify_publish(event, key, db.id, ow.Scope{db.label, db.owner})
 	}
 }
 
@@ -103,11 +106,14 @@ signal_key_hooked :: #force_no_inline proc(key: []u8, db: ^Db, attributed: bool)
 		watch_touch(key, db)
 	}
 	if tracking_on {
-		tracking_invalidate_key(key, attributed)
+		tracking_invalidate_key(key, attributed, true, db.label if labels_on else lb.ID_NONE, db.owner)
 	}
 }
 
 key_expired_event :: proc(key: []u8, db: ^Db) {
+	if aof.feed {
+		aof_key_expired(db, key)
+	}
 	signal_key_expired(key, db)
 	notify_in(.Expired, "expired", key, db)
 }
@@ -120,7 +126,7 @@ notify_put_db :: proc(b: ^[dynamic]u8, dbid: int) {
 }
 
 @(cold)
-notify_publish :: #force_no_inline proc(event: string, key: []u8, dbid: int) {
+notify_publish :: #force_no_inline proc(event: string, key: []u8, dbid: int, key_scope := ow.SHARED_BOTTOM) {
 	if len(ps_maps[.Channel]) == 0 && len(ps_patterns) == 0 {
 		return
 	}
@@ -131,7 +137,7 @@ notify_publish :: #force_no_inline proc(event: string, key: []u8, dbid: int) {
 		notify_put_db(b, dbid)
 		append(b, "__:")
 		append(b, ..key)
-		ps_publish(b[:], transmute([]u8)event, .Channel)
+		ps_publish(b[:], transmute([]u8)event, .Channel, key_scope)
 	}
 	if .Keyevent in notify_config {
 		clear(b)
@@ -139,7 +145,7 @@ notify_publish :: #force_no_inline proc(event: string, key: []u8, dbid: int) {
 		notify_put_db(b, dbid)
 		append(b, "__:")
 		append(b, event)
-		ps_publish(b[:], key, .Channel)
+		ps_publish(b[:], key, .Channel, key_scope)
 	}
 	if cap(b) > NOTIFY_CHAN_KEEP {
 		delete(b^)

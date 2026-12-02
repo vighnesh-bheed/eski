@@ -80,9 +80,9 @@ debug_help := [?]string {
 	"    * DEBUG RELOAD NOSAVE NOFLUSH MERGE: add the contents of an existing RDB",
 	"      file to the database.",
 	"SET-ACTIVE-EXPIRE <0|1>",
-	"    Setting it to 0 disables expiring keys (and hash-fields) in background ",
-	"    when they are not accessed (otherwise the default behavior). Setting it",
-	"    to 1 reenables back the default.",
+	"    With 0 the periodic background sweep that removes expired keys and hash",
+	"    fields is switched off, so they go only when a command touches them.",
+	"    With 1 the sweep runs again, which is the normal state.",
 	"QUICKLIST-PACKED-THRESHOLD <size>",
 	"    Sets the threshold for elements to be inserted as plain vs packed nodes",
 	"    Default value is 1GB, allows values up to 4GB. Setting to 0 restores to default.",
@@ -113,13 +113,29 @@ debug_help := [?]string {
 	"    Print this help.",
 }
 
+@(private = "file")
+DEBUG_HELP_SCOPES_BEFORE :: "ERROR "
+
+@(private = "file")
+debug_help_scopes := [?]string {
+	"DIGEST-SCOPES",
+	"    With a label scheme or owner mode: one hex signature over every copy with its",
+	"    scope, deadline and age, every vector set partition, and the quotas.",
+}
+
 debug_more :: proc(c: ^Conn, argv: [][]u8) -> bool {
 	sub := argv[1]
 	n := len(argv)
 	switch {
 	case n == 2 && eq_nocase(sub, "help"):
-		reply_array(c, len(debug_help))
+		extra := len(debug_help_scopes) if labels_on else 0
+		reply_array(c, len(debug_help) + extra)
 		for line in debug_help {
+			if extra > 0 && len(line) > len(DEBUG_HELP_SCOPES_BEFORE) && line[:len(DEBUG_HELP_SCOPES_BEFORE)] == DEBUG_HELP_SCOPES_BEFORE {
+				for more in debug_help_scopes {
+					reply_simple(c, more)
+				}
+			}
 			reply_simple(c, line)
 		}
 	case n == 3 && eq_nocase(sub, "log"):
@@ -141,6 +157,10 @@ debug_more :: proc(c: ^Conn, argv: [][]u8) -> bool {
 		reply_ok(c)
 	case n == 3 && eq_nocase(sub, "error"):
 		debug_error(c, argv[2])
+	case labels_on && n == 2 && eq_nocase(sub, "charge-check"):
+		debug_charge_check(c)
+	case labels_on && n == 3 && eq_nocase(sub, "charge-skew"):
+		debug_charge_skew(c, argv[2])
 	case n >= 3 && eq_nocase(sub, "htstats-key"):
 		debug_htstats_key(c, argv[2], n >= 4 && eq_nocase(argv[3], "full"))
 	case n == 2 && eq_nocase(sub, "change-repl-id"):
@@ -450,24 +470,34 @@ debug_htstats_key :: proc(c: ^Conn, key: []u8, full: bool) {
 	found := false
 	if h := ht.Hash(entry_object(e, .Hash)); h != nil && h.encoding == .Hashtable {
 		t := h.table
-		count = 2 if t.resize != nil else 1
-		for i in 0 ..< count {
-			bank := 1 - i if count == 2 else 0
-			slots, cap := ht.table_bank(t, bank)
-			s := &stats[i]
-			s.size = cap
-			s.used = t.count
-			if t.resize != nil {
-				s.used = t.resize.old_count if bank == 1 else t.count - t.resize.old_count
-			}
+		if t == nil {
+			only := &stats[0]
+			only.size, only.used = ht.compact_shape(h)
 			if full {
-				counts := home_counts(cap)
-				for j in 0 ..< cap {
-					if ht.blob_live(slots[j].blob) {
-						counts[slots[j].hash & u64(cap - 1)] += 1
-					}
+				homes := home_counts(only.size)
+				ht.compact_homes(h, homes)
+				ht_stats_add(only, homes)
+			}
+		} else {
+			count = 2 if t.resize != nil else 1
+			for i in 0 ..< count {
+				bank := 1 - i if count == 2 else 0
+				slots, cap := ht.table_bank(t, bank)
+				s := &stats[i]
+				s.size = cap
+				s.used = t.count
+				if t.resize != nil {
+					s.used = t.resize.old_count if bank == 1 else t.count - t.resize.old_count
 				}
-				ht_stats_add(s, counts)
+				if full {
+					counts := home_counts(cap)
+					for j in 0 ..< cap {
+						if ht.blob_live(slots[j].blob) {
+							counts[slots[j].hash & u64(cap - 1)] += 1
+						}
+					}
+					ht_stats_add(s, counts)
+				}
 			}
 		}
 		found = true

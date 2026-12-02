@@ -359,6 +359,10 @@
       "purpose": "Validate unpack result count with widened arithmetic before stack reservation and avoid final signed index overflow"
     },
     {
+      "path": "patches/lua-finalizer-scope.patch",
+      "purpose": "Guard proxy finalizer dispatch with active and installation scopes while preserving the original collector schedule and physical memory accounting"
+    },
+    {
       "path": "patches/lua-line-count-error.patch",
       "purpose": "Report the lexer line-count boundary without consulting a token that has not been produced"
     }

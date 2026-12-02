@@ -5,6 +5,7 @@ import "core:net"
 import "core:sys/linux"
 import "rdb"
 import "sysclock"
+import vt "vsettype"
 
 ERR_BUSYKEY :: "BUSYKEY Target key name already exists."
 
@@ -133,6 +134,7 @@ Migrate_Outcome :: struct {
 	acked:      int,
 }
 
+
 restore_keyspace_event :: proc(db: ^Db, key: []u8) {
 	signal_key_in(key, db)
 	notify_in(.Generic, "restore", key, db)
@@ -140,7 +142,9 @@ restore_keyspace_event :: proc(db: ^Db, key: []u8) {
 
 dump_payload :: proc(w: ^rdb.Writer, key: []u8, v: Slot_Value) {
 	start := w.len
-	persist_write_value(w, key, v, false)
+	if !persist_write_value(w, key, v, false) {
+		return
+	}
 	rdb.put_u8(w, u8(rdb.RDB_VERSION & 0xff))
 	rdb.put_u8(w, u8((rdb.RDB_VERSION >> 8) & 0xff))
 	sum := rdb.crc64(0, w.buf[start:w.len])
@@ -174,6 +178,13 @@ cmd_dump :: proc(c: ^Conn, argv: [][]u8) {
 		return
 	}
 	v := dump_value_of(e)
+	if labels_on && v.obj != nil && v.type == .Vectorset {
+		a := label_vt_access()
+		if _, seen := vset_view(cast(vt.Vset)v.obj, &a); !seen {
+			reply_null(c)
+			return
+		}
+	}
 	w: rdb.Writer
 	rdb.writer_init_mem(&w, pst.compression, false)
 	defer rdb.writer_destroy(&w)
@@ -234,6 +245,9 @@ restore_options :: proc(c: ^Conn, args: [][]u8) -> (opts: Restore_Options, ok: b
 
 @(private = "file")
 restore_deep :: proc(c: ^Conn) -> bool {
+	if labels_on {
+		return true
+	}
 	if !persist_deep_sanitize(true) {
 		return false
 	}
@@ -250,8 +264,16 @@ restore_decode :: proc(r: ^rdb.Reader, payload: []u8, deep: bool) -> (v: Loaded_
 	if kind < 0 || !rdb.is_object_type(kind) {
 		return
 	}
-	v = persist_load_object(r, kind, deep)
-	if r.status != .Ok {
+	if kind == rdb.TYPE_MODULE_2 {
+		id := persist_module_id(r)
+		if id == JSON_RDB_MODULE {
+			r.end -= DUMP_TRAILER_LEN
+		}
+		v = persist_load_module(r, id)
+	} else {
+		v = persist_load_object(r, kind, deep)
+	}
+	if r.status != .Ok || (v.type == .Json && rdb.reader_remaining(r) != 0) {
 		if v.obj != nil {
 			persist_free_loaded(v)
 		}
@@ -312,7 +334,9 @@ cmd_restore :: proc(c: ^Conn, argv: [][]u8) {
 	defer rdb.reader_destroy(&r)
 	v, decoded := restore_decode(&r, payload, deep)
 	if !decoded {
-		reply_error(c, ERR_BAD_DATA_FORMAT)
+		refusal := vset_restore_refusal
+		vset_restore_refusal = ""
+		reply_error(c, refusal if refusal != "" else ERR_BAD_DATA_FORMAT)
 		return
 	}
 	db := cur_db()
@@ -334,7 +358,13 @@ cmd_restore :: proc(c: ^Conn, argv: [][]u8) {
 		return
 	}
 	e, _ := db_upsert_timed(key, min(at, MAX_EXPIRE_MS))
-	persist_attach(e, key, v)
+	if labels_on && v.type == .Vectorset {
+		s := cast(vt.Vset)v.obj
+		entry_object_attach(e, s, .Vectorset, .Raw, 0)
+		label_vset_settle(db.id, label_vset_none(), s)
+	} else {
+		persist_attach(e, key, v)
+	}
 	if at != 0 {
 		entry_set_expire(e, min(at, MAX_EXPIRE_MS))
 	}
@@ -811,6 +841,9 @@ migrate_collect :: proc(req: ^Migrate_Request) -> int {
 		}
 		w.len = 0
 		dump_payload(&w, key, dump_value_of(e))
+		if w.failed {
+			return -1
+		}
 		digits: [24]u8
 		k := format_i64(raw_data(digits[:]), ttl)
 		if req.replace {
@@ -974,7 +1007,12 @@ migrate_answer :: proc(c: ^Conn, o: ^Migrate_Outcome) {
 
 @(private = "file")
 migrate_run :: proc(c: ^Conn, req: ^Migrate_Request) {
-	if present := migrate_collect(req); present == 0 {
+	present := migrate_collect(req)
+	if present < 0 {
+		reply_error(c, ERR_MIGRATE_WRITE)
+		return
+	}
+	if present == 0 {
 		reply_simple(c, "NOKEY")
 		pst.dirty_explicit = true
 		return

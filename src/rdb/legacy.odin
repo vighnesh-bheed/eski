@@ -412,6 +412,7 @@ Pack_Audit :: struct {
 	names:      Dup_Set,
 	floor:      i64,
 	open_ended: bool,
+	deep:       bool,
 }
 
 @(private)
@@ -437,6 +438,9 @@ audit_element :: proc(at: [^]u8, declared_count: u32, state: rawptr) -> bool {
 	column := audit.visited % audit.width
 	audit.visited += 1
 	if column == 0 {
+		if !audit.deep {
+			return true
+		}
 		scratch: [lp.DECIMAL_BUFFER_BYTES]u8
 		return dup_add(&audit.names, lp.lp_get_bytes(at, &scratch))
 	}
@@ -448,10 +452,7 @@ lp_validate_dups :: proc(blob: []u8, deep: bool, stride: int) -> bool {
 		return false
 	}
 	pack, size := raw_data(blob), u64(len(blob))
-	if !deep {
-		return lp.lp_validate_integrity(pack, size, false, nil, nil)
-	}
-	audit := Pack_Audit{width = stride}
+	audit := Pack_Audit{width = stride, deep = deep}
 	defer dup_destroy(&audit.names)
 	return lp.lp_validate_integrity(pack, size, true, audit_element, &audit) && audit.visited % stride == 0
 }

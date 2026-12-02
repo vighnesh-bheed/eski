@@ -1,0 +1,49 @@
+{
+ "schema": "eski-vector-databases-pins-v1",
+ "images": {
+  "qdrant": {
+   "repository": "docker.io/qdrant/qdrant",
+   "tag": "v1.20.3",
+   "digest": "sha256:688a2aad51c5d5321b475f797ba54d706c712988b80a20d4a56bc70b321f3649"
+  },
+  "pgvector": {
+   "repository": "docker.io/pgvector/pgvector",
+   "tag": "0.8.7-pg18",
+   "digest": "sha256:38681dc6eaf55308e2a4c6de392d131652dcfac70e1263e35cd9b5ea3fe39782"
+  }
+ },
+ "dataset": {
+  "name": "dbpedia-openai-1536",
+  "title": "DBpedia entities embedded with OpenAI text-embedding-ada-002, 1536 dimensions",
+  "repository": "KShivendu/dbpedia-entities-openai-1M",
+  "revision": "af9b8869cc2d8debbd254d77737865bb09a2067f",
+  "prefix": "data/train-",
+  "column": "openai",
+  "dim": 1536,
+  "metric": "cosine",
+  "base": 100000,
+  "queries": 1000,
+  "subsets": [5000, 100000],
+  "use": "measurement only on the rented host; never redistributed and never committed",
+  "files": [
+   {
+    "path": "data/train-00000-of-00026-3c7b99d1c7eda36e.parquet",
+    "local": "dbpedia-openai-1536-00.parquet",
+    "bytes": 366570546,
+    "sha256": "81c446646185677e1c8a348595064acd8ebd51b23b1159281aec050f9bd3f1db"
+   },
+   {
+    "path": "data/train-00001-of-00026-2b24035a6390fdcb.parquet",
+    "local": "dbpedia-openai-1536-01.parquet",
+    "bytes": 361784660,
+    "sha256": "3312fdf9f4e5787017abf696d7e62f0e52f78f5d618484fd2549b9385eab4f43"
+   },
+   {
+    "path": "data/train-00002-of-00026-b05ce48965853dad.parquet",
+    "local": "dbpedia-openai-1536-02.parquet",
+    "bytes": 366492050,
+    "sha256": "42f31fab88c22717cf79da46e768ccd2bf987f979e485cd8659257bbca3d41cb"
+   }
+  ]
+ }
+}

@@ -10,6 +10,7 @@ sys.path.insert(0, str(ROOT / 'test/threading'))
 from support import Server, info, wait_for
 
 BINARY = ROOT / 'bin/eski'
+COMPUTE_THREADS = 0
 
 
 def footprint(client):
@@ -28,12 +29,12 @@ def add_metadata(client, kind, name):
 
 class ClientMetadata(unittest.TestCase):
     def server(self):
-        server = Server(BINARY, workers=0, arguments=('--keyspace-threads', '2'), queue_ping=True)
+        server = Server(BINARY, workers=COMPUTE_THREADS, arguments=('--keyspace-threads', '2'), queue_ping=True)
         self.addCleanup(server.close)
         server.start()
         return server
 
-    def shared_transfer(self, kind):
+    def holder_charge(self, kind):
         server = self.server()
         a, b = server.client(), server.client()
         a.call('HELLO', 3)
@@ -47,10 +48,13 @@ class ClientMetadata(unittest.TestCase):
                 client.read()
         before_a, before_b = footprint(a), footprint(b)
         add_metadata(a, kind, key)
+        alone = footprint(a)
         add_metadata(b, kind, key)
         first, second = footprint(a), footprint(b)
         self.assertGreater(first - before_a, len(key))
-        self.assertLess(second - before_b, len(key))
+        self.assertGreater(second - before_b, len(key))
+        self.assertEqual(first, alone, 'a second holder must not change the first holder\'s figure')
+        self.assertEqual(first - before_a, second - before_b)
         if kind == 'watch':
             a.call('UNWATCH')
         elif kind == 'subscription':
@@ -59,17 +63,17 @@ class ClientMetadata(unittest.TestCase):
         else:
             a.call('CLIENT', 'TRACKING', 'OFF')
         self.assertLess(footprint(a), first - len(key))
-        self.assertGreater(footprint(b), second + len(key))
+        self.assertEqual(footprint(b), second, 'a holder leaving must not change another holder\'s figure')
         self.assertIsInstance(b.call('CLIENT', 'ID'), int)
 
-    def test_watched_key_ownership_is_counted_once_and_transferred(self):
-        self.shared_transfer('watch')
+    def test_watched_key_is_charged_to_each_holder_alone(self):
+        self.holder_charge('watch')
 
-    def test_subscription_ownership_is_counted_once_and_transferred(self):
-        self.shared_transfer('subscription')
+    def test_subscription_is_charged_to_each_holder_alone(self):
+        self.holder_charge('subscription')
 
-    def test_tracking_prefix_ownership_is_counted_once_and_transferred(self):
-        self.shared_transfer('prefix')
+    def test_tracking_prefix_is_charged_to_each_holder_alone(self):
+        self.holder_charge('prefix')
 
     def test_metadata_pressure_evicts_and_recovers_without_disabling_workers(self):
         for kind in ('watch', 'subscription', 'prefix'):
@@ -120,11 +124,13 @@ class ClientMetadata(unittest.TestCase):
 
 
 def main():
-    global BINARY
+    global BINARY, COMPUTE_THREADS
     parser = argparse.ArgumentParser()
     parser.add_argument('--server', type=Path, default=BINARY)
+    parser.add_argument('--compute-threads', type=int, default=0)
     args = parser.parse_args()
     BINARY = args.server.resolve()
+    COMPUTE_THREADS = args.compute_threads
     if not BINARY.is_file():
         parser.error('existing server binary required')
     signal.alarm(120)

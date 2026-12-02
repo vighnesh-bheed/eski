@@ -1,6 +1,8 @@
 package main
 
 import "base:intrinsics"
+import lb "label"
+import ow "owner"
 
 Tx_Flag :: enum u8 {
 	Multi,
@@ -19,7 +21,11 @@ Watched_Key :: struct {
 	key:     string,
 	expired: bool,
 	present: bool,
+	label:   lb.Id,
+	owner:   ow.Owner,
 }
+
+#assert(size_of(Watched_Key) == 32)
 
 Watcher :: struct {
 	c:   ^Conn,
@@ -32,7 +38,7 @@ Watch_Key :: struct {
 }
 
 Tx_State :: struct {
-	metadata_accounted, watch_shared: int,
+	metadata_accounted, watch_held: int,
 	cmds:    [dynamic]Tx_Cmd,
 	spans:   [dynamic][2]int,
 	bytes:   [dynamic]u8,
@@ -64,6 +70,11 @@ ERR_WATCH_IN_MULTI :: "ERR WATCH inside MULTI is not allowed"
 @(private = "file")
 TX_ARG_SLOT :: 8
 
+@(private = "file")
+TX_QUEUED_ARGUMENT_EXTRA :: REQUEST_ARGUMENT_BYTES - TX_ARG_SLOT
+
+tx_queued_extra: int
+
 tx_multi_count: int
 
 watch_total: int
@@ -75,6 +86,8 @@ watch_dbs: []map[string]^Watch_Key
 deny_blocking: bool
 
 tx_exec_conn: ^Conn
+
+tx_clock_owed: bool
 
 tx_exec_argv_mem: int
 
@@ -119,6 +132,7 @@ tx_shrink :: proc(a: ^[dynamic]$T) {
 tx_clear_queue :: proc(st: ^Tx_State) {
 	tx_mem_total -= st.mem
 	st.mem = 0
+	tx_queued_extra -= len(st.cmds) * QUEUED_COMMAND_BYTES + len(st.spans) * TX_QUEUED_ARGUMENT_EXTRA
 	tx_shrink(&st.cmds)
 	tx_shrink(&st.spans)
 	tx_shrink(&st.bytes)
@@ -245,9 +259,16 @@ command_flags :: proc(cmd: ^Command, argv: [][]u8) -> Cmd_Flags {
 	return spec.flags
 }
 
+command_denies_oom :: proc(cmd: ^Command, argv: [][]u8) -> bool {
+	if .Denyoom in command_flags(cmd, argv) {
+		return true
+	}
+	return lua_is_eval(cmd) && lua_outer_denyoom(cmd, argv)
+}
+
 oom_denied :: proc(c: ^Conn, cmd: ^Command, argv: [][]u8) -> bool {
 	if cmd.handler != cmd_exec {
-		return .Denyoom in command_flags(cmd, argv)
+		return command_denies_oom(cmd, argv)
 	}
 	st := c.tx
 	if st == nil || .Multi not_in c.txf {
@@ -255,7 +276,7 @@ oom_denied :: proc(c: ^Conn, cmd: ^Command, argv: [][]u8) -> bool {
 	}
 	tx_fill_argv(st)
 	for q in st.cmds {
-		if .Denyoom in command_flags(q.cmd, tx_args(st, q)) {
+		if command_denies_oom(q.cmd, tx_args(st, q)) {
 			return true
 		}
 	}
@@ -328,7 +349,7 @@ tx_queue :: proc(c: ^Conn, cmd: ^Command, argv: [][]u8) {
 		tx_flag(c)
 		return
 	}
-	if c.txf & {.Dirty_Exec, .Dirty_Cas} != {} {
+	if .Dirty_Exec in c.txf || (.Dirty_Cas in c.txf && !labels_on) {
 		reply_simple(c, "QUEUED")
 		return
 	}
@@ -344,6 +365,7 @@ tx_queue :: proc(c: ^Conn, cmd: ^Command, argv: [][]u8) {
 	append(&st.cmds, Tx_Cmd{cmd, first, len(argv)})
 	st.mem += cost
 	tx_mem_total += cost
+	tx_queued_extra += QUEUED_COMMAND_BYTES + len(argv) * TX_QUEUED_ARGUMENT_EXTRA
 	reply_simple(c, "QUEUED")
 }
 
@@ -413,6 +435,14 @@ tx_run :: proc(c: ^Conn, exec_argv: [][]u8) {
 		notices := len(c.pubsub.deferred) if c.pubsub != nil else 0
 		hot := stat_of(cmd)
 		db_cur = c.db
+		if labels_on {
+			if refusal := label_step(c.db, cmd, args); refusal != "" {
+				stat_cur = nil
+				reply_error(c, refusal)
+				tx_reply_step(c, pending, closing)
+				continue
+			}
+		}
 		store_no_touch = .No_Touch in c.flags && cmd.handler != cmd_touch
 		dirty := pst.dirty
 		if aof.feed {
@@ -420,8 +450,12 @@ tx_run :: proc(c: ^Conn, exec_argv: [][]u8) {
 		}
 		stat_cur = &hot.stats
 		t0 := mono_now()
+		settled := compute_settle_ticks
 		cmd.handler(c, args)
-		ticks := mono_now() - t0
+		if labels_on && access_needs_session(cmd, args) && access_holds_push(c) {
+			access_pin_bound(c)
+		}
+		ticks := compute_own_ticks(t0, settled)
 		if ticks < hot.limit_ticks {
 			#no_bounds_check hot.small[(ticks * mono_mul) >> 32] += 1
 			srv.stat_commands += 1
@@ -463,6 +497,10 @@ tx_run :: proc(c: ^Conn, exec_argv: [][]u8) {
 	deny_blocking = outer_deny
 	tx_exec_conn = outer_conn
 	tx_exec_argv_mem = outer_mem
+	if tx_exec_conn == nil && tx_clock_owed {
+		tx_clock_owed = false
+		update_clock()
+	}
 	tx_reply_managed = true
 	tx_leave(c)
 }
@@ -488,22 +526,33 @@ cmd_discard :: proc(c: ^Conn, argv: [][]u8) {
 	reply_ok(c)
 }
 
-cmd_exec :: proc(c: ^Conn, argv: [][]u8) {
+tx_exec_gate :: proc(c: ^Conn) -> bool {
 	if .Multi not_in c.txf {
 		reply_error(c, ERR_EXEC_WITHOUT_MULTI)
-		return
+		return true
 	}
 	if .Dirty_Exec in c.txf {
 		reply_error(c, ERR_EXECABORT)
 		tx_discard(c)
-		return
+		return true
+	}
+	if labels_on && access_watch_differs(c) {
+		reply_error(c, access_watch_refusal(c))
+		tx_discard(c)
+		return true
 	}
 	if .Dirty_Cas in c.txf || watch_expired_since(c) {
 		reply_null_array(c)
 		tx_discard(c)
-		return
+		return true
 	}
-	tx_run(c, argv)
+	return false
+}
+
+cmd_exec :: proc(c: ^Conn, argv: [][]u8) {
+	if !tx_exec_gate(c) {
+		tx_run(c, argv)
+	}
 }
 
 cmd_watch :: proc(c: ^Conn, argv: [][]u8) {
@@ -511,7 +560,10 @@ cmd_watch :: proc(c: ^Conn, argv: [][]u8) {
 		reply_error(c, ERR_WATCH_IN_MULTI)
 		return
 	}
-	if .Dirty_Cas in c.txf {
+	if labels_on {
+		access_watch_note(c)
+	}
+	if .Dirty_Cas in c.txf && !labels_on {
 		reply_ok(c)
 		return
 	}
@@ -573,11 +625,17 @@ watch_key :: proc(c: ^Conn, db: ^Db, key: []u8) {
 	} else if watch_holds(st, c, wk, db.id) {
 		return
 	}
-	exists, expired := db_key_state(db, key)
+	exists, expired: bool
+	if labels_on {
+		exists, expired = label_key_state(db.id, key, access.id, access.owner if owners_on else ow.SHARED)
+	} else {
+		exists, expired = db_key_state(db, key)
+	}
 	watch_metadata_adjust(wk, -1)
 	append(&wk.watchers, Watcher{c, len(st.watched)})
-	append(&st.watched, Watched_Key{db.id, wk.key, exists && expired, exists && !expired})
+	append(&st.watched, Watched_Key{db.id, wk.key, exists && expired, exists && !expired, access.id if labels_on else lb.BOTTOM_ID, access.owner if owners_on else ow.SHARED})
 	watch_metadata_adjust(wk, 1)
+	watch_metadata_hold(st, wk, 1)
 	client_metadata_sync(c)
 	if len(st.watched) == 1 {
 		watch_clients += 1
@@ -601,6 +659,7 @@ watch_release :: proc(c: ^Conn) {
 			}
 		}
 		watch_metadata_adjust(wk, 1)
+		watch_metadata_hold(st, wk, -1)
 		if len(wk.watchers) == 0 {
 			delete_key(m, w.key)
 			delete(wk.watchers)
@@ -619,6 +678,7 @@ watch_release :: proc(c: ^Conn) {
 
 watch_unwatch_all :: proc(c: ^Conn) {
 	c.txf -= {.Dirty_Cas}
+	access_watch_clear(c)
 	watch_release(c)
 }
 
@@ -626,7 +686,9 @@ watch_unwatch_all :: proc(c: ^Conn) {
 watch_mark :: #force_inline proc(c: ^Conn) {
 	if .Dirty_Cas not_in c.txf {
 		c.txf += {.Dirty_Cas}
-		append(&watch_victims, c)
+		if !labels_on {
+			append(&watch_victims, c)
+		}
 	}
 }
 
@@ -651,10 +713,16 @@ watch_touch :: proc(key: []u8, db: ^Db, known: bool = false, known_exists: bool 
 	for w in wk.watchers {
 		c := w.c
 		entry := &c.tx.watched[w.idx]
+		if labels_on && (.Dirty_Cas in c.txf || !watch_sees(entry, db)) {
+			continue
+		}
 		if entry.expired {
-			if !probed {
+			if !probed || labels_on {
 				if known {
 					gone = !known_exists
+				} else if labels_on {
+					exists, _ := label_key_state(db.id, key, entry.label, entry.owner)
+					gone = !exists
 				} else {
 					exists, _ := db_key_state(db, key)
 					gone = !exists
@@ -683,11 +751,17 @@ watch_db_replaced :: proc(emptied: ^Db, replaced: ^Db) {
 		if replaced != nil {
 			new_exists, new_expired = db_key_state(replaced, key)
 		}
+		if labels_on && !old_exists && !new_exists {
+			continue
+		}
 		live := (old_exists && !old_expired) || (new_exists && !new_expired)
 		old_stale := old_exists && old_expired
 		for w in wk.watchers {
 			c := w.c
 			entry := &c.tx.watched[w.idx]
+			if labels_on && (.Dirty_Cas in c.txf || !watch_sees(entry, emptied)) {
+				continue
+			}
 			if live || (old_stale && !entry.expired) {
 				watch_mark(c)
 			} else {
@@ -696,6 +770,41 @@ watch_db_replaced :: proc(emptied: ^Db, replaced: ^Db) {
 			}
 		}
 	}
+}
+
+watch_sees :: #force_inline proc(entry: ^Watched_Key, db: ^Db) -> bool {
+	return access_dominates(entry.label, db.label) && (!owners_on || ow.sees(entry.owner, db.owner))
+}
+
+watch_flush_views :: proc(dbi: int) {
+	if watch_total == 0 {
+		return
+	}
+	for id in 0 ..< len(watch_dbs) {
+		if dbi >= 0 && id != dbi {
+			continue
+		}
+		for _, wk in watch_dbs[id] {
+			key := transmute([]u8)wk.key
+			for w in wk.watchers {
+				if .Dirty_Cas in w.c.txf {
+					continue
+				}
+				entry := &w.c.tx.watched[w.idx]
+				exists, expired := label_key_state(id, key, entry.label, entry.owner)
+				if !exists {
+					continue
+				}
+				if !expired || !entry.expired {
+					watch_mark(w.c)
+				} else {
+					entry.expired = false
+					entry.present = false
+				}
+			}
+		}
+	}
+	watch_dirty_victims()
 }
 
 watch_flush :: proc(db: ^Db) {
@@ -716,9 +825,40 @@ watch_swap :: proc(a: int, b: int) {
 	if watch_total == 0 || a == b || a < 0 || b < 0 || a >= len(dbs) || b >= len(dbs) {
 		return
 	}
+	if labels_on {
+		watch_views_replaced(a, b)
+		watch_views_replaced(b, a)
+		watch_dirty_victims()
+		return
+	}
 	watch_db_replaced(&dbs[a], &dbs[b])
 	watch_db_replaced(&dbs[b], &dbs[a])
 	watch_dirty_victims()
+}
+
+@(private = "file")
+watch_views_replaced :: proc(id: int, other: int) {
+	if id >= len(watch_dbs) {
+		return
+	}
+	for _, wk in watch_dbs[id] {
+		key := transmute([]u8)wk.key
+		for w in wk.watchers {
+			if .Dirty_Cas in w.c.txf {
+				continue
+			}
+			entry := &w.c.tx.watched[w.idx]
+			old_exists, old_expired := label_key_state(id, key, entry.label, entry.owner)
+			new_exists, new_expired := label_key_state(other, key, entry.label, entry.owner)
+			live := (old_exists && !old_expired) || (new_exists && !new_expired)
+			if live || (old_exists && old_expired && !entry.expired) {
+				watch_mark(w.c)
+			} else {
+				entry.expired = new_exists && new_expired
+				entry.present = false
+			}
+		}
+	}
 }
 
 watch_expired_since :: proc(c: ^Conn) -> bool {
@@ -730,7 +870,12 @@ watch_expired_since :: proc(c: ^Conn) -> bool {
 		if w.expired {
 			continue
 		}
-		exists, expired := db_key_state(&dbs[w.db], transmute([]u8)w.key)
+		exists, expired: bool
+		if labels_on {
+			exists, expired = label_key_state(w.db, transmute([]u8)w.key, w.label, w.owner)
+		} else {
+			exists, expired = db_key_state(&dbs[w.db], transmute([]u8)w.key)
+		}
 		if w.present && (!exists || expired) {
 			return true
 		}
@@ -739,6 +884,18 @@ watch_expired_since :: proc(c: ^Conn) -> bool {
 		}
 	}
 	return false
+}
+
+tx_dirty_visible :: proc(c: ^Conn) -> bool {
+	if !labels_on || access.top || c.tx == nil {
+		return true
+	}
+	for w in c.tx.watched {
+		if !access_dominates(access.id, w.label) || (owners_on && !ow.sees(access_view_owner(), w.owner)) {
+			return false
+		}
+	}
+	return true
 }
 
 tx_client_fields :: proc(b: ^[dynamic]u8, c: ^Conn) {

@@ -34,6 +34,8 @@ Lua_Invocation :: struct {
 	argv: [][]u8,
 	function: bool,
 	db: ^Db,
+	outer_db: ^Db,
+	outer_db_expired: bool,
 	allow_oom: bool,
 	loading: bool,
 	propagation: i32,
@@ -53,7 +55,29 @@ lua_options :: proc() -> lr.Options {
 		max_depth = 0,
 		hook_count = 1000,
 		enable_deprecated_api = 1 if lua_enable_deprecated_api else 0,
+		isolate = 1 if labels_on else 0,
 	}
+}
+
+lua_scope_load :: proc(client: ^Conn, body: []u8, pinned: bool) -> ^Lua_Source {
+	digest := lua_digest(body)
+	if !lua_scope_room(digest, body) {
+		reply_error(client, ERR_OWNER_QUOTA_OOM)
+		return nil
+	}
+	fresh := lua_cache_find(digest) == nil
+	if fresh && !lua_source_prepare(client, body, digest) {
+		return nil
+	}
+	entry := lua_cache_hold(body, digest, pinned)
+	if entry == nil {
+		if fresh {
+			key := lua_digest_key(digest[:])
+			lr.eval_forget(lua_arg(key[:]))
+		}
+		reply_error(client, "OOM Lua source cache limit exceeded")
+	}
+	return entry
 }
 
 lua_arg :: proc(bytes: []u8) -> lr.Arg {
@@ -79,16 +103,53 @@ lua_outer_readonly :: proc(cmd: ^Command, argv: [][]u8) -> bool {
 		_, flags, _, err := lua_source_plan(argv[1])
 		return err == "" && flags & LUA_FLAG_NO_WRITES != 0
 	}
-	if cmd.handler == cmd_evalsha {
+	if cmd.handler == cmd_evalsha && !labels_on {
 		digest, good := lua_digest_parse(argv[1])
 		if good {
-			if entry := lua_cache_find(digest); entry != nil {
+			if entry := lua_cache_lookup(digest); entry != nil {
 				_, flags, _, err := lua_source_plan(entry.body)
 				return err == "" && flags & LUA_FLAG_NO_WRITES != 0
 			}
 		}
 	}
 	return false
+}
+
+lua_outer_denyoom :: proc(cmd: ^Command, argv: [][]u8) -> bool {
+	if cmd == nil || len(argv) < 2 {
+		return false
+	}
+	flags: u32
+	if cmd.handler == cmd_fcall || cmd.handler == cmd_fcall_ro {
+		library, _, info := lua_function_find(argv[1])
+		if library == nil {
+			return false
+		}
+		flags = info.flags
+	} else {
+		body: []u8
+		if cmd.handler == cmd_eval || cmd.handler == cmd_eval_ro {
+			body = argv[1]
+		} else if (cmd.handler == cmd_evalsha || cmd.handler == cmd_evalsha_ro) && !labels_on {
+			digest, good := lua_digest_parse(argv[1])
+			if !good {
+				return false
+			}
+			entry := lua_cache_lookup(digest)
+			if entry == nil {
+				return false
+			}
+			body = entry.body
+		} else {
+			return false
+		}
+		_, declared, flagged, err := lua_source_plan(body)
+		if err != "" || !flagged {
+			return false
+		}
+		flags = declared
+	}
+	return flags & (LUA_FLAG_NO_WRITES | LUA_FLAG_ALLOW_OOM) == 0
 }
 
 lua_outer_persistence_write :: proc(cmd: ^Command, argv: [][]u8) -> bool {
@@ -107,7 +168,7 @@ lua_outer_persistence_write :: proc(cmd: ^Command, argv: [][]u8) -> bool {
 		if !good {
 			return false
 		}
-		entry := lua_cache_find(digest)
+		entry := lua_cache_lookup(digest)
 		if entry == nil {
 			return false
 		}
@@ -124,7 +185,7 @@ lua_memory_used :: proc "contextless" () -> int {
 }
 
 lua_host_memory_used :: #force_inline proc "contextless" () -> int {
-	total := lua_cache_bytes + lua_retired_bytes + lua_library_host_memory()
+	total := lua_cache_bytes + lua_retired_bytes + lua_scope_bytes + lua_library_host_memory()
 	if run := lua_active; run != nil {
 		total += size_of(Lua_Invocation) + run.host_bytes + run.temporary_bytes + run.capture.wcap + lua_busy_memory(&run.busy) + cap(run.debug.input) + cap(run.debug.frame) + len(run.debug.parser.args)*size_of([]u8)
 	}
@@ -293,20 +354,6 @@ lua_command_writes :: proc(cmd: ^Command, spec: ^Cmd_Spec, argv: [][]u8) -> bool
 	return .Write in spec.flags || is_write_command(cmd.name, argv)
 }
 
-lua_mutation_returns_values :: proc(cmd: ^Command, argv: [][]u8) -> bool {
-	switch cmd.name {
-	case "getdel", "getex", "getset", "lpop", "rpop", "lmove", "rpoplpush", "lmpop", "spop", "zpopmin", "zpopmax", "zmpop", "xclaim", "xautoclaim", "georadius", "georadiusbymember":
-		return true
-	case "set":
-		for arg in argv[3:] {
-			if eq_nocase(arg, "get") {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 lua_inner_reject :: proc(run: ^Lua_Invocation, text: string) {
 	reply_error(&run.capture, text)
 	run.rejected = true
@@ -326,7 +373,7 @@ lua_inner :: proc(run: ^Lua_Invocation, argv: [][]u8) {
 		stat_reject(hot, argv)
 		return
 	}
-	if !lua_handler_allowed(cmd, spec) {
+	if !lua_handler_allowed(cmd, spec) || label_script_denied(cmd, argv) {
 		lua_inner_reject(run, "ERR This command is not allowed from script")
 		stat_reject(hot, argv)
 		return
@@ -346,6 +393,13 @@ lua_inner :: proc(run: ^Lua_Invocation, argv: [][]u8) {
 		stat_reject(hot, argv)
 		return
 	}
+	if labels_on {
+		if refusal := access_command_refusal(cmd, argv); refusal != "" {
+			lua_inner_reject(run, refusal)
+			stat_reject(hot, argv)
+			return
+		}
+	}
 	writing := lua_command_writes(cmd, spec, argv)
 	if run.readonly && writing {
 		lua_inner_reject(run, "ERR Write commands are not allowed from read-only scripts.")
@@ -354,22 +408,12 @@ lua_inner :: proc(run: ^Lua_Invocation, argv: [][]u8) {
 	}
 	if writing {
 		bound := u128(128) + u128(len(argv))*32
-		if lua_mutation_returns_values(cmd, argv) {
-			keys: [dynamic]int
-			command_keys(spec, argv, &keys)
-			for key_position in keys {
-				if key_position >= 0 && key_position < len(argv) {
-					bound += u128(len(argv[key_position])) + lua_store_reply_bound(run.db, argv[key_position])
-				}
-			}
-			delete(keys)
-		}
 		if bound > u128(run.capture_limit) {
 			run.capture_failed = true
 			return
 		}
 	}
-	if .Denyoom in spec.flags && !run.wrote && !run.allow_oom && maxmemory_bytes > 0 && u64(max(0, mem_used()-mem_not_counted())) > maxmemory_bytes {
+	if .Denyoom in spec.flags && !run.wrote && !run.allow_oom && maxmemory_bytes > 0 && memory_arrival_over {
 		lua_inner_reject(run, ERR_OOM)
 		stat_reject(hot, argv)
 		return
@@ -379,16 +423,23 @@ lua_inner :: proc(run: ^Lua_Invocation, argv: [][]u8) {
 		stat_reject(hot, argv)
 		return
 	}
-	saved_feed := aof.feed
-	if run.propagation & 1 == 0 {
-		aof.feed = false
-	}
-	defer aof.feed = saved_feed
 	saved_db, saved_touch, saved_stat, saved_deny := db_cur, store_no_touch, stat_cur, deny_blocking
 	defer {
 		db_cur, store_no_touch, stat_cur, deny_blocking = saved_db, saved_touch, saved_stat, saved_deny
 	}
 	db_cur, store_no_touch, deny_blocking = run.db, .No_Touch in run.source.flags && cmd.handler != cmd_touch, true
+	if labels_on {
+		if refusal := label_step(run.db, cmd, argv); refusal != "" {
+			lua_inner_reject(run, refusal)
+			stat_reject(hot, argv)
+			return
+		}
+	}
+	saved_feed := aof.feed
+	if run.propagation & 1 == 0 {
+		aof.feed = false
+	}
+	defer aof.feed = saved_feed
 	client.last_cmd = cmd.name
 	dirty := pst.dirty
 	if aof.feed {
@@ -397,15 +448,24 @@ lua_inner :: proc(run: ^Lua_Invocation, argv: [][]u8) {
 	stat_cur = &hot.stats
 	pst.dirty_explicit = false
 	start := mono_now()
+	settled := compute_settle_ticks
+	limit := run.capture_limit
+	if writing {
+		run.capture_limit = max(int)
+	}
 	cmd.handler(client, argv)
 	run.db = client.db
-	stat_call_slow(client, cmd, hot, argv, mono_now()-start)
+	stat_call_slow(client, cmd, hot, argv, compute_own_ticks(start, settled))
 	if client.blocked != .None || client.compute != nil || client.keyspace_inflight > 0 {
 		store_fatal("Lua inner dispatcher deferred execution invariant")
 	}
 	persist_note(client, cmd, argv, 0, dirty)
 	if pst.dirty != dirty || cmd.name == "publish" || cmd.name == "spublish" || cmd.name == "pfcount" {
 		run.wrote = true
+	}
+	run.capture_limit = limit
+	if client.wlen > limit {
+		run.capture_failed = true
 	}
 	if .Tracking in run.source.ps {
 		tracking_remember_keys(run.source, cmd, argv)
@@ -582,10 +642,15 @@ lua_eval_common :: proc(client: ^Conn, argv: [][]u8, digest_only, readonly: bool
 	if digest_only {
 		digest, ok := lua_digest_parse(argv[1])
 		if ok {
-			entry = lua_cache_find(digest, true)
+			entry = lua_cache_lookup(digest, true)
 		}
 		if entry == nil {
 			reply_error(client, LUA_ERR_NOSCRIPT)
+			return
+		}
+	} else if labels_on {
+		entry = lua_scope_load(client, argv[1], false)
+		if entry == nil {
 			return
 		}
 	} else {
@@ -619,7 +684,7 @@ lua_invoke :: proc(client: ^Conn, argv: [][]u8, numkeys: int, text: []u8, readon
 	debug_child := false
 	loading := aof.loading && client.fd < 0
 	allow_oom := loading || readonly || flags & LUA_FLAG_ALLOW_OOM != 0
-	if flagged && !allow_oom && maxmemory_bytes > 0 && u64(max(0, mem_used()-mem_not_counted())) > maxmemory_bytes {
+	if flagged && !allow_oom && maxmemory_bytes > 0 && memory_arrival_over {
 		reply_error(client, ERR_OOM)
 		return
 	}
@@ -643,6 +708,7 @@ lua_invoke :: proc(client: ^Conn, argv: [][]u8, numkeys: int, text: []u8, readon
 		run.debug.child = debug_child
 	}
 	saved_stat, saved_db, saved_touch, saved_ps, saved_deny := stat_cur, db_cur, store_no_touch, ps_exec, deny_blocking
+	run.outer_db = saved_db
 	lua_active = &run
 	ps_exec, deny_blocking = client, true
 	owned_effect_group := aof.feed && !aof.in_tx
@@ -672,11 +738,26 @@ lua_invoke :: proc(client: ^Conn, argv: [][]u8, numkeys: int, text: []u8, readon
 	if debug_mode == 2 {
 		plog(LOG_NOTICE, "Eski synchronous debugging eval session started")
 	}
+	home: ^Lua_Scope
+	outer_random: u64
+	if labels_on {
+		if lua_enable_deprecated_api {
+			options.finalizer_scope = u64(access.id) << 32 | u64(access.owner)
+			if access.operator { options.finalizer_scope |= u64(1) << 48 }
+			if access.top { options.finalizer_scope |= u64(1) << 49 }
+			if access.owner_named { options.finalizer_scope |= u64(1) << 50 }
+		}
+		home = lua_scope_of(access_scope(), true)
+		outer_random = lr.random_exchange(lua_scope_random(home))
+	}
 	if library == nil {
 		key := lua_digest_key(identifier)
 		result = lr.eval_cached(lua_arg(text), lua_arg(key[:]), c.size_t(numkeys), keys, c.size_t(argument_count), args, i32(client.resp), &options, &callbacks)
 	} else {
 		result = lr.library_call(library.handle, c.size_t(index), c.size_t(numkeys), keys, c.size_t(argument_count), args, i32(client.resp), &options, &callbacks)
+	}
+	if home != nil {
+		home.random = lr.random_exchange(outer_random)
 	}
 	defer lr.free_result(&result)
 	lua_note_runtime(&run, &result.stats)
@@ -795,6 +876,12 @@ cmd_script :: proc(client: ^Conn, argv: [][]u8) {
 			reply_wrong_args(client, "script|load")
 			return
 		}
+		if labels_on {
+			if entry := lua_scope_load(client, argv[2], true); entry != nil {
+				reply_bulk(client, entry.digest[:])
+			}
+			return
+		}
 		digest := lua_digest(argv[2])
 		if !lua_source_prepare(client, argv[2], digest) {
 			return
@@ -815,7 +902,7 @@ cmd_script :: proc(client: ^Conn, argv: [][]u8) {
 		reply_array(client, len(argv)-2)
 		for arg in argv[2:] {
 			digest, ok := lua_digest_parse(arg)
-			reply_int(client, 1 if ok && lua_cache_find(digest) != nil else 0)
+			reply_int(client, 1 if ok && lua_cache_lookup(digest) != nil else 0)
 		}
 	case eq_nocase(sub, "flush"):
 		asynchronous := cfg.lazyfree_lazy_user_flush

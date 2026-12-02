@@ -17,6 +17,7 @@ from support import Client, ServerError, encode
 
 BINARY = ROOT / 'bin/eski'
 WORKERS = 0
+COMPUTE_THREADS = 0
 
 
 class ReplayFixture:
@@ -41,7 +42,7 @@ class ReplayFixture:
                                          '--dir', str(self.directory), '--save', '', '--appendonly', 'yes',
                                          '--appendfilename', 'replay.aof', '--appendfsync', 'always',
                                          '--auto-aof-rewrite-percentage', '0', '--aof-load-truncated', 'no',
-                                         '--compute-threads', '0', '--keyspace-threads', str(WORKERS),
+                                         '--compute-threads', str(COMPUTE_THREADS), '--keyspace-threads', str(WORKERS),
                                          '--crash-memcheck-enabled', 'no', '--use-exit-on-panic', 'yes' if use_exit else 'no',
                                          '--propagation-error-behavior', mode], stdout=self.log,
                                         stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
@@ -136,13 +137,15 @@ class PropagationErrors(unittest.TestCase):
 
 
 def main():
-    global BINARY, WORKERS
+    global BINARY, WORKERS, COMPUTE_THREADS
     parser = argparse.ArgumentParser(description='Original AOF execution-policy, transaction and parse/CRC boundary regressions.')
     parser.add_argument('--server', type=Path, default=BINARY)
     parser.add_argument('--keyspace-threads', type=int, choices=(0, 2), default=0)
+    parser.add_argument('--compute-threads', type=int, default=0)
     args = parser.parse_args()
     BINARY = args.server.resolve()
     WORKERS = args.keyspace_threads
+    COMPUTE_THREADS = args.compute_threads
     signal.signal(signal.SIGALRM, lambda *_: sys.exit(124))
     signal.alarm(90)
     result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(PropagationErrors))

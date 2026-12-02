@@ -17,7 +17,7 @@ fi
 PORT="${ESKI_BITMAP_PORT:-6442}"
 ESKI_PORT="${ESKI_BITMAP_ESKI_PORT:-6441}"
 SERVER="${ESKI_BITMAP_SERVER:-1}"
-IMAGE="docker.io/library/redis:7"
+IMAGE="docker.io/library/redis:7.4.11@sha256:44960b3100c48159a66d28c18b0588c193492e25f7551d60e51dd464fc3eca5b"
 NAME="eski-bitmap-compare-$PORT"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/eski-bitmap-compare.XXXXXX")"
 ESKI_PID=""

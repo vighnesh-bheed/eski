@@ -46,11 +46,14 @@ keyspace_capture_execute :: proc(job: ^ks.Job) {
 			item.charge = actual; item.before.object_charge = actual
 		}
 	}
+	for &item in undo[:count] { item.record.changed = false }
 	keyspace_execute_kernel(job)
 	if !task.failed {
 		for &item in undo[:count] {
 			r := item.record
-			if task.dirty == 0 && task.subexpired == 0 { continue }
+			changed := r.changed
+			r.changed = changed || item.before.changed
+			if !changed || keyspace_canonical_record(task) || (task.dirty == 0 && task.subexpired == 0) { continue }
 			index := len(task.poststates)
 			if index >= len(task.poststate_storage) { store_fatal("keyspace poststate capacity invariant") }
 			payload: ^ks.Value

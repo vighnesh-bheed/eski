@@ -19,6 +19,15 @@ def stats(client):
     return dict(zip(result[::2], result[1::2]))
 
 
+def hash_table_banks(reply):
+    banks = [line for line in reply.splitlines() if line.startswith(b"Hash table ")]
+    main = b"Hash table 0 stats (main hash table):"
+    target = b"Hash table 1 stats (rehashing target):"
+    if banks not in ([main], [main, target]):
+        raise AssertionError(("unexpected DEBUG HTSTATS-KEY reply", reply))
+    return len(banks)
+
+
 def empty_tables(client):
     for _ in range(1000):
         if stats(client)[b"overhead.db.hashtable.lut"] == 0 and int(memory(client)["lazyfree_pending_objects"]) == 0:
@@ -59,7 +68,7 @@ def main():
         work = Path(temporary)
         with (work / "server.log").open("wb") as log:
             def start():
-                return subprocess.Popen([str(binary), "--port", str(args.port), "--dir", str(work), "--save", "", "--appendonly", "no"], cwd=work, stdout=log, stderr=log)
+                return subprocess.Popen([str(binary), "--port", str(args.port), "--bind", "127.0.0.1", "--dir", str(work), "--save", "", "--appendonly", "no"], cwd=work, stdout=log, stderr=log)
 
             process = start()
             client = ready(args.port, process)
@@ -80,7 +89,8 @@ def main():
                     assert stats(client)[b"overhead.db.hashtable.lut"] == 0, (protocol, stats(client))
                     checked += 4
                     client.check("SET", b"k" * 5000, b"v" * 5000)
-                    assert stats(client)[b"dataset.bytes"] == 10024
+                    usage = client.check("MEMORY", "USAGE", b"k" * 5000)
+                    assert stats(client)[b"dataset.bytes"] == usage - 19 >= 10024 + 3 * 8, (usage, stats(client)[b"dataset.bytes"])
                     client.check("FLUSHDB", "SYNC")
                     empty_tables(client)
                     assert stats(client)[b"dataset.bytes"] == 0

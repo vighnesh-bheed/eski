@@ -2,7 +2,9 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import threading
 import fnmatch
+import os
 from pathlib import Path
+import random
 import signal
 import sys
 import time
@@ -179,6 +181,93 @@ class Features(unittest.TestCase):
             self.assertEqual(c.call('XPENDING', 'stream', 'group')[0], 1)
             c.call('SELECT', 1)
             self.assertEqual(c.call('HGET', 'hash-copy', 'field'), b'value')
+
+    def test_logged_bytes_follow_the_change_and_survive_kill(self):
+        seed = 40
+        print('seed', seed, flush=True)
+        rng = random.Random(seed)
+        big = rng.randbytes(1 << 20)
+        elements = [rng.randbytes(40) for _ in range(20000)]
+        with Server(BINARY, workers=0, arguments=(
+                '--keyspace-threads', '4', '--keyspace-max-memory', str(256 << 20),
+                '--appendonly', 'yes', '--appendfsync', 'always', '--auto-aof-rewrite-percentage', '0'),
+                queue_ping=True) as server:
+            c = server.client()
+            wait_for(lambda: info(c, 'persistence').get('aof_rewrite_in_progress') == '0', label='initial AOF rewrite')
+            directory = server.directory / c.call('CONFIG', 'GET', 'appenddirname')[1].decode()
+
+            def logged():
+                return sum(path.stat().st_size for path in directory.glob('*.incr.aof'))
+
+            c.call('SET', 'big', big)
+            c.call('SET', 'range', big)
+            c.call('RPUSH', 'list', *elements)
+            c.call('LPUSH', 'left', *elements)
+            c.call('SADD', 'members', *elements)
+            c.call('ZADD', 'ranked', *[x for i, e in enumerate(elements) for x in (i, e)])
+            c.call('PFADD', 'counted', *elements)
+            c.call('SETBIT', 'bits', 8 << 20, 1)
+            start = logged()
+            for i in range(5):
+                self.worker_call('APPEND', 'big', 'y', client=c)
+                self.worker_call('SETRANGE', 'range', 7, 'z', client=c)
+                self.worker_call('RPUSH', 'list', 'one', client=c)
+                self.worker_call('RPUSHX', 'list', 'two', client=c)
+                self.worker_call('LPUSH', 'left', 'three', client=c)
+                self.worker_call('LPUSHX', 'left', 'four', client=c)
+                self.worker_call('LSET', 'list', 3, 'set%d' % i, client=c)
+                self.worker_call('LINSERT', 'list', 'BEFORE', 'one', 'inserted', client=c)
+                self.worker_call('LREM', 'list', 1, 'two', client=c)
+                self.worker_call('LPOP', 'left', client=c)
+                self.worker_call('RPOP', 'left', 2, client=c)
+                self.worker_call('LMOVE', 'list', 'left', 'LEFT', 'RIGHT', client=c)
+                self.worker_call('RPOPLPUSH', 'left', 'list', client=c)
+                self.worker_call('LMPOP', 2, 'missing', 'left', 'RIGHT', client=c)
+                self.worker_call('SADD', 'members', 'added%d' % i, client=c)
+                self.worker_call('SREM', 'members', elements[i], client=c)
+                self.worker_call('SMOVE', 'members', 'moved', elements[10 + i], client=c)
+                self.worker_call('ZADD', 'ranked', 'GT', 30000 + i, elements[20 + i], client=c)
+                self.worker_call('ZINCRBY', 'ranked', 0.5, elements[30 + i], client=c)
+                self.worker_call('ZREM', 'ranked', elements[40 + i], client=c)
+                self.worker_call('ZPOPMIN', 'ranked', 2, client=c)
+                self.worker_call('PFADD', 'counted', 'new%d' % i, client=c)
+                self.worker_call('SETBIT', 'bits', i * 9, 1, client=c)
+                self.worker_call('BITFIELD', 'bits', 'INCRBY', 'u8', 64 + 8 * i, 3, client=c)
+            self.worker_call('ZREMRANGEBYRANK', 'ranked', 0, 1, client=c)
+            self.worker_call('LTRIM', 'left', 1, -2, client=c)
+            small = logged() - start
+            self.assertLess(small, 16384, 'commands on large keys logged %d bytes' % small)
+            start = logged()
+            for i in range(5):
+                self.worker_call('COPY', 'big', 'copy%d' % i, 'REPLACE', client=c)
+            self.worker_call('RENAME', 'copy4', 'renamed', client=c)
+            self.worker_call('MOVE', 'renamed', 1, client=c)
+            self.worker_call('COPY', 'copy3', 'elsewhere', 'DB', 2, client=c)
+            copies = logged() - start
+            self.assertLess(copies, 8192, 'copies, a rename and a move logged %d bytes' % copies)
+            def state():
+                return {
+                    'big': c.call('GET', 'big'), 'range': c.call('GET', 'range'),
+                    'list': c.call('LRANGE', 'list', 0, -1), 'left': c.call('LRANGE', 'left', 0, -1),
+                    'members': sorted(c.call('SMEMBERS', 'members')), 'moved': sorted(c.call('SMEMBERS', 'moved')),
+                    'ranked': c.call('ZRANGE', 'ranked', 0, -1, 'WITHSCORES'), 'counted': c.call('PFCOUNT', 'counted'),
+                    'bits': c.call('GET', 'bits'),
+                    'copies': [c.call('GET', 'copy%d' % i) for i in range(5)],
+                    'relocated': [c.call('SELECT', 1), c.call('GET', 'renamed'), c.call('SELECT', 2), c.call('GET', 'elsewhere'), c.call('SELECT', 0)],
+                }
+
+            expected = state()
+            self.assertEqual(expected['big'], big + b'yyyyy')
+            self.assertEqual(len(expected['list']), 20010)
+            self.assertEqual(len(expected['moved']), 5)
+            self.assertEqual(expected['relocated'][1::2], [big + b'yyyyy', big + b'yyyyy'])
+            os.killpg(server.process.pid, signal.SIGKILL)
+            server.process.wait()
+            server.process = None
+            server.clients.clear()
+            server.start()
+            c = server.client()
+            self.assertEqual(state(), expected)
 
     def test_postimage_budget_failure_retries_once_without_duplicate_events(self):
         with Server(BINARY, workers=0, arguments=(
@@ -367,7 +456,7 @@ class Features(unittest.TestCase):
         c.call('CLIENT', 'PAUSE', 2000, 'WRITE')
         time.sleep(0.08)
         before = info(c, 'stats')
-        self.assertEqual(self.worker_call('GET', 'live'), b'value')
+        self.assertEqual(self.worker_call('GETRANGE', 'live', 0, -1), b'value')
         submitted = self.submitted()
         self.assertIsNone(c.call_before_ping('GET', 'expired'))
         self.assertIsNone(c.call_before_ping('HGET', 'hash', 'field'))

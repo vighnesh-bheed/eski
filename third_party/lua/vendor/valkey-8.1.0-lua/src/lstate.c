@@ -77,7 +77,7 @@ static void f_luaopen (lua_State *L, void *ud) {
   luaT_init(L);
   luaX_init(L);
   luaS_fix(luaS_newliteral(L, MEMERRMSG));
-  g->GCthreshold = 4*g->totalbytes;
+  g->GCthreshold = 4*luaC_bytes(g);
 }
 
 
@@ -112,6 +112,7 @@ static void close_state (lua_State *L) {
   luaZ_freebuffer(L, &g->buff);
   freestack(L, L);
   lua_assert(g->totalbytes == sizeof(LG));
+  lua_assert(luaC_bytes(g) == offsetof(LG, g.finalizer_scope));
   (*g->frealloc)(g->ud, fromstate(L), state_size(LG), 0);
 }
 
@@ -174,7 +175,9 @@ LUA_API lua_State *lua_newstate (lua_Alloc f, void *ud) {
   g->grayagain = NULL;
   g->weak = NULL;
   g->tmudata = NULL;
+  g->finalizer_scope = 1;
   g->totalbytes = sizeof(LG);
+  g->scopebytes = sizeof(LG) - offsetof(LG, g.finalizer_scope);
   g->gcpause = LUAI_GCPAUSE;
   g->gcstepmul = LUAI_GCMUL;
   g->gcdept = 0;

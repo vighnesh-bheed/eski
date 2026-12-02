@@ -49,7 +49,7 @@ keyspace_hash_execute :: proc(job: ^ks.Job) {
 	if minimum != ht.DEADLINE_UNSET { ht.registry_add(&registry, h, minimum) }
 	changed := false
 	reset_ttl := false
-	b := keyspace_object_builder(task, .Hash, h, len(argv) * 64)
+	b := keyspace_object_builder(task, .Hash, h, len(argv) * 64 + 2 * ht.compact_spared(h))
 	defer ks.free(&keyspace_pool, b.bytes)
 	if b.failed { return }
 	now := u64(task.now)
@@ -251,7 +251,7 @@ keyspace_hash_random :: proc(task: ^Keyspace_Task, h: ht.Hash, args: ht.Hrandfie
 		field, _ := ht.random_element(h); keyspace_hash_reply_value(b, field); return keyspace_builder_finish(task, b)
 	}
 	n := min(args.count, i64(ht.length(h))) if args.count >= 0 else -args.count
-	size := u128(n + i64(ht.length(h))) * (4 * size_of(ht.Value) + 128) + u128(n) * u128(ht.memory_usage(h))
+	size := u128(n + i64(ht.length(h))) * (4 * size_of(ht.Value) + 128) + u128(n) * u128(ht.memory_usage(h) + ht.compact_spared(h))
 	if size > u128(max(int)) || !ks.reserve_external(&keyspace_pool, int(size)) { task.failed = true; return false }
 	defer ks.release_external(&keyspace_pool, int(size))
 	fields := make([dynamic]ht.Value, 0, int(n)); defer delete(fields)
