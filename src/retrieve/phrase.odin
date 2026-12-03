@@ -3,6 +3,8 @@ package retrieve
 import "base:runtime"
 import "../sorted"
 
+UNBOUNDED :: -1
+
 Phrase :: struct {
 	using base:  Cursor,
 	terms:       []^Cursor,

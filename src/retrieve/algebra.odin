@@ -498,6 +498,18 @@ union_init :: proc(u: ^Union, children: []^Cursor, weight := 1.0, mode := Union_
 	return .None
 }
 
+union_destroy :: proc(u: ^Union) {
+	delete(u.children, u.allocator)
+	delete(u.heap, u.allocator)
+	delete(u.matched, u.allocator)
+	delete(raw_data(u.order)[:3 * len(u.children)], u.allocator)
+	u.children = nil
+}
+
+union_matched :: proc "contextless" (u: ^Union) -> []int {
+	return u.matched[:u.matched_len]
+}
+
 Difference :: struct {
 	using base: Cursor,
 	include:    ^Cursor,

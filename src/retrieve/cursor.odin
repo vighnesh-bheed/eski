@@ -2,6 +2,7 @@ package retrieve
 
 import "../postings"
 import "../roaring"
+import "../sorted"
 
 END :: max(u32)
 
@@ -69,6 +70,15 @@ block :: proc(c: ^Cursor) -> []u32 {
 	return c.ops.block(c)
 }
 
+collect_docs :: proc(c: ^Cursor, out: ^[dynamic]u32) -> Error {
+	for d := next(c); d != END; d = next(c) {
+		if _, err := append(out, d); err != nil {
+			return .Out_Of_Memory
+		}
+	}
+	return .None
+}
+
 Term_Cursor :: struct {
 	using base:      Cursor,
 	reader:          postings.Cursor,
@@ -117,6 +127,10 @@ term_cursor_init :: proc(t: ^Term_Cursor, list: ^postings.List, deleted: ^roarin
 	t.base = Cursor{doc = 0, cost = postings.cost(&t.reader), ops = &TERM_OPS}
 	t.leaf = leaf
 	t.position_fields = position_fields
+}
+
+term_cursor_destroy :: proc(t: ^Term_Cursor) {
+	postings.cursor_destroy(&t.reader)
 }
 
 Bitmap_Cursor :: struct {
@@ -180,6 +194,72 @@ bitmap_cursor_init :: proc(b: ^Bitmap_Cursor, bitmap: ^roaring.Bitmap, deleted: 
 		b.deleted = nil
 	}
 	b.leaf = leaf
+}
+
+Array_Cursor :: struct {
+	using base: Cursor,
+	docs:       []u32,
+	index:      int,
+	deleted:    ^roaring.Bitmap,
+	leaf:       Leaf,
+}
+
+array_settle :: proc(a: ^Array_Cursor) -> u32 {
+	for a.index < len(a.docs) {
+		d := a.docs[a.index]
+		if d != 0 && (a.deleted == nil || !roaring.contains(a.deleted, d)) {
+			a.doc = d
+			return d
+		}
+		a.index += 1
+	}
+	a.doc = END
+	return END
+}
+
+ARRAY_OPS := Ops {
+	next = proc(c: ^Cursor) -> u32 {
+		a := (^Array_Cursor)(c)
+		if a.doc == END {
+			return END
+		}
+		if a.doc != 0 {
+			a.index += 1
+		}
+		return array_settle(a)
+	},
+	advance = proc(c: ^Cursor, target: u32) -> u32 {
+		a := (^Array_Cursor)(c)
+		if a.doc != 0 && a.doc >= target {
+			return a.doc
+		}
+		a.index = sorted.gallop(a.docs, a.index, target)
+		return array_settle(a)
+	},
+	score = proc(c: ^Cursor, s: ^Scoring) -> f64 {
+		a := (^Array_Cursor)(c)
+		value := leaf_score(s, &a.leaf, Hit{frequency = 1})
+		trace_leaf(s, c, a.leaf, 1, "", value)
+		return value
+	},
+	block = proc(c: ^Cursor) -> []u32 {
+		a := (^Array_Cursor)(c)
+		if a.doc == END || a.doc == 0 {
+			return nil
+		}
+		return a.docs[a.index:]
+	},
+}
+
+array_cursor_init :: proc(a: ^Array_Cursor, docs: []u32, deleted: ^roaring.Bitmap, leaf: Leaf) {
+	a.base = Cursor{doc = 0, cost = u64(len(docs)), ops = &ARRAY_OPS}
+	a.docs = docs
+	a.index = 0
+	a.deleted = deleted
+	if deleted != nil && roaring.is_empty(deleted) {
+		a.deleted = nil
+	}
+	a.leaf = leaf
 }
 
 EMPTY_OPS := Ops {
