@@ -8,10 +8,13 @@ import unittest
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'test/threading'))
+sys.path.insert(0, str(ROOT / 'test/compatibility'))
 from support import Server, ServerError, info, wait_for
 
 BINARY = ROOT / 'bin/eski'
 KEYSPACE_THREADS = 0
+COMPUTE_THREADS = 0
+KEY_ARGUMENTS = ()
 
 
 def read_commands(directory):
@@ -193,6 +196,63 @@ class HashExpiryAof(unittest.TestCase):
         self.assertEqual(self.client.call('HGET', 'disconnected', 'n'), b'3')
         self.assertGreater(self.client.call('HPTTL', 'disconnected', 'FIELDS', 1, 'n')[0], 50000)
 
+    def hashes(self, stored):
+        out = []
+        for db in (0, 1):
+            self.client.call('SELECT', db)
+            for key in sorted(self.client.call('KEYS', 'x-*')):
+                row = [db, key]
+                if stored:
+                    row.append(self.client.call('HLEN', key))
+                flat = self.client.call('HGETALL', key)
+                pairs = sorted(zip(flat[0::2], flat[1::2]))
+                row.append(pairs)
+                if pairs:
+                    row.append(self.client.call('HPEXPIRETIME', key, 'FIELDS', len(pairs), *[f for f, _ in pairs]))
+                out.append(row)
+        self.client.call('SELECT', 0)
+        return out
+
+    def test_commands_over_an_expired_field_replay_to_the_running_state(self):
+        c = self.client
+        c.call('DEBUG', 'SET-ACTIVE-EXPIRE', 0)
+        deadline = server_ms(c) + 1000
+        for name, unused in OVER_EXPIRED_FIELD:
+            key = 'x-' + name
+            c.call('HSET', key, 'f1', 10, 'f2', 20, 'f3', 30)
+            self.assertEqual(c.call('HPEXPIREAT', key, deadline, 'FIELDS', 1, 'f1'), [1])
+            c.call('HPEXPIRE', key, 900000, 'FIELDS', 1, 'f2')
+        after_deadline(c, deadline)
+        for name, run in OVER_EXPIRED_FIELD:
+            run(c, 'x-' + name)
+        running = self.hashes(True)
+        self.assertEqual(c.call('DEBUG', 'LOADAOF'), 'OK')
+        self.assertEqual(self.hashes(True), running)
+        visible = self.hashes(False)
+        self.restart()
+        self.assertEqual(self.hashes(False), visible)
+
+    def test_hpersist_is_logged_with_the_fields_it_persisted(self):
+        c = self.client
+        c.call('DEBUG', 'SET-ACTIVE-EXPIRE', 0)
+        deadline = server_ms(c) + 200
+        c.call('HSET', 'persisted', 'f1', 1, 'f2', 2, 'f3', 3)
+        self.assertEqual(c.call('HPEXPIREAT', 'persisted', deadline, 'FIELDS', 1, 'f1'), [1])
+        c.call('HPEXPIRE', 'persisted', 900000, 'FIELDS', 1, 'f2')
+        after_deadline(c, deadline)
+        self.assertEqual(c.call('HPERSIST', 'persisted', 'FIELDS', 3, 'f1', 'f2', 'f3'), [-2, 1, -1])
+        c.call('HPEXPIRE', 'persisted', 900000, 'FIELDS', 1, 'f3')
+        self.assertEqual(c.call('HPERSIST', 'persisted', 'FIELDS', 1, 'f3'), [1])
+        self.assertEqual(c.call('HPERSIST', 'persisted', 'FIELDS', 2, 'f1', 'f3'), [-2, -1])
+        self.assertEqual([command for command in self.commands() if command[0].upper() == b'HPERSIST'],
+                         [[b'HPERSIST', b'persisted', b'FIELDS', b'1', b'f2'], [b'HPERSIST', b'persisted', b'FIELDS', b'1', b'f3']])
+        self.assertEqual(c.call('DEBUG', 'LOADAOF'), 'OK')
+        self.assertEqual(c.call('HLEN', 'persisted'), 3)
+        self.assertEqual(sorted(c.call('HGETALL', 'persisted')), [b'2', b'3', b'f2', b'f3'])
+        self.restart()
+        self.assertEqual(sorted(self.client.call('HGETALL', 'persisted')), [b'2', b'3', b'f2', b'f3'])
+        self.assertEqual(self.client.call('HPEXPIRETIME', 'persisted', 'FIELDS', 2, 'f2', 'f3'), [-1, -1])
+
     def test_float_increment_keeps_future_field_deadline_across_replay(self):
         for threshold in (512, 0):
             for execution in ('direct', 'transaction', 'lua'):
@@ -239,7 +299,7 @@ class HashExpiryAof(unittest.TestCase):
         for budget in (16 << 20, (42 << 20) + (256 << 10)):
             with Server(BINARY, workers=0, arguments=('--keyspace-threads', str(KEYSPACE_THREADS),
                         '--keyspace-max-memory', str(budget), '--appendonly', 'yes', '--appendfsync', 'always',
-                        '--aof-use-rdb-preamble', 'no'), queue_ping=KEYSPACE_THREADS > 0) as server:
+                        '--aof-use-rdb-preamble', 'no') + KEY_ARGUMENTS, queue_ping=KEYSPACE_THREADS > 0) as server:
                 c = server.client()
                 c.call('DEBUG', 'SET-ACTIVE-EXPIRE', 0)
                 c.call('CONFIG', 'SET', 'rdbcompression', 'no')
@@ -273,13 +333,14 @@ class HashExpiryAof(unittest.TestCase):
 
 
 def main():
-    global BINARY, KEYSPACE_THREADS
+    global BINARY, KEYSPACE_THREADS, COMPUTE_THREADS, KEY_ARGUMENTS
     parser = argparse.ArgumentParser(description='Original canonical hash-field expiry AOF encoding and durability regressions.')
     parser.add_argument('--server', type=Path, default=BINARY)
     parser.add_argument('--keyspace-threads', type=int, choices=(0, 2), default=0)
     args = parser.parse_args()
     BINARY = args.server.resolve()
     KEYSPACE_THREADS = args.keyspace_threads
+    COMPUTE_THREADS = args.compute_threads
     if not BINARY.is_file():
         parser.error('existing server binary required')
     signal.signal(signal.SIGALRM, lambda *_: sys.exit(124))

@@ -11,6 +11,8 @@ sys.path.insert(0, str(ROOT / 'test/threading'))
 from support import Server, ServerError, encode, info, wait_for
 
 BINARY = ROOT / 'bin/eski'
+KEYSPACE_THREADS = 0
+COMPUTE_THREADS = 0
 
 
 class AofManifest(unittest.TestCase):
@@ -171,11 +173,12 @@ class AofManifest(unittest.TestCase):
 
 
 def main():
-    global BINARY
+    global BINARY, KEYSPACE_THREADS, COMPUTE_THREADS
     parser = argparse.ArgumentParser(description='Owned multipart AOF manifest, retirement and retry correctness regressions.')
     parser.add_argument('--server', type=Path, default=BINARY)
     args = parser.parse_args()
     BINARY = args.server.resolve()
+    KEYSPACE_THREADS, COMPUTE_THREADS = args.keyspace_threads, args.compute_threads
     if not BINARY.is_file():
         parser.error('existing server binary required')
     signal.alarm(90)

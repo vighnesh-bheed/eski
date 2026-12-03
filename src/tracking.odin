@@ -535,6 +535,10 @@ trk_remember_broadcast :: proc(key: []u8, by: ^Conn, label: lb.Id, owner: ow.Own
 		if !ok {
 			continue
 		}
+		if labels_on && label != lb.ID_NONE {
+			trk_remember_labelled(bs, key, by_id, label, owner)
+			continue
+		}
 		if at, seen := bs.seen[string(key)]; seen {
 			bs.batch[at].by = by_id
 			continue
@@ -579,6 +583,15 @@ trk_flush_bcast :: proc() {
 		slice.sort_by(bs.batch[:], proc(x, y: Trk_Batch_Key) -> bool {
 			return x.key < y.key
 		})
+		if labels_on {
+			for c in bs.clients {
+				if trk_batch_payload_labelled(&trk_payload_own, bs, c) > 0 {
+					trk_deliver(c, c.pubsub, trk_payload_own[:], false)
+				}
+			}
+			trk_batch_reset(bs)
+			continue
+		}
 		all := trk_batch_payload(&trk_payload, bs, 0)
 		for c in bs.clients {
 			st := c.pubsub
@@ -911,6 +924,10 @@ tracking_invalidate_key :: proc(key: []u8, attributed: bool, bcast := true, labe
 	}
 	e, found := trk_table[string(key)]
 	if !found {
+		return
+	}
+	if labels_on && label != lb.ID_NONE {
+		trk_invalidate_labelled(e, by, label, owner)
 		return
 	}
 	trk_unlink(e)

@@ -121,6 +121,10 @@ vset_plain_seed :: proc(key: []u8) -> u64 {
 	return vset_creation_seed(cur_db().id, key, lb.BOTTOM_ID, vt.SHARED)
 }
 
+vset_partition_seed :: proc(a: ^vt.Access) -> u64 {
+	return vset_creation_seed(cur_db().id, a.key, a.label, a.owner)
+}
+
 vset_rdb_sink_write :: proc(ctx: rawptr, data: []u8) {
 	sink := (^Vset_Rdb_Sink)(ctx)
 	if sink.sum {
@@ -210,6 +214,16 @@ vset_value_length :: proc(s: vt.Vset) -> int {
 
 vset_serialized_length :: proc(obj: rawptr) -> int {
 	return vset_value_length(cast(vt.Vset)obj)
+}
+
+vset_rdb_save :: proc(w: ^rdb.Writer, s: vt.Vset) {
+	p := vset_payload_plan(s)
+	rdb.put_len(w, VSET_RDB_MODULE_ID)
+	rdb.put_len(w, VSET_MODULE_OPCODE_STRING)
+	rdb.put_len(w, u64(p.size))
+	sink := Vset_Rdb_Sink{w = w}
+	vset_payload_write(&p, vt.Sink{ctx = &sink, write = vset_rdb_sink_write})
+	rdb.put_len(w, rdb.MODULE_OPCODE_EOF)
 }
 
 vset_decode_reason :: proc "contextless" (err: vt.Decode_Error) -> string {
@@ -401,6 +415,23 @@ vset_rdb_end :: proc(r: ^rdb.Reader) -> bool {
 	return true
 }
 
+vset_rdb_load :: proc(r: ^rdb.Reader, id: u64 = VSET_RDB_MODULE_ID) -> vt.Vset {
+	data, good := vset_rdb_value(r)
+	if !good {
+		return nil
+	}
+	s, err := vset_payload_decode(data, id)
+	if err != .None {
+		rdb.corrupt(r, vset_decode_reason(err))
+		return nil
+	}
+	if !vset_rdb_end(r) {
+		vt.destroy(s)
+		return nil
+	}
+	return s
+}
+
 vset_rdb_save_part :: proc(w: ^rdb.Writer, ctx: ^vt.Save_Context, s: vt.Vset, label: lb.Id, owner: vt.Owner) -> bool {
 	if vt.part_at_scope(s, label, owner) == nil {
 		return false
@@ -466,4 +497,42 @@ vset_load_context_destroy :: proc(ctx: ^vt.Load_Context) {
 
 vset_save_context_destroy :: proc(ctx: ^vt.Save_Context) {
 	vt.save_context_destroy(ctx)
+}
+
+vset_aof_rewrite :: proc(w: ^rdb.Writer, key: []u8, s: vt.Vset) {
+	p := vset_payload_plan(s)
+	value := vset_len_size(VSET_RDB_MODULE_ID) + 1 + vset_len_size(u64(p.size)) + p.size + 1
+	payload := 1 + value + VSET_DUMP_TRAILER
+	aof_w_header(w, 4)
+	aof_w_str(w, "RESTORE")
+	aof_w_arg(w, key)
+	aof_w_str(w, "0")
+	head: [24]u8
+	head[0] = '$'
+	k := 1 + format_i64(&head[1], i64(payload))
+	head[k] = '\r'
+	head[k + 1] = '\n'
+	rdb.put_raw(w, head[:k + 2])
+	sink := Vset_Rdb_Sink{w = w, sum = true}
+	enc: [9]u8
+	prefix: [32]u8
+	n := 0
+	prefix[n] = rdb.TYPE_MODULE_2
+	n += 1
+	n += copy(prefix[n:], vset_len_bytes(&enc, VSET_RDB_MODULE_ID))
+	n += copy(prefix[n:], vset_len_bytes(&enc, VSET_MODULE_OPCODE_STRING))
+	n += copy(prefix[n:], vset_len_bytes(&enc, u64(p.size)))
+	vset_rdb_sink_write(&sink, prefix[:n])
+	vset_payload_write(&p, vt.Sink{ctx = &sink, write = vset_rdb_sink_write})
+	trailer: [3]u8
+	trailer[0] = rdb.MODULE_OPCODE_EOF
+	trailer[1] = u8(rdb.RDB_VERSION & 0xff)
+	trailer[2] = u8((rdb.RDB_VERSION >> 8) & 0xff)
+	vset_rdb_sink_write(&sink, trailer[:])
+	sum: [8]u8
+	for i in 0 ..< 8 {
+		sum[i] = u8(sink.crc >> (8 * uint(i)))
+	}
+	rdb.put_raw(w, sum[:])
+	rdb.put_raw(w, transmute([]u8)string("\r\n"))
 }

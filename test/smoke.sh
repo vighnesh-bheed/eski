@@ -4690,6 +4690,288 @@ expect_same_info() {
 	fail "$name differs from redis: $line" "${want:0:160}" "${got:0:160}"
 }
 
+MEMORY_LIMIT_PY="$(cat <<'PY'
+import hashlib
+import re
+import socket
+import sys
+
+PORT = int(sys.argv[1])
+LARGE = 8000
+TIGHT = 2000
+ROOMY = 1 << 20
+
+
+class Failure(Exception):
+    pass
+
+
+def text(length, salt=0):
+    parts = []
+    index = 0
+    while sum(len(part) for part in parts) < length:
+        parts.append(hashlib.sha256(b"%d:%d" % (salt, index)).hexdigest())
+        index += 1
+    return "".join(parts)[:length]
+
+
+class Client:
+    def __init__(self):
+        self.sock = socket.create_connection(("127.0.0.1", PORT), timeout=30)
+        self.buf = b""
+
+    def send(self, *args):
+        out = [b"*%d\r\n" % len(args)]
+        for arg in args:
+            data = arg if isinstance(arg, bytes) else str(arg).encode()
+            out.append(b"$%d\r\n" % len(data) + data + b"\r\n")
+        self.sock.sendall(b"".join(out))
+
+    def line(self):
+        while b"\r\n" not in self.buf:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise Failure("connection closed")
+            self.buf += chunk
+        line, self.buf = self.buf.split(b"\r\n", 1)
+        return line
+
+    def take(self, length):
+        while len(self.buf) < length + 2:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise Failure("connection closed")
+            self.buf += chunk
+        data, self.buf = self.buf[:length], self.buf[length + 2:]
+        return data
+
+    def reply(self):
+        line = self.line()
+        kind, rest = line[:1], line[1:]
+        if kind == b"+":
+            return rest.decode()
+        if kind == b"-":
+            return Failure(rest.decode())
+        if kind == b":":
+            return int(rest)
+        if kind == b"$":
+            return None if rest == b"-1" else self.take(int(rest))
+        if kind == b"*":
+            return None if rest == b"-1" else [self.reply() for _ in range(int(rest))]
+        raise Failure("unexpected reply %r" % line)
+
+    def call(self, *args):
+        self.send(*args)
+        return self.reply()
+
+    def must(self, *args):
+        value = self.call(*args)
+        if isinstance(value, Failure):
+            raise Failure("%s answered %s" % (args[0], value))
+        return value
+
+
+def show(value):
+    if isinstance(value, Failure):
+        return "error " + str(value)
+    if value is None:
+        return "nil"
+    if isinstance(value, bytes):
+        shown = value.decode("latin-1")
+        if re.fullmatch(r"\d+-\d+", shown):
+            return "id"
+        return shown if len(shown) <= 60 else "%d bytes" % len(shown)
+    if isinstance(value, list):
+        return "[" + ", ".join(show(item) for item in value) + "]"
+    return str(value)
+
+
+control = Client()
+probe = Client()
+
+
+def info(section, field):
+    for line in control.must("INFO", section).decode().splitlines():
+        if line.startswith(field + ":"):
+            return int(line.split(":", 1)[1])
+    raise Failure("no " + field)
+
+
+def reset(policy="noeviction"):
+    control.must("CONFIG", "SET", "maxmemory", 0)
+    control.must("CONFIG", "SET", "maxmemory-policy", policy)
+    control.must("FLUSHALL")
+
+
+def headroom(amount):
+    info("memory", "used_memory")
+    control.must("CONFIG", "SET", "maxmemory", info("memory", "used_memory") + amount)
+
+
+def fill(count):
+    for index in range(count):
+        control.send("SET", "ml:fill:%04d" % index, text(1000, index))
+    for index in range(count):
+        if control.reply() != "OK":
+            raise Failure("fill")
+
+
+def out(name, value):
+    print(name + "\t" + show(value))
+
+
+def main():
+    large = text(LARGE)
+    halves = (text(LARGE // 2, 1), text(LARGE // 2, 2))
+    members = tuple(text(100, index) for index in range(LARGE // 100))
+    growing = (
+        ("SET", (), lambda v: ("SET", "ml:k", v), large),
+        ("SETEX", (), lambda v: ("SETEX", "ml:k", 100, v), large),
+        ("SETNX over a key that exists", (("SET", "ml:k", "a"),), lambda v: ("SETNX", "ml:k", v), large),
+        ("APPEND", (("SET", "ml:k", "a"),), lambda v: ("APPEND", "ml:k", v), large),
+        ("SETRANGE", (("SET", "ml:k", "a"),), lambda v: ("SETRANGE", "ml:k", 0, v), large),
+        ("MSET", (), lambda v: ("MSET", "ml:k", v[0], "ml:k2", v[1]), halves),
+        ("LPUSH", (), lambda v: ("LPUSH", "ml:k", v), large),
+        ("RPUSH of many members", (), lambda v: ("RPUSH", "ml:k") + tuple(v), members),
+        ("HSET", (), lambda v: ("HSET", "ml:k", "f", v), large),
+        ("SADD", (), lambda v: ("SADD", "ml:k", v), large),
+        ("ZADD", (), lambda v: ("ZADD", "ml:k", 1, v), large),
+        ("XADD", (), lambda v: ("XADD", "ml:k", "*", "f", v), large),
+    )
+    for name, setup, build, payload in growing:
+        reset()
+        small = ("a", "b") if isinstance(payload, tuple) else "a"
+        for command in setup:
+            control.must(*command)
+        probe.must(*build(small))
+        control.must("FLUSHALL")
+        for command in setup:
+            control.must(*command)
+        headroom(TIGHT)
+        out(name + " with arguments above the headroom", probe.call(*build(payload)))
+        out(name + " leaves the key count", control.call("DBSIZE"))
+        control.must("CONFIG", "SET", "maxmemory", 0)
+        headroom(ROOMY)
+        out(name + " with room", probe.call(*build(payload)))
+    reset()
+    control.must("SET", "ml:source", large)
+    control.must("SET", "ml:tiny", "a")
+    payload = control.must("DUMP", "ml:source")
+    tiny = control.must("DUMP", "ml:tiny")
+    control.must("DEL", "ml:source", "ml:tiny")
+    probe.must("RESTORE", "ml:warm", 0, tiny)
+    control.must("DEL", "ml:warm")
+    headroom(TIGHT)
+    out("RESTORE with a payload above the headroom", probe.call("RESTORE", "ml:k", 0, payload))
+    out("RESTORE leaves no key", control.call("EXISTS", "ml:k"))
+    control.must("CONFIG", "SET", "maxmemory", 0)
+    headroom(ROOMY)
+    out("RESTORE with room", probe.call("RESTORE", "ml:k", 0, payload))
+    reset()
+    control.must("SET", "ml:k", "a")
+    quiet = (("GET", large), ("PING", large), ("EXISTS", large), ("DEL", large), ("PUBLISH", "ml:channel", large))
+    for command in quiet:
+        probe.must(command[0], *("a" for _ in command[1:]))
+    headroom(TIGHT)
+    for command in quiet:
+        out(command[0] + " with arguments above the headroom", probe.call(*command))
+    reset()
+    probe.must("MULTI")
+    probe.must("SET", "ml:k", "a")
+    probe.must("EXEC")
+    control.must("FLUSHALL")
+    headroom(TIGHT)
+    out("MULTI", probe.call("MULTI"))
+    out("queued SET with arguments above the headroom", probe.call("SET", "ml:k", large))
+    out("EXEC after the refused SET", probe.call("EXEC"))
+    control.must("CONFIG", "SET", "maxmemory", 0)
+    headroom(ROOMY)
+    out("MULTI with room", probe.call("MULTI"))
+    out("queued SET with room", probe.call("SET", "ml:k", large))
+    out("EXEC with room", probe.call("EXEC"))
+    reset("allkeys-lru")
+    fill(300)
+    probe.must("SET", "ml:warm", "a")
+    control.must("CONFIG", "SET", "notify-keyspace-events", "E$e")
+    listener = Client()
+    listener.send("PSUBSCRIBE", "__keyevent@0__:*")
+    listener.reply()
+    headroom(0)
+    out("SET at the limit under allkeys-lru", probe.call("SET", "ml:incoming", large))
+    ahead = 0
+    while True:
+        message = listener.reply()
+        if isinstance(message, Failure):
+            raise message
+        if message[2].endswith(b":set") and message[3] == b"ml:incoming":
+            break
+        if message[2].endswith(b":evicted"):
+            ahead += 1
+    out("keys were evicted before the SET ran", "yes" if ahead >= 4 else "no, %d" % ahead)
+    listener.sock.close()
+    control.must("CONFIG", "SET", "notify-keyspace-events", "")
+    script = "return redis.call('set', KEYS[1], ARGV[1])"
+    reset("allkeys-lru")
+    fill(300)
+    probe.must("EVAL", script, 1, "ml:warm", "a")
+    headroom(0)
+    out("small script write at the limit under allkeys-lru", probe.call("EVAL", script, 1, "ml:small", "a"))
+    out("large script write at the limit under allkeys-lru", probe.call("EVAL", script, 1, "ml:large", large))
+    out("large script write stored", control.call("STRLEN", "ml:large"))
+    write = "redis.call('set', 'ml:b', '1') return 'done'"
+    reset()
+    probe.must("EVAL", "return 1", 0)
+    headroom(30000)
+    out("script that grows past the limit and writes again", probe.call("EVAL", "redis.call('set', 'ml:a', string.rep('x', 100000)) " + write, 0))
+    reset()
+    control.must("SET", "ml:big", text(100000))
+    headroom(-50000)
+    out("script write above the limit", probe.call("EVAL", write, 0))
+    out("script that deletes first above the limit", probe.call("EVAL", "redis.call('del', 'ml:big') " + write, 0))
+    reset()
+    probe.must("EVAL", "#!lua\n" + script, 1, "ml:warm", "a")
+    control.must("FLUSHALL")
+    headroom(TIGHT)
+    out("flagged script with arguments above the headroom", probe.call("EVAL", "#!lua\n" + script, 1, "ml:k", large))
+    out("flagged script without writes", probe.call("EVAL", "#!lua flags=no-writes\nreturn redis.call('get', KEYS[1])", 1, "ml:k", large))
+    out("flagged script that allows the state", probe.call("EVAL", "#!lua flags=allow-oom\n" + script, 1, "ml:k", large))
+    reset()
+    inner = "return redis.call('set', 'ml:b', '1')"
+    probe.must("MULTI")
+    probe.must("SETRANGE", "ml:warm", 10, "x")
+    probe.must("EVAL", inner, 0)
+    probe.must("EXEC")
+    control.must("FLUSHALL")
+    probe.must("MULTI")
+    probe.must("SETRANGE", "ml:grown", 150000, "x")
+    probe.must("EVAL", inner, 0)
+    headroom(30000)
+    out("EXEC of a growing write and a script write", probe.call("EXEC"))
+    reset()
+
+
+try:
+    main()
+except Failure as failure:
+    print("scenario stopped\t" + str(failure))
+finally:
+    try:
+        control.call("CONFIG", "SET", "maxmemory", 0)
+        control.call("CONFIG", "SET", "maxmemory-policy", "noeviction")
+        control.call("CONFIG", "SET", "notify-keyspace-events", "")
+        control.call("FLUSHALL")
+    except (OSError, Failure):
+        pass
+PY
+)"
+
+expect_same_memory_limit() {
+	local mine theirs
+	theirs="$(timeout 120 python3 -I -c "$MEMORY_LIMIT_PY" "$REF_PORT" 2>&1)"
+	mine="$(timeout 120 python3 -I -c "$MEMORY_LIMIT_PY" "$PORT" 2>&1)"
+	compare_lines "memory limit replies against redis" "$theirs" "$mine"
+}
+
 expect_same_eviction() {
 	local val port label used limit after evicted
 	val="$(printf 'v%.0s' $(seq 1 1000))"
@@ -8055,6 +8337,7 @@ DEL mem:x
 FLUSHALL
 CMDS
 )"
+		expect_same_memory_limit
 		printf 'CONFIG SET maxmemory 0\nCONFIG SET maxmemory-policy noeviction\nCONFIG RESETSTAT\nFLUSHALL\n' | cli_pipe >/dev/null
 		printf 'CONFIG SET maxmemory 0\nCONFIG SET maxmemory-policy noeviction\nCONFIG RESETSTAT\nFLUSHALL\n' | ref_pipe >/dev/null
 		expect_same "maxmemory restored after the memory family" config get maxmemory
