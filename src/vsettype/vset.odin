@@ -356,6 +356,10 @@ part_element_attribute :: proc "contextless" (p: ^Part_Head, slot: u32) -> (text
 	return vfilter.attribute_text(e.attr), true
 }
 
+element_seq :: #force_inline proc "contextless" (s: Vset, slot: u32) -> u64 {
+	return s.elements[slot].seq
+}
+
 find :: proc "contextless" (s: Vset, name: []u8) -> (slot: u32, ok: bool) {
 	if s == nil || s.lab != nil {
 		return NIL_SLOT, false

@@ -1,5 +1,6 @@
 package vsettype
 
+import "base:runtime"
 import "core:math"
 import "core:slice"
 import "../hnsw"
@@ -68,6 +69,13 @@ shadow_less :: proc(a, b: Shadow) -> bool {
 
 view_part_less :: #force_inline proc "contextless" (a: ^Access, x: ^View_Part, y: ^View_Part) -> bool {
 	return scope_order_less(a, Scope{label = x.part.label, owner = x.part.owner}, Scope{label = y.part.label, owner = y.part.owner})
+}
+
+view_head :: #force_inline proc "contextless" (v: ^View, vp: ^View_Part) -> ^Part_Head {
+	if vp.part.kind == .Compact {
+		return part_by_id(v.set, vp.part.id)
+	}
+	return vp.part
 }
 
 view_open :: proc(s: Vset, a: ^Access, sc: ^Scratch) -> (v: View, err: Error) {
@@ -327,6 +335,10 @@ view_part_of :: proc "contextless" (v: ^View, id: u32) -> ^View_Part {
 	return nil
 }
 
+view_size :: #force_inline proc "contextless" (v: ^View) -> int {
+	return v.size
+}
+
 view_find :: proc "contextless" (v: ^View, name: []u8) -> (r: Ref, ok: bool) {
 	if v.size == 0 {
 		return REF_NONE, false
@@ -353,6 +365,18 @@ view_find :: proc "contextless" (v: ^View, name: []u8) -> (r: Ref, ok: bool) {
 
 ref_name :: proc "contextless" (s: Vset, r: Ref) -> []u8 {
 	return part_element_name(ref_part(s, r), r.slot)
+}
+
+ref_attribute :: proc "contextless" (s: Vset, r: Ref) -> (text: string, ok: bool) {
+	return part_element_attribute(ref_part(s, r), r.slot)
+}
+
+ref_raw_embedding :: proc "contextless" (s: Vset, r: Ref) -> Raw_Embedding {
+	return part_raw_embedding(ref_part(s, r), r.slot)
+}
+
+ref_link_score :: proc "contextless" (s: Vset, a: Ref, b: Ref) -> f32 {
+	return part_link_score(ref_part(s, a), a.slot, b.slot)
 }
 
 hit_ref :: #force_inline proc "contextless" (h: Hit) -> Ref {
@@ -589,6 +613,23 @@ view_search_query :: proc(v: ^View, q: vmath.Query, req: ^Search_Request, sc: ^S
 	return {}
 }
 
+view_info :: proc "contextless" (v: ^View) -> Info {
+	s := v.set
+	info := Info {
+		quant = elem_quant(s.arena.elem),
+		m = s.graph.m,
+		dim = s.dim,
+		projection_input_dim = s.input_dim,
+		size = v.size,
+		attributes_count = v.attrs,
+	}
+	for vp in v.parts {
+		info.max_level = max(info.max_level, vp.part.graph.max_level)
+		info.max_node_uid += vp.part.graph.node_uid
+	}
+	return info
+}
+
 range_seek :: proc "contextless" (it: ^rax.Iterator, start: Lex_Bound) {
 	switch start.kind {
 	case .Min, .Max:
@@ -697,11 +738,120 @@ view_range_scoped :: proc(v: ^View, start: Lex_Bound, end: Lex_Bound, count: int
 	}
 }
 
+view_ref_at :: proc "contextless" (v: ^View, j: int) -> Ref {
+	lo, hi := 0, len(v.parts)
+	for hi - lo > 1 {
+		mid := (lo + hi) / 2
+		if v.parts[mid].base <= j {
+			lo = mid
+		} else {
+			hi = mid
+		}
+	}
+	vp := &v.parts[lo]
+	x := j - vp.base
+	for sp in vp.pos {
+		if int(sp) <= x {
+			x += 1
+		} else {
+			break
+		}
+	}
+	return Ref{slot = vp.part.order[x], part = vp.part.id}
+}
+
+view_stream :: proc(v: ^View) -> ^u64 {
+	return access_stream(&v.access)
+}
+
+view_random_member :: proc(v: ^View) -> (r: Ref, ok: bool) {
+	if v.size == 0 {
+		return REF_NONE, false
+	}
+	st := view_stream(v)
+	if st == nil {
+		return REF_NONE, false
+	}
+	return view_ref_at(v, int(stream_below(st, u64(v.size)))), true
+}
+
+view_random_repeats :: proc(v: ^View, count: int, out: ^[dynamic]Ref) {
+	if v.size == 0 || count <= 0 {
+		return
+	}
+	st := view_stream(v)
+	if st == nil {
+		return
+	}
+	reserve(out, len(out) + count)
+	for _ in 0 ..< count {
+		append(out, view_ref_at(v, int(stream_below(st, u64(v.size)))))
+	}
+}
+
 shuffle_refs :: proc "contextless" (st: ^u64, refs: []Ref) {
 	for i := len(refs) - 1; i > 0; i -= 1 {
 		j := int(stream_below(st, u64(i + 1)))
 		refs[i], refs[j] = refs[j], refs[i]
 	}
+}
+
+view_random_distinct :: proc(v: ^View, count: int, out: ^[dynamic]Ref, allocator := context.temp_allocator) -> runtime.Allocator_Error {
+	if v.size == 0 || count <= 0 {
+		return nil
+	}
+	st := view_stream(v)
+	if st == nil {
+		return nil
+	}
+	n := v.size
+	start := len(out)
+	if count >= n {
+		reserve(out, start + n) or_return
+		for j in 0 ..< n {
+			append(out, view_ref_at(v, j))
+		}
+		shuffle_refs(st, out[start:])
+		return nil
+	}
+	if count * 4 <= n {
+		capacity := 16
+		for capacity < 2 * count {
+			capacity *= 2
+		}
+		keys := make([]u32, capacity, allocator) or_return
+		defer delete(keys, allocator)
+		for &k in keys {
+			k = max(u32)
+		}
+		picks := Pick_Set{keys = keys, mask = u32(capacity - 1)}
+		reserve(out, start + count) or_return
+		for j := n - count; j < n; j += 1 {
+			t := u32(stream_below(st, u64(j + 1)))
+			if pick_insert(&picks, t) {
+				append(out, view_ref_at(v, int(t)))
+			} else {
+				pick_insert(&picks, u32(j))
+				append(out, view_ref_at(v, j))
+			}
+		}
+		shuffle_refs(st, out[start:])
+		return nil
+	}
+	pool := make([]u32, n, allocator) or_return
+	defer delete(pool, allocator)
+	for j in 0 ..< n {
+		pool[j] = u32(j)
+	}
+	for i in 0 ..< count {
+		j := i + int(stream_below(st, u64(n - i)))
+		pool[i], pool[j] = pool[j], pool[i]
+	}
+	reserve(out, start + count) or_return
+	for i in 0 ..< count {
+		append(out, view_ref_at(v, int(pool[i])))
+	}
+	return nil
 }
 
 view_links :: proc(v: ^View, name: []u8, sc: ^Scratch, out: ^Links) -> bool {
@@ -778,6 +928,21 @@ part_layer_list :: proc(p: ^Partition, slot: u32, layer: int, layers: int, out: 
 			append(out, t)
 		}
 	}
+}
+
+view_memory :: proc "contextless" (v: ^View) -> int {
+	s := v.set
+	if v.access.top {
+		return memory_usage(s)
+	}
+	if v.size == 0 {
+		return 0
+	}
+	n := 0
+	for &vp in v.parts {
+		n += part_content_bytes(s, view_head(v, &vp))
+	}
+	return n
 }
 
 nominal_bytes :: #force_inline proc "contextless" (size: int) -> int {

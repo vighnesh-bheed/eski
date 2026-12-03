@@ -2,6 +2,7 @@ package vsettype
 
 import "core:fmt"
 import "core:slice"
+import "core:strings"
 import "core:testing"
 
 reencode_decodes :: proc(t: ^testing.T, s: Vset, sc: ^Scratch, what: string) -> bool {
@@ -238,4 +239,394 @@ node_counter_of_an_owner_block_cannot_pass_the_limit :: proc(t: ^testing.T) {
 	}
 	testing.expectf(t, accepted > 0 && refused > 0, "%d writes accepted, %d refused", accepted, refused)
 	testing.expect(t, part_uid(p) < CODEC_UID_LIMIT)
+}
+
+@(test)
+version_one_reader_is_held_to_the_version_two_rules :: proc(t: ^testing.T) {
+	sc: Scratch
+	scratch_init(&sc)
+	defer scratch_destroy(&sc)
+	for shape, si in ([]G_Shape{{.Q8, 6, 4, 60, 0}, {.NOQUANT, 4, 4, 60, 0}, {.BIN, 8, 4, 60, 0}}) {
+		s := g_build(t, shape, 0xD00 + u64(si), &sc)
+		defer destroy(s)
+		v1, _ := serialize_v1_bytes(s)
+		defer delete(v1)
+		for m in ([]u64{CODEC_M_LIMIT + 1, 5000, 32767}) {
+			data := v1_rewrite(v1, m, v1_counter(v1))
+			refuses_with(t, fmt.tprintf("%v: M %d", shape.q, m), data, .Bad_Header, &sc)
+			delete(data)
+		}
+		top := v1_rewrite(v1, CODEC_M_LIMIT, v1_counter(v1))
+		back, err := deserialize(top, &sc)
+		testing.expectf(t, err == .None, "%v: M at the limit is accepted, got %v", shape.q, err)
+		if back != nil {
+			reencode_decodes(t, back, &sc, fmt.tprintf("%v: M at the limit", shape.q))
+			destroy(back)
+		}
+		delete(top)
+		twice := v1_second_sequence_copies_first(v1, s)
+		refuses_with(t, fmt.tprintf("%v: a repeated sequence", shape.q), twice, .Bad_Sequence, &sc)
+		delete(twice)
+		clean, cerr := deserialize(v1, &sc)
+		testing.expect_value(t, cerr, Decode_Error.None)
+		if clean != nil {
+			reencode_decodes(t, clean, &sc, fmt.tprintf("%v: the plain payload", shape.q))
+			destroy(clean)
+		}
+		free_all(context.temp_allocator)
+	}
+}
+
+@(test)
+version_one_fixtures_re_encode_to_version_two :: proc(t: ^testing.T) {
+	sc: Scratch
+	scratch_init(&sc)
+	defer scratch_destroy(&sc)
+	for file in GOLDEN_V1 {
+		dump := golden_read(t, file)
+		defer delete(dump)
+		if len(dump) < 20 {
+			continue
+		}
+		_, payload := dump_module_payload(dump)
+		back, err := deserialize(payload, &sc, 0x60D)
+		if !testing.expectf(t, err == .None, "%s: decodes with %v", file, err) {
+			continue
+		}
+		reencode_decodes(t, back, &sc, file)
+		again := g_bytes(back)
+		testing.expectf(t, len(again) > 4 && again[3] == CODEC_VERSION, "%s: the set writes a version 2 payload", file)
+		delete(again)
+		destroy(back)
+	}
+}
+
+oversized_write :: proc(w: ^Scoped_World, s: ^Vset, a: ^Access, r: ^Test_Rng, from: int, to: int, sc: ^Scratch) {
+	x := make([]f32, 4, context.temp_allocator)
+	for i in from ..< to {
+		random_vector(r, x)
+		if s^ == nil {
+			req := Add_Request{vector = x}
+			s^, _ = create_at(&req, a)
+		}
+		labelled_add(s^, a, w.names[i], x, sc)
+	}
+}
+
+@(test)
+oversized_partitions_survive_a_save_and_a_load :: proc(t: ^testing.T) {
+	w: Scoped_World
+	world_init(&w)
+	defer world_destroy(&w)
+	sc: Scratch
+	scratch_init(&sc)
+	defer scratch_destroy(&sc)
+	for owner in ([]Owner{SHARED, 3}) {
+		big := owner_access(&w.l, 1, owner)
+		small := owner_access(&w.l, 2, owner)
+		r := Test_Rng{state = 0x51E + u64(owner)}
+		s: Vset
+		oversized_write(&w, &s, &big, &r, 0, 40, &sc)
+		for i in 0 ..< 24 {
+			if i % 3 != 0 {
+				remove_at(s, &big, bytes_of(w.names[i]), &sc)
+			}
+		}
+		oversized_write(&w, &s, &small, &r, 40, 60, &sc)
+		old := limits_set(12, 30)
+		defer limits_restore(old)
+		graph_part := part_at_scope(s, big.label, owner)
+		flat_part := part_at_scope(s, small.label, owner)
+		testing.expect_value(t, graph_part.mode, Part_Mode.Graph)
+		testing.expect_value(t, flat_part.mode, Part_Mode.Flat)
+		testing.expectf(t, graph_part.count <= shrink_limit && flat_part.count > flat_limit, "owner %d: the partitions are outside the limits: %d graph, %d flat", owner, graph_part.count, flat_part.count)
+		ctx: Save_Context
+		parts: [dynamic]Saved_Part
+		save_parts(s, &ctx, &parts)
+		save_context_destroy(&ctx)
+		before := strings.clone(world_digest(&w, s, &sc))
+		back, err := load_parts(t, parts[:])
+		saved_destroy(&parts)
+		if !testing.expectf(t, err == .None, "owner %d: the saved partitions load with %v", owner, err) {
+			delete(before)
+			destroy(s)
+			continue
+		}
+		testing.expect(t, check_set(t, back))
+		testing.expect_value(t, part_at_scope(back, big.label, owner).mode, Part_Mode.Graph)
+		testing.expect_value(t, part_at_scope(back, small.label, owner).mode, Part_Mode.Flat)
+		after := world_digest(&w, back, &sc)
+		testing.expectf(t, after == before, "owner %d: a reader's view differs after the reload\n%s", owner, digest_difference(before, after))
+		for target in ([]^Vset{&s, &back}) {
+			again := r
+			remove_at(target^, &big, bytes_of(w.names[0]), &sc)
+			oversized_write(&w, target, &small, &again, 60, 61, &sc)
+		}
+		for target in ([]Vset{s, back}) {
+			testing.expect_value(t, part_at_scope(target, big.label, owner).mode, Part_Mode.Flat)
+			testing.expect_value(t, part_at_scope(target, small.label, owner).mode, Part_Mode.Graph)
+		}
+		x := strings.clone(world_digest(&w, s, &sc))
+		y := world_digest(&w, back, &sc)
+		testing.expectf(t, x == y, "owner %d: views differ after the same next writes\n%s", owner, digest_difference(x, y))
+		delete(x)
+		ctx2, ctx3: Save_Context
+		mine, theirs: [dynamic]Saved_Part
+		save_parts(s, &ctx2, &mine)
+		save_parts(back, &ctx3, &theirs)
+		save_context_destroy(&ctx2)
+		save_context_destroy(&ctx3)
+		testing.expect_value(t, len(mine), len(theirs))
+		for i in 0 ..< min(len(mine), len(theirs)) {
+			testing.expectf(t, mine[i].scope == theirs[i].scope && string(mine[i].data) == string(theirs[i].data), "owner %d: partition %v encodes differently after the same next writes", owner, mine[i].scope)
+		}
+		saved_destroy(&mine)
+		saved_destroy(&theirs)
+		delete(before)
+		destroy(back)
+		destroy(s)
+		limits_restore(old)
+		free_all(context.temp_allocator)
+	}
+}
+
+@(test)
+reserve_formula_survives_larger_costs :: proc(t: ^testing.T) {
+	sc: Scratch
+	scratch_init(&sc)
+	defer scratch_destroy(&sc)
+	payloads: [dynamic][]u8
+	defer {
+		for p in payloads {
+			delete(p)
+		}
+		delete(payloads)
+	}
+	golden := GOLDEN_CORE
+	for g in golden {
+		append(&payloads, golden_read(t, g.file))
+	}
+	for p in GOLDEN_PARTS {
+		append(&payloads, golden_read(t, p.file))
+	}
+	padded := 0
+	for shape, si in ([]G_Shape{{.NOQUANT, 128, 16, 40, 0}, {.Q8, 64, 8, 40, 0}, {.BIN, 128, 4, 40, 0}}) {
+		s, err := create(Params{quant = shape.q, dim = shape.dim, m = shape.m, seed = 0x77 + u64(si)})
+		testing.expect_value(t, err, Error.None)
+		x := make([]f32, shape.dim, context.temp_allocator)
+		r := Test_Rng{state = 0xA0 + u64(si)}
+		for i in 0 ..< 700 {
+			random_vector(&r, x)
+			name := fmt.tprintf("w%d", i)
+			req := Add_Request{name = transmute([]u8)name, vector = x, quant = shape.q, m = shape.m}
+			add(s, &req, &sc)
+		}
+		for i in 0 ..< 690 {
+			remove(s, transmute([]u8)fmt.tprintf("w%d", i), &sc)
+		}
+		blob := g_bytes(s)
+		c := craft_parse(blob)
+		if len(c.pad) > 0 {
+			padded += 1
+		}
+		craft_destroy(&c)
+		append(&payloads, blob)
+		destroy(s)
+		free_all(context.temp_allocator)
+	}
+	testing.expect_value(t, padded, 3)
+	checked := 0
+	for data in payloads {
+		if len(data) < 6 {
+			continue
+		}
+		d := Decoder{data = data}
+		sh: Shape
+		if !testing.expect_value(t, shape_read(&d, &sh), Decode_Error.None) {
+			continue
+		}
+		for bump in 0 ..= 24 {
+			k := Reserve_Costs{slot = RESERVE_SLOT_BYTES + bump, element = RESERVE_ELEMENT_BYTES + bump, node = RESERVE_NODE_BYTES + bump, pool = RESERVE_POOL_WORDS + bump}
+			testing.expectf(t, reserve_admitted_with(&sh, len(data), k), "a payload of %d bytes is refused when every cost is %d larger", len(data), bump)
+		}
+		checked += 1
+	}
+	testing.expect(t, checked >= len(payloads) - 1)
+}
+
+Dup_World :: struct {
+	l: Owner_Lattice,
+}
+
+dup_world_init :: proc(w: ^Dup_World) {
+	owner_lattice_init(&w.l, {compartments_label(0, 0), compartments_label(0, 1), compartments_label(0, 2)})
+}
+
+dup_world_build :: proc(t: ^testing.T, w: ^Dup_World, sc: ^Scratch, holders: int) -> Vset {
+	x := []f32{0.3, -0.2, 0.5, 0.1}
+	first := owner_access(&w.l, 0, SHARED)
+	req := Add_Request{vector = x}
+	s, _ := create_at(&req, &first)
+	for li in 0 ..< 3 {
+		a := owner_access(&w.l, li, SHARED)
+		for k in 0 ..< 6 {
+			y := []f32{0.1 * f32(k + 1), 0.2, -0.3 * f32(li + 1), 0.4}
+			labelled_add(s, &a, fmt.tprintf("only%d_%d", li, k), y, sc)
+		}
+		if li < holders {
+			_, f := labelled_add(s, &a, "dup", x, sc)
+			testing.expect_value(t, f.err, Error.None)
+		}
+	}
+	return s
+}
+
+load_parts_dropping :: proc(parts: []Saved_Part, drops: []int) -> (s: Vset, err: Decode_Error) {
+	ctx: Load_Context
+	defer load_context_destroy(&ctx)
+	for p, i in parts {
+		keep := !slice.contains(drops, i)
+		got, fresh, e := load_part(&ctx, p.data, 0, bytes_of("key"), p.scope, keep)
+		if e != .None {
+			if s != nil {
+				destroy(s)
+			}
+			return nil, e
+		}
+		if fresh {
+			s = got
+		}
+	}
+	if err = load_finish(&ctx); err != .None && s != nil {
+		destroy(s)
+		s = nil
+	}
+	return
+}
+
+dup_parts :: proc(t: ^testing.T, w: ^Dup_World, sc: ^Scratch, holders: int, parts: ^[dynamic]Saved_Part, crafts: ^[dynamic]Craft) {
+	s := dup_world_build(t, w, sc, holders)
+	defer destroy(s)
+	ctx: Save_Context
+	save_parts(s, &ctx, parts)
+	save_context_destroy(&ctx)
+	for p in parts {
+		append(crafts, craft_parse(p.data))
+	}
+}
+
+dup_element :: proc(c: ^Craft) -> ^C_Element {
+	for &e in c.elements {
+		if string(e.name[:]) == "dup" {
+			return &e
+		}
+	}
+	return nil
+}
+
+dup_emit :: proc(parts: []Saved_Part, crafts: []Craft) -> []Saved_Part {
+	out := slice.clone(parts)
+	for &c, i in crafts {
+		out[i].data = craft_emit(&c)
+	}
+	return out
+}
+
+dup_free :: proc(edited: []Saved_Part, crafts: ^[dynamic]Craft, parts: ^[dynamic]Saved_Part) {
+	for p in edited {
+		delete(p.data)
+	}
+	delete(edited)
+	for &c in crafts {
+		craft_destroy(&c)
+	}
+	delete(crafts^)
+	saved_destroy(parts)
+}
+
+@(test)
+copies_that_all_claim_to_be_alone_are_refused :: proc(t: ^testing.T) {
+	w: Dup_World
+	dup_world_init(&w)
+	defer lattice_destroy(&w.l.lattice)
+	sc: Scratch
+	scratch_init(&sc)
+	defer scratch_destroy(&sc)
+	parts: [dynamic]Saved_Part
+	crafts: [dynamic]Craft
+	dup_parts(t, &w, &sc, 2, &parts, &crafts)
+	back, err := load_parts_dropping(parts[:], nil)
+	testing.expect_value(t, err, Decode_Error.None)
+	if back != nil {
+		testing.expect_value(t, back.lab.multi_len, 1)
+		destroy(back)
+	}
+	holders := 0
+	for &c in crafts {
+		if e := dup_element(&c); e != nil {
+			testing.expect_value(t, e.copies, u64(2))
+			e.copies, e.rank = 1, 0
+			holders += 1
+		}
+	}
+	testing.expect_value(t, holders, 2)
+	edited := dup_emit(parts[:], crafts[:])
+	live := blocks_live
+	back, err = load_parts_dropping(edited, nil)
+	if back != nil {
+		destroy(back)
+	}
+	testing.expect_value(t, err, Decode_Error.Bad_Rank)
+	testing.expectf(t, blocks_live == live, "%d blocks of the set's own allocator left behind", blocks_live - live)
+	dup_free(edited, &crafts, &parts)
+	free_all(context.temp_allocator)
+}
+
+@(test)
+copies_that_a_dropped_pair_does_not_account_for_are_refused :: proc(t: ^testing.T) {
+	w: Dup_World
+	dup_world_init(&w)
+	defer lattice_destroy(&w.l.lattice)
+	sc: Scratch
+	scratch_init(&sc)
+	defer scratch_destroy(&sc)
+	parts: [dynamic]Saved_Part
+	crafts: [dynamic]Craft
+	dup_parts(t, &w, &sc, 3, &parts, &crafts)
+	holder := make([dynamic]int)
+	defer delete(holder)
+	for &c, i in crafts {
+		if e := dup_element(&c); e != nil {
+			testing.expect_value(t, e.copies, u64(3))
+			append(&holder, i)
+		}
+	}
+	if !testing.expect_value(t, len(holder), 3) {
+		dup_free(nil, &crafts, &parts)
+		return
+	}
+	drops := []int{holder[0], holder[1]}
+	back, err := load_parts_dropping(parts[:], drops)
+	testing.expect_value(t, err, Decode_Error.None)
+	if back != nil {
+		destroy(back)
+	}
+	for k in 0 ..< 3 {
+		e := dup_element(&crafts[holder[k]])
+		if k < 2 {
+			e.copies, e.rank = 2, u64(k)
+		} else {
+			e.copies, e.rank = 1, 0
+		}
+	}
+	edited := dup_emit(parts[:], crafts[:])
+	live := blocks_live
+	back, err = load_parts_dropping(edited, drops)
+	if back != nil {
+		destroy(back)
+	}
+	testing.expect_value(t, err, Decode_Error.Bad_Rank)
+	testing.expectf(t, blocks_live == live, "%d blocks of the set's own allocator left behind", blocks_live - live)
+	dup_free(edited, &crafts, &parts)
+	free_all(context.temp_allocator)
 }

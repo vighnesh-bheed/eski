@@ -197,6 +197,10 @@ names_lookup :: proc "contextless" (s: Vset, name: []u8, one: ^Ref) -> []Ref {
 	return tree_lookup(s.names, name, one)
 }
 
+labelled :: #force_inline proc "contextless" (s: Vset) -> bool {
+	return s != nil && s.lab != nil
+}
+
 part_by_id :: #force_inline proc "contextless" (s: Vset, id: u32) -> ^Part_Head {
 	if s.lab == nil {
 		return &s.core if id == 0 else nil
@@ -216,6 +220,15 @@ ref_part :: #force_inline proc "contextless" (s: Vset, r: Ref) -> ^Part_Head {
 
 ref_label :: #force_inline proc "contextless" (s: Vset, r: Ref) -> lbl.Id {
 	return part_by_id(s, r.part).label
+}
+
+ref_owner :: #force_inline proc "contextless" (s: Vset, r: Ref) -> Owner {
+	return part_by_id(s, r.part).owner
+}
+
+ref_scope :: #force_inline proc "contextless" (s: Vset, r: Ref) -> Scope {
+	p := part_by_id(s, r.part)
+	return Scope{label = p.label, owner = p.owner}
 }
 
 sorted_lower :: proc "contextless" (lab: ^Labelled, l: lbl.Id) -> int {
@@ -729,6 +742,16 @@ index_remove :: proc(s: Vset, ni: ^Name_Index, name: []u8, r: Ref) {
 	index_free(s, ni, c)
 }
 
+names_add :: proc(s: Vset, name: []u8, r: Ref) -> bool {
+	ni := part_index(s, part_by_id(s, r.part))
+	return index_add(s, &ni, name, r)
+}
+
+names_remove :: proc(s: Vset, name: []u8, r: Ref) {
+	ni := part_index(s, part_by_id(s, r.part))
+	index_remove(s, &ni, name, r)
+}
+
 resolve_scoped :: proc "contextless" (a: ^Access, s: Vset, own: []Ref, shared: []Ref) -> (in_own: bool, at: int) {
 	if a.owner != SHARED {
 		for r, i in own {
@@ -785,6 +808,112 @@ exact_copy :: proc "contextless" (a: ^Access, s: Vset, copies: []Ref) -> int {
 	return -1
 }
 
+labels_present :: proc(s: Vset, out: ^[dynamic]lbl.Id) {
+	if s == nil {
+		return
+	}
+	if s.lab == nil {
+		if s.count > 0 {
+			append(out, lbl.BOTTOM_ID)
+		}
+		return
+	}
+	for i in 0 ..< s.lab.sorted_len {
+		append(out, s.lab.sorted[i].label)
+	}
+}
+
+has_label :: proc "contextless" (s: Vset, l: lbl.Id) -> bool {
+	return s != nil && part_at_label(s, l) != nil
+}
+
+label_card :: proc "contextless" (s: Vset, l: lbl.Id) -> int {
+	if s == nil {
+		return 0
+	}
+	p := part_at_label(s, l)
+	return 0 if p == nil else p.count
+}
+
+label_memory :: proc "contextless" (s: Vset, l: lbl.Id) -> int {
+	if s == nil {
+		return 0
+	}
+	p := part_at_label(s, l)
+	return 0 if p == nil else part_footprint(s, p)
+}
+
+has_visible :: proc "contextless" (s: Vset, a: ^Access) -> bool {
+	if s == nil {
+		return false
+	}
+	if s.lab == nil {
+		return s.count > 0 && sees(a, lbl.BOTTOM_ID)
+	}
+	for i in 0 ..< s.lab.sorted_len {
+		if sees(a, s.lab.sorted[i].label) {
+			return true
+		}
+	}
+	if a.owner != SHARED {
+		if scope := owner_scope(s, a.owner); scope != nil {
+			for i in 0 ..< scope.part_len {
+				if sees(a, scope.parts[i].label) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+top_visible_scope :: proc "contextless" (s: Vset, a: ^Access) -> (top: Scope, ok: bool) {
+	top = Scope{label = lbl.ID_NONE}
+	if s == nil {
+		return
+	}
+	if s.lab == nil {
+		if s.count > 0 && ((a.owner == SHARED && a.label == lbl.BOTTOM_ID) || sees(a, lbl.BOTTOM_ID)) {
+			return Scope{label = lbl.BOTTOM_ID}, true
+		}
+		return
+	}
+	if part_at_scope(s, a.label, a.owner) != nil {
+		return Scope{label = a.label, owner = a.owner}, true
+	}
+	if a.owner != SHARED && part_at_label(s, a.label) != nil {
+		return Scope{label = a.label}, true
+	}
+	for i in 0 ..< s.lab.sorted_len {
+		x := Scope{label = s.lab.sorted[i].label}
+		if sees(a, x.label) && (!ok || scope_order_less(a, x, top)) {
+			top = x
+			ok = true
+		}
+	}
+	if a.owner != SHARED {
+		if scope := owner_scope(s, a.owner); scope != nil {
+			for i in 0 ..< scope.part_len {
+				x := Scope{label = scope.parts[i].label, owner = a.owner}
+				if sees(a, x.label) && (!ok || scope_order_less(a, x, top)) {
+					top = x
+					ok = true
+				}
+			}
+		}
+	}
+	if !ok {
+		top = Scope{label = lbl.ID_NONE}
+	}
+	return
+}
+
+top_visible_label :: proc "contextless" (s: Vset, a: ^Access) -> (l: lbl.Id, ok: bool) {
+	top: Scope
+	top, ok = top_visible_scope(s, a)
+	return top.label, ok
+}
+
 remove_label :: proc(s: Vset, l: lbl.Id) -> (removed: int, ch: Change) {
 	write_fence(s)
 	if s == nil {
@@ -835,6 +964,24 @@ part_remove_all :: proc(s: Vset, p: ^Part_Head) -> int {
 	return removed
 }
 
+make_labelled :: proc(s: Vset) -> Error {
+	write_fence(s)
+	if s == nil {
+		return .Invalid_Parameter
+	}
+	if s.lab != nil {
+		return .None
+	}
+	if s.count == 0 {
+		return labelled_attach(s)
+	}
+	return convert(s)
+}
+
+shared_memory :: proc "contextless" (s: Vset) -> int {
+	return shared_bytes(s)
+}
+
 shared_bytes :: proc "contextless" (s: Vset) -> int {
 	if s == nil {
 		return 0
@@ -853,4 +1000,126 @@ shared_bytes :: proc "contextless" (s: Vset) -> int {
 		n -= index_bytes(s)
 	}
 	return n
+}
+
+params_match :: proc "contextless" (a: Vset, b: Vset) -> bool {
+	return a.arena.elem == b.arena.elem && a.dim == b.dim && a.input_dim == b.input_dim && a.graph.m == b.graph.m
+}
+
+joinable :: proc "contextless" (s: Vset, req: ^Add_Request) -> bool {
+	return check_add(s, req).err == .None
+}
+
+part_move :: proc(src: Vset, dst: Vset, p: ^Partition, id: u32) {
+	sni := shared_index(src)
+	dni := shared_index(dst)
+	for i in 0 ..< p.count {
+		slot := p.order[i]
+		name := part_element_name(p, slot)
+		index_remove(src, &sni, name, Ref{slot = slot, part = p.id})
+		index_add(dst, &dni, name, Ref{slot = slot, part = id})
+	}
+	sorted_remove(src, p)
+	src.lab.by_id[p.id] = nil
+	src.lab.total -= p.count
+	blk := (^Part_Block)(p)
+	moved := usable_size(blk) + blk.charge.bytes
+	src.ledger.bytes -= moved
+	dst.ledger.bytes += moved
+	blk.charge.root = &dst.ledger
+	p.id = id
+	dst.lab.by_id[id] = p
+	if id == u32(dst.lab.id_high) {
+		dst.lab.id_high += 1
+	}
+	sorted_insert(dst, p)
+	dst.lab.total += p.count
+	src.version += 1
+	dst.version += 1
+}
+
+split_target :: proc(s: Vset) -> (out: Vset, err: Error) {
+	params := params_of(s)
+	params.seed = 1
+	if out, err = create(params); err != .None {
+		return nil, err
+	}
+	if labelled_attach(out) != .None {
+		destroy(out)
+		return nil, .Out_Of_Memory
+	}
+	return out, .None
+}
+
+split_label :: proc(s: Vset, l: lbl.Id) -> (out: Vset, ch: Change, err: Error) {
+	write_fence(s)
+	if s == nil || s.lab == nil {
+		return nil, ch, .Invalid_Parameter
+	}
+	p := part_at_label(s, l)
+	if p == nil {
+		return nil, ch, .Element_Not_Found
+	}
+	if out, err = split_target(s); err != .None {
+		return nil, ch, err
+	}
+	if !ids_reserve(out, 1) || !sorted_reserve(out, 1) {
+		destroy(out)
+		return nil, ch, .Out_Of_Memory
+	}
+	part_move(s, out, p, 0)
+	out.version = 0
+	ch.found = true
+	ch.label_gone = true
+	ch.emptied = s.lab.total == 0
+	return out, ch, .None
+}
+
+absorb :: proc(dst: Vset, src: Vset) -> Error {
+	write_fence(dst)
+	write_fence(src)
+	if dst == nil || src == nil || dst == src || !params_match(dst, src) {
+		return .Invalid_Parameter
+	}
+	if src.lab == nil && src.count == 0 {
+		return .None
+	}
+	if src.lab != nil {
+		for i in 0 ..< src.lab.sorted_len {
+			if part_at_label(dst, src.lab.sorted[i].label) != nil {
+				return .Name_In_Use
+			}
+		}
+		if src.lab.owners != nil && owners_clash(dst, src) {
+			return .Name_In_Use
+		}
+	} else if part_at_label(dst, lbl.BOTTOM_ID) != nil {
+		return .Name_In_Use
+	}
+	if convert(src) != .None {
+		return .Out_Of_Memory
+	}
+	if dst.lab == nil {
+		if dst.count > 0 {
+			if convert(dst) != .None {
+				return .Out_Of_Memory
+			}
+		} else if labelled_attach(dst) != .None {
+			return .Out_Of_Memory
+		}
+	}
+	need := u32(dst.lab.sorted_len) + u32(src.lab.sorted_len)
+	if !sorted_reserve(dst, need) || !ids_reserve(dst, min(u32(dst.lab.id_high) + u32(src.lab.sorted_len), SHARED_PART_LIMIT)) {
+		return .Out_Of_Memory
+	}
+	if src.lab.owners != nil {
+		if err := owners_absorb(dst, src); err != .None {
+			return err
+		}
+	}
+	for src.lab.sorted_len > 0 {
+		p := src.lab.sorted[src.lab.sorted_len - 1]
+		part_move(src, dst, p, free_id(dst.lab))
+	}
+	return .None
 }
