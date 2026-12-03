@@ -209,7 +209,7 @@ if [ "$EXTERNAL" != "1" ]; then
 	if [ ! -x "$BINARY" ]; then
 		./build.sh || exit 1
 	fi
-	"$BINARY" --port "$PORT" --enable-debug-command yes --dir "$PERSIST_DIR" --memcached-port "$MC_PORT" --keyspace-threads "$KEYSPACE_THREADS" >"$LOG" 2>&1 &
+	"$BINARY" --port "$PORT" --bind 127.0.0.1 --enable-debug-command yes --dir "$PERSIST_DIR" --memcached-port "$MC_PORT" --keyspace-threads "$KEYSPACE_THREADS" "${COMPUTE_ARGS[@]}" >"$LOG" 2>&1 &
 	SERVER_PID=$!
 fi
 
@@ -8706,10 +8706,8 @@ await_server_exit() {
 
 restart_eski() {
 	cli shutdown "$@" >/dev/null 2>&1
-	if [ -n "$SERVER_PID" ]; then
-		wait "$SERVER_PID" 2>/dev/null
-	fi
-	"$BINARY" --port "$PORT" --enable-debug-command yes --dir "$PERSIST_DIR" --memcached-port "$MC_PORT" --keyspace-threads "$KEYSPACE_THREADS" >>"$LOG" 2>&1 &
+	await_server_exit
+	"$BINARY" --port "$PORT" --bind 127.0.0.1 --enable-debug-command yes --dir "$PERSIST_DIR" --memcached-port "$MC_PORT" --keyspace-threads "$KEYSPACE_THREADS" "${COMPUTE_ARGS[@]}" >>"$LOG" 2>&1 &
 	SERVER_PID=$!
 	for _ in $(seq 1 100); do
 		if [ "$(cli ping)" == "PONG" ]; then
@@ -8860,8 +8858,8 @@ if [ "$EXTERNAL" != "1" ]; then
 		else
 			cli shutdown >/dev/null 2>&1
 		fi
-		wait "$SERVER_PID" 2>/dev/null
-		"$BINARY" --port "$PORT" --enable-debug-command yes --dir "$PERSIST_DIR" --memcached-port "$MC_PORT" --keyspace-threads "$KEYSPACE_THREADS" "$@" >>"$LOG" 2>&1 &
+		await_server_exit
+		"$BINARY" --port "$PORT" --bind 127.0.0.1 --enable-debug-command yes --dir "$PERSIST_DIR" --memcached-port "$MC_PORT" --keyspace-threads "$KEYSPACE_THREADS" "${COMPUTE_ARGS[@]}" "$@" >>"$LOG" 2>&1 &
 		SERVER_PID=$!
 		for _ in $(seq 1 100); do
 			if [ "$(cli ping)" == "PONG" ]; then
@@ -9015,7 +9013,7 @@ fi
 if [ -n "$MIGRATE_REF_OUTPUT" ]; then
 	echo "migrate: eski into a second eski on port $MIGRATE_PORT"
 	mkdir -p "$PERSIST_DIR/second"
-	"$BINARY" --port "$MIGRATE_PORT" --enable-debug-command yes --bind 127.0.0.1 --dir "$PERSIST_DIR/second" --keyspace-threads "$KEYSPACE_THREADS" >>"$LOG" 2>&1 &
+	"$BINARY" --port "$MIGRATE_PORT" --enable-debug-command yes --bind 127.0.0.1 --dir "$PERSIST_DIR/second" --keyspace-threads "$KEYSPACE_THREADS" "${COMPUTE_ARGS[@]}" >>"$LOG" 2>&1 &
 	MIGRATE_PID=$!
 	up=0
 	for _ in $(seq 1 100); do

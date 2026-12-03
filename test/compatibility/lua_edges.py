@@ -21,7 +21,7 @@ COMPUTE_THREADS = 0
 
 class LuaEdges(unittest.TestCase):
     def setUp(self):
-        self.server = Server(BINARY, workers=0, arguments=('--keyspace-threads', '2'))
+        self.server = Server(BINARY, workers=COMPUTE_THREADS, arguments=('--keyspace-threads', '2'))
         self.server.start()
         self.addCleanup(self.server.close)
         self.client = self.server.client()

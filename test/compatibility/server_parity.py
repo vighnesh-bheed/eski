@@ -18,6 +18,7 @@ from support import Client, Push, Server, ServerError, info, wait_for
 BINARY = ROOT / 'bin/eski'
 REFERENCE_PORT = None
 KEYSPACE_THREADS = 0
+COMPUTE_THREADS = 0
 NODENAME_ERROR = ("ERR CONFIG SET failed (possibly related to argument 'cluster-announce-human-nodename') - "
                   "Announced human node name contained invalid character")
 MANY_SCRIPTS = (" * Many scripts: There seem to be many cached scripts in this instance (more than 1000). This may be "
@@ -54,7 +55,7 @@ def link_local_address():
 class ServerParity(unittest.TestCase):
     def setUp(self):
         if REFERENCE_PORT is None:
-            self.server = Server(BINARY, workers=0, arguments=('--keyspace-threads', str(KEYSPACE_THREADS)))
+            self.server = Server(BINARY, workers=COMPUTE_THREADS, arguments=('--keyspace-threads', str(KEYSPACE_THREADS)))
             self.addCleanup(self.server.close)
             self.server.start()
             self.port = self.server.port
@@ -211,6 +212,9 @@ class ServerParity(unittest.TestCase):
         self.client.call('CONFIG', 'SET', 'maxmemory-policy', 'allkeys-lfu')
         self.client.call('CONFIG', 'SET', 'lfu-log-factor', 0)
         self.addCleanup(self.client.call, 'CONFIG', 'SET', 'lfu-log-factor', 10)
+        decay = self.client.call('CONFIG', 'GET', 'lfu-decay-time')[1]
+        self.assertEqual(self.client.call('CONFIG', 'SET', 'lfu-decay-time', 0), 'OK')
+        self.addCleanup(self.client.call, 'CONFIG', 'SET', 'lfu-decay-time', decay)
         self.client.call('SET', 'k', 'v')
         self.assertEqual(self.client.call('OBJECT', 'FREQ', 'k'), 5)
         self.client.call('CONFIG', 'SET', 'rdb-key-save-delay', 1000000)
@@ -562,7 +566,7 @@ class ServerParity(unittest.TestCase):
 
 
 def main():
-    global BINARY, REFERENCE_PORT, KEYSPACE_THREADS
+    global BINARY, REFERENCE_PORT, KEYSPACE_THREADS, COMPUTE_THREADS
     parser = argparse.ArgumentParser(description='Server, connection and key space replies that follow the reference.')
     parser.add_argument('--server', type=Path, default=BINARY)
     parser.add_argument('--reference-port', type=int, help='explicitly isolated localhost reference fixture')
@@ -574,6 +578,7 @@ def main():
     BINARY = args.server.resolve()
     REFERENCE_PORT = args.reference_port
     KEYSPACE_THREADS = args.keyspace_threads
+    COMPUTE_THREADS = args.compute_threads
     if args.timeout <= 0 or (REFERENCE_PORT is None and not BINARY.is_file()):
         parser.error('existing binary and positive timeout required')
     names = [name for name in unittest.defaultTestLoader.getTestCaseNames(ServerParity)

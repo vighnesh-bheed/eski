@@ -615,6 +615,10 @@ conn_flush :: proc(c: ^Conn, before_ready_turn: bool = false) -> bool {
 		conn_close(c)
 		return false
 	}
+	if before_ready_turn && c.keyspace_ready && c.keyspace_inline_turn == KEYSPACE_CONN_DEPTH && c.wpos == 0 && c.wlen > 0 && c.wcap == WBUF_INIT && !c.want_write && c.tls == nil {
+		if client_buckets_on { client_bucket_track(c) }
+		return true
+	}
 	for c.wpos < c.wlen {
 		n, err := conn_net_write(c, c.wbuf[c.wpos:c.wlen])
 		if err == .EINTR {
@@ -840,17 +844,25 @@ resume_held_clients :: proc() {
 	}
 }
 
-process_input :: proc(c: ^Conn) {
+process_input :: proc(c: ^Conn, input: ^Socket_Input = nil) {
+	frame_index := 0
+	taken := 0
 	batch: Batch = ---
 	batch.ahead = c.rpos
 	batch.count, batch.next, batch.keys, batch.owned = 0, 0, 0, 0
+	c.keyspace_inline_turn = 0
 	for !c.close_after && c.rpos < c.rlen && c.blocked == .None && c.compute == nil {
-		if keyspace_pending > 0 && !keyspace_admits(c) {
+		if keyspace_pending > 0 && !keyspace_admits(c) || c.keyspace_inline_turn == KEYSPACE_CONN_DEPTH {
 			break
 		}
 		start := c.rpos
-		r := parse_command(c)
-		if r != .Command {
+		slot: ^Cmd_Slot
+		if input != nil && frame_index < input.count {
+			frame := &input.frames[frame_index]
+			argc, c.rpos, slot = frame.argc, frame.end, frame.slot
+			copy(argv_buf[:argc], frame.args[:argc])
+			frame_index += 1
+		} else if parse_command(c) != .Command {
 			break
 		}
 		if argc == 0 {
@@ -863,8 +875,10 @@ process_input :: proc(c: ^Conn) {
 				break
 			}
 		} else {
-			execute_slot(c, argv_buf[:argc], batch_command_slot(c, &batch, start, argv_buf[0]))
+			if slot == nil { slot = batch_command_slot(c, &batch, start, argv_buf[0]) }
+			execute_slot(c, argv_buf[:argc], slot)
 		}
+		taken += 1
 		if block_work != 0 && block_after_command(c, start) {
 			break
 		}
@@ -882,6 +896,7 @@ process_input :: proc(c: ^Conn) {
 		c.need = max(0, c.need - c.rpos)
 		c.rpos = 0
 	}
+	socket_input_note(c, taken)
 	if c.need > c.rcap && !c.close_after {
 		conn_read_reserve(c, c.need)
 	}
@@ -1004,6 +1019,10 @@ conn_read :: proc(c: ^Conn) {
 			break
 		}
 	}
+	conn_read_finish(c, eof)
+}
+
+conn_read_finish :: proc(c: ^Conn, eof: bool, input: ^Socket_Input = nil, stage: ^Socket_Output_Stage = nil) {
 	c.rwindow_peak = max(c.rwindow_peak, c.rlen)
 	if c.rlen > c.rpeak {
 		c.rpeak = c.rlen
@@ -1014,7 +1033,7 @@ conn_read :: proc(c: ^Conn) {
 	}
 	if c.rlen > c.rpos {
 		if c.kind == .Redis {
-			process_input(c)
+			process_input(c, input)
 		} else {
 			keyspace_fence()
 			mc_process_input(c)
@@ -1040,7 +1059,10 @@ conn_read :: proc(c: ^Conn) {
 		aof_defer_conn(c)
 		return
 	}
-	conn_flush(c)
+	if stage != nil && socket_output_hold(stage, c) {
+		return
+	}
+	conn_flush(c, before_ready_turn = true)
 }
 
 conn_protected_ready :: proc(c: ^Conn) -> bool {
@@ -1090,6 +1112,7 @@ handle_event :: proc(c: ^Conn, evs: linux.EPoll_Event_Set) {
 }
 
 server_cron :: proc() {
+	keyspace_quiet()
 	clients_querybuf_cron()
 	clients_replybuf_cron()
 	lua_cache_reap(16)
@@ -1232,7 +1255,16 @@ server_run :: proc() -> bool {
 			}
 			n = 0
 		}
-		for i in 0 ..< int(n) {
+		if keyspace_threads > 0 && n > 0 && !labels_on && !owners_on {
+			socket_order_events(events[:int(n)])
+		}
+		for i := 0; i < int(n); i += 1 {
+			if keyspace_threads > 0 && i + 1 < int(n) {
+				if consumed := socket_input_events(events[i:int(n)]); consumed > 0 {
+					i += consumed - 1
+					continue
+				}
+			}
 			ev := events[i]
 			fd := linux.Fd(u32(ev.data.u64))
 			if u32(ev.data.u64 >> 32) == 0 {

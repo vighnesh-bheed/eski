@@ -28,7 +28,7 @@ class ConfiguredServer(Server):
         command = [str(self.binary), str(self.configuration), '--bind', '127.0.0.1',
                    '--port', str(self.port), '--dir', str(self.directory),
                    '--enable-debug-command', 'yes', '--enable-protected-configs', 'yes',
-                   '--compute-threads', '0', '--keyspace-threads', str(KEYSPACE_THREADS)]
+                   '--compute-threads', str(COMPUTE_THREADS), '--keyspace-threads', str(KEYSPACE_THREADS)]
         self.process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=self.log,
                                         stderr=subprocess.STDOUT, start_new_session=True)
         def ready():
@@ -49,7 +49,7 @@ class ConfiguredServer(Server):
 class Compatibility(unittest.TestCase):
     def setUp(self):
         if REFERENCE_PORT is None:
-            self.server = Server(BINARY, workers=0, arguments=('--keyspace-threads', str(KEYSPACE_THREADS)))
+            self.server = Server(BINARY, workers=COMPUTE_THREADS, arguments=('--keyspace-threads', str(KEYSPACE_THREADS)))
             self.addCleanup(self.server.close)
             self.server.start()
             self.port = self.server.port

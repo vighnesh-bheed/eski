@@ -103,6 +103,10 @@ a native Tcl interpreter; --tls also generates real CA/server/client certificate
                           (default: "$DEFAULT_TAGS"; pass "" to run every tag)
   --port N                port for the server this script starts (default: a free port)
   --server PATH           server binary to start (default: bin/eski, built when missing)
+  --keyspace-threads N    start the server, and with --managed every fixture server, with
+                          N keyspace worker threads (default: the server's own default, 0)
+  --compute-threads N     the same for compute worker threads (default: the server's own
+                          default, 0; with --managed the fixtures keep their 0 unless given)
   --external HOST:PORT    test an already running server instead of starting one
   --managed              upstream owns isolated Eski processes, configs and restart/kill fixtures
   --tls                  TLS managed fixtures (requires native Tcl tls package and fixture certificates)
@@ -152,6 +156,8 @@ while [ $# -gt 0 ]; do
 		--tags) need_value "$@"; tags="$2"; shift 2 ;;
 		--port) need_value "$@"; port="$2"; shift 2 ;;
 		--server) need_value "$@"; server="$(abspath "$2")"; server_given=1; shift 2 ;;
+		--keyspace-threads) need_value "$@"; keyspace_threads="$2"; shift 2 ;;
+		--compute-threads) need_value "$@"; compute_threads="$2"; shift 2 ;;
 		--external) need_value "$@"; external="$2"; shift 2 ;;
 		--managed) managed=1; shift ;;
 		--tls) managed_tls=1; shift ;;
@@ -170,6 +176,23 @@ while [ $# -gt 0 ]; do
 done
 
 [ "$managed" = 0 ] || [ -z "$external" ] || die "--managed cannot use a shared --external server"
+for value in "$keyspace_threads" "$compute_threads"; do
+	case "$value" in
+		*[!0-9]*) die "--keyspace-threads and --compute-threads take a number from 0 through 64" ;;
+	esac
+	if [ -n "$value" ] && [ "$value" -gt 64 ]; then
+		die "--keyspace-threads and --compute-threads take a number from 0 through 64"
+	fi
+done
+if [ -n "$external" ] && [ -n "$keyspace_threads$compute_threads" ]; then
+	die "--keyspace-threads and --compute-threads apply to a server this script starts, not to --external"
+fi
+server_threads=()
+if [ -n "$keyspace_threads" ]; then server_threads+=(--keyspace-threads "$keyspace_threads"); fi
+if [ -n "$compute_threads" ]; then server_threads+=(--compute-threads "$compute_threads"); fi
+threads_desc=""
+if [ -n "$keyspace_threads" ]; then threads_desc+=", $keyspace_threads keyspace threads"; fi
+if [ -n "$compute_threads" ]; then threads_desc+=", $compute_threads compute threads"; fi
 [ "$managed_tls" = 0 ] || [ "$managed" = 1 ] || die "--tls requires --managed"
 [ -z "$aof_checker" ] || [ "$managed" = 1 ] || die "--aof-checker requires --managed"
 
@@ -749,7 +772,8 @@ for index in "${!run_canonical[@]}"; do
 	args=(tests/test_helper.tcl --baseport "$suite_baseport"
 		--single "$canonical" --durable --timeout "$stall_timeout")
 	if [ "$managed" = 1 ]; then
-		args+=(--clients 1 --config compute-threads 0 --dont-clean)
+		args+=(--clients 1 --config compute-threads "${compute_threads:-0}" --dont-clean)
+		if [ -n "$keyspace_threads" ]; then args+=(--config keyspace-threads "$keyspace_threads"); fi
 		if [ "$managed_tls" = 1 ]; then args+=(--tls); fi
 	else
 		args+=(--host "$host" --port "$target_port")

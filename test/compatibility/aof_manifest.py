@@ -17,8 +17,9 @@ COMPUTE_THREADS = 0
 
 class AofManifest(unittest.TestCase):
     def server(self, enabled=True):
-        server = Server(BINARY, workers=0, arguments=('--appendonly', 'yes' if enabled else 'no',
-                        '--appendfsync', 'always', '--auto-aof-rewrite-percentage', '0'))
+        server = Server(BINARY, workers=COMPUTE_THREADS, arguments=('--appendonly', 'yes' if enabled else 'no',
+                        '--appendfsync', 'always', '--auto-aof-rewrite-percentage', '0') + (
+                        ('--keyspace-threads', str(KEYSPACE_THREADS)) if KEYSPACE_THREADS else ()))
         self.addCleanup(server.close)
         return server
 
@@ -176,6 +177,8 @@ def main():
     global BINARY, KEYSPACE_THREADS, COMPUTE_THREADS
     parser = argparse.ArgumentParser(description='Owned multipart AOF manifest, retirement and retry correctness regressions.')
     parser.add_argument('--server', type=Path, default=BINARY)
+    parser.add_argument('--keyspace-threads', type=int, default=0)
+    parser.add_argument('--compute-threads', type=int, default=0)
     args = parser.parse_args()
     BINARY = args.server.resolve()
     KEYSPACE_THREADS, COMPUTE_THREADS = args.keyspace_threads, args.compute_threads
