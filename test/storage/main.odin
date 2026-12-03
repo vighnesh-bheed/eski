@@ -1696,8 +1696,21 @@ main :: proc() {
 	sampled_allocated, sampled_rss, libc_allocated := storage_test_memory_sample()
 	overhead := mem_overhead()
 	check(overhead.allocated == sampled_allocated && sampled_allocated == libc_allocated && overhead.rss == sampled_rss && sampled_rss > 0, "drained allocation sample matches the actual libc allocator independently of positive process RSS")
+	sample_on_demand()
 	check(intrinsics.atomic_load_explicit(&storage_table_bytes, .Relaxed) == 0, "final table ownership empty")
 	fmt.printf("PASS storage ownership checks=%d slab_bytes=%d\n", checks, size_of(Slab))
+}
+
+sample_on_demand :: proc() {
+	srv.now_ms += MEM_SAMPLE_MS + 1
+	before := mem_overhead().allocated
+	block := mem_alloc(1 << 20)
+	inside := mem_overhead().allocated
+	srv.now_ms += MEM_SAMPLE_MS + 1
+	after := mem_overhead().allocated
+	direct, _, _ := storage_test_memory_sample()
+	check(lp.lp_malloc_size(block) >= 1 << 20 && inside == before && after == direct, "a memory report keeps its allocator sample inside the sample period and takes a new one past it with no timer tick")
+	mem_free(block)
 }
 
 compute_active_accounting :: proc() {

@@ -59,6 +59,13 @@ owner_part_of :: #force_inline proc "contextless" (db: ^Db) -> ^Owner_Part {
 	return (^Owner_Part)(uintptr(db) - OWNER_HEAD_BYTES)
 }
 
+@(cold)
+owner_ctx_need :: #force_no_inline proc "contextless" (db: ^Db, type: Obj_Type) {
+	if db.hreg == nil && (type == .Hash || type == .Set || type == .Zset) {
+		owner_ctx_make(db)
+	}
+}
+
 owner_ctx_make :: proc "contextless" (db: ^Db) {
 	c := (^Owner_Ctx)(runtime.heap_alloc(size_of(Owner_Ctx), true))
 	if c == nil {
@@ -237,6 +244,12 @@ owner_db_ready :: proc(dbi: int) -> ^Owner_Db {
 	return &owner_dbs[dbi]
 }
 
+owner_shared_changed :: #force_inline proc "contextless" (dbi: int) {
+	if dbi >= 0 && dbi < len(owner_dbs) {
+		owner_dbs[dbi].shared_gen += 1
+	}
+}
+
 owner_structs :: #force_inline proc "contextless" (e: ^Owner_Entry, n: int) {
 	owner_struct_bytes += n
 	if e != nil {
@@ -358,6 +371,19 @@ owner_space_recharge :: proc "contextless" (s: ^Owner_Space, before, after: int)
 	owner_slot_share(e, grown if after > 0 else -grown)
 }
 
+owner_space_release_bytes :: proc "contextless" (s: ^Owner_Space) -> int {
+	n := int(s.nparts)
+	if n <= 0 {
+		return 0
+	}
+	bytes := owner_space_charge(n) - owner_space_charge(n - 1)
+	if n == 1 {
+		others := owner_space_others(s)
+		bytes += owner_spaces_charge(others + 1) - owner_spaces_charge(others)
+	}
+	return bytes
+}
+
 owner_space_drop :: proc(s: ^Owner_Space) {
 	e := s.entry
 	ks := &e.keyspace
@@ -435,11 +461,22 @@ owner_space_part :: proc "contextless" (s: ^Owner_Space, label: lb.Id) -> ^Owner
 	return nil
 }
 
+owner_space_count :: #force_inline proc "contextless" (s: ^Owner_Space) -> int {
+	return int(s.nparts)
+}
+
 owner_space_at :: proc "contextless" (s: ^Owner_Space, i: int) -> ^Owner_Part {
 	if i == 0 {
 		return s.first.part
 	}
 	return s.more[i - 1].part
+}
+
+owner_ever_len :: #force_inline proc "contextless" (s: ^Owner_Space) -> int {
+	if s == nil {
+		return 0
+	}
+	return int(s.ever_n)
 }
 
 owner_ever_at :: proc "contextless" (s: ^Owner_Space, i: int) -> lb.Id {
@@ -645,6 +682,24 @@ owner_touch :: proc(p: ^Db) {
 	owner_made = {}
 	fresh := made.p == op
 	append(&owner_touched, Owner_Touch{p = op, keys = db_size_of(p), bytes = owner_part_bytes(p), exp = p.expires, tabs = owner_part_tables(p), made = fresh, ever_new = fresh && made.ever_new, more_new = fresh && made.more_new, space_new = fresh && made.space_new})
+}
+
+owner_touch_db :: #force_inline proc(p: ^Db) {
+	if p.role & DB_ROLE_OWNER != 0 {
+		owner_touch(p)
+	}
+}
+
+owner_get_settled :: #force_inline proc "contextless" (d: ^Db) -> bool {
+	if d.rehash_idx >= 0 || d.hreg != nil {
+		return false
+	}
+	t := &d.t[0]
+	if t.live == 0 || (owner_compact && t.live <= TABLE_SHORT_KEEP && t.cap == TABLE_MIN_CAP && table_lanes(t) == TABLE_MIN_CAP && t.tombs == 0) {
+		return false
+	}
+	p := owner_part_of(d)
+	return p.sample[.Expires] == 0 && p.sample[.Keys] != 0 && p.bucket[.Keys] == owner_bucket_of(t.live)
 }
 
 owner_settle :: proc() {
@@ -935,6 +990,129 @@ owner_text_hash :: proc "contextless" (text: string) -> u64 {
 	return h
 }
 
+owner_streams_drop :: proc(e: ^Owner_Entry) {
+	ks := &e.keyspace
+	if owner_stream_cur_entry == e {
+		owner_stream_cur_entry = nil
+	}
+	if owner_stream_pending_entry == e {
+		owner_stream_pending_entry = nil
+		if owner_stream_cur == &owner_stream_pending {
+			owner_stream_cur = &owner_stream_spare
+		}
+	}
+	if owner_stream_cur == &ks.stream.words {
+		owner_stream_cur = &owner_stream_spare
+	}
+	if ks.streams != nil {
+		for s in ks.streams {
+			if owner_stream_cur == &s.words {
+				owner_stream_cur = &owner_stream_spare
+			}
+			owner_structs(nil, -size_of(Owner_Stream))
+			free(s)
+		}
+		owner_structs(nil, -(cap(ks.streams) * size_of(^Owner_Stream) + size_of([dynamic]^Owner_Stream)))
+		delete(ks.streams^)
+		free(ks.streams)
+		ks.streams = nil
+	}
+	ks.stream = {}
+}
+
+@(cold)
+owner_note_created :: #force_no_inline proc(db: ^Db, key: []u8) {
+	p := owner_part_of(db)
+	s := p.space
+	e := s.entry
+	s.own_gen += 1
+	if s.copies != nil && len(s.copies) > 0 {
+		if cp, ok := s.copies[string(key)]; ok {
+			before := owner_copies_bytes(cp)
+			append(&cp.copies, Label_Copy{db.label, label_next_seq()})
+			owner_structs(e, owner_copies_bytes(cp) - before)
+			return
+		}
+	}
+	if s.nparts < 2 {
+		return
+	}
+	l := lookup_make(key)
+	for k in 0 ..< int(s.nparts) {
+		q := owner_db(owner_space_at(s, k))
+		if q == db || db_size_of(q) == 0 {
+			continue
+		}
+		_, i := db_locate_slot(q, &l)
+		if i < 0 {
+			continue
+		}
+		if s.copies == nil {
+			s.copies = new(map[string]^Label_Copies)
+			owner_structs(e, owner_registry_bytes(s.copies))
+		}
+		cp := new(Label_Copies)
+		cp.name = make([]u8, len(key))
+		copy(cp.name, key)
+		append(&cp.copies, Label_Copy{q.label, label_next_seq()})
+		append(&cp.copies, Label_Copy{db.label, label_next_seq()})
+		map_before := owner_registry_bytes(s.copies)
+		s.copies[string(cp.name)] = cp
+		owner_structs(e, owner_copies_bytes(cp) + owner_registry_bytes(s.copies) - map_before)
+		return
+	}
+}
+
+@(cold)
+owner_note_erased :: #force_no_inline proc(db: ^Db, key: []u8) {
+	p := owner_part_of(db)
+	s := p.space
+	s.own_gen += 1
+	if s.copies == nil || len(s.copies) == 0 {
+		return
+	}
+	cp, ok := s.copies[string(key)]
+	if !ok {
+		return
+	}
+	owner_copies_drop_label(s, cp, db.label)
+}
+
+owner_copies_drop_label :: proc(s: ^Owner_Space, cp: ^Label_Copies, label: lb.Id) -> bool {
+	e := s.entry
+	for c, k in cp.copies {
+		if c.label == label {
+			ordered_remove(&cp.copies, k)
+			break
+		}
+	}
+	if len(cp.copies) > 1 {
+		return false
+	}
+	map_before := owner_registry_bytes(s.copies)
+	owner_structs(e, -owner_copies_bytes(cp))
+	delete_key(s.copies, string(cp.name))
+	owner_structs(e, owner_registry_bytes(s.copies) - map_before)
+	label_copies_free(cp)
+	return true
+}
+
+owner_registry_purge :: proc(db: ^Db) {
+	p := owner_part_of(db)
+	s := p.space
+	s.own_gen += 1
+	if s.copies == nil || len(s.copies) == 0 {
+		return
+	}
+	gone := make([dynamic]^Label_Copies, context.temp_allocator)
+	for _, cp in s.copies {
+		append(&gone, cp)
+	}
+	for cp in gone {
+		owner_copies_drop_label(s, cp, db.label)
+	}
+}
+
 owner_object_unbind :: proc(vp: ^Val_Handle) {
 	obj := rawptr(vp.ref.addr)
 	#partial switch vp.slab.info.type {
@@ -968,6 +1146,52 @@ owner_part_flush :: proc(p: ^Owner_Part, lazy: bool, watch: bool) -> int {
 	db_flush_in(d, lazy)
 	owner_settle_part(t)
 	return n
+}
+
+owner_swap :: proc(a, b: int) {
+	if owner_dbs == nil {
+		return
+	}
+	need := max(a, b)
+	owner_db_ready(need)
+	owner_dbs[a], owner_dbs[b] = owner_dbs[b], owner_dbs[a]
+	for i in ([2]int{a, b}) {
+		od := &owner_dbs[i]
+		od.shared_gen += 1
+		for sp in od.spaces {
+			sp.dbi = i
+			sp.dup.valid = false
+			for k in 0 ..< int(sp.nparts) {
+				owner_space_at(sp, k).db.id = i
+			}
+		}
+	}
+}
+
+owner_active_expire :: proc(deadline: i64) -> bool {
+	list := &owner_active[.Expire]
+	budget := len(list)
+	next := &owner_active_next[.Expire]
+	for budget > 0 && len(list) > 0 {
+		budget -= 1
+		if next^ >= len(list) {
+			next^ = 0
+		}
+		p := list[next^]
+		if p.db.expires == 0 {
+			p.db.avg_ttl = 0
+			owner_active_drop(p, .Expire)
+			continue
+		}
+		next^ += 1
+		owner_touch(owner_db(p))
+		db_expire_scan(owner_db(p), deadline)
+		owner_settle()
+		if now_ns() >= deadline {
+			return true
+		}
+	}
+	return false
 }
 
 owner_resize_tick :: proc(k: Owner_Active, deadline: i64) {

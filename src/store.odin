@@ -2064,7 +2064,6 @@ db_expire_slot :: proc(db: ^Db, t: ^Table, slot: int) {
 	key_expired_event(expired_key_buf[:], db)
 }
 
-@(private = "file")
 db_expire_scan :: proc(db: ^Db, deadline: i64) #no_bounds_check {
 	t := &db.t[1] if db.rehash_idx >= 0 else &db.t[0]
 	group := u64(db.expire_cursor) >> GROUP_SHIFT

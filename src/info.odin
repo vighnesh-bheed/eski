@@ -609,6 +609,9 @@ cmd_info :: proc(c: ^Conn, argv: [][]u8) {
 	b := &scratch
 	clear(b)
 	info_generate(b, info_select(argv))
+	if labels_on && !access.top {
+		info_redact(b)
+	}
 	reply_verbatim(c, b[:])
 }
 

@@ -96,6 +96,17 @@ vset_held_drop :: proc() -> ^Compute_Task {
 	return pop(&vset_held)
 }
 
+vset_threads_install :: proc() {
+	vset_role = .Coordinator
+	if compute_threads > 0 || ODIN_DEBUG {
+		intrinsics.volatile_store(&vt.write_hook, vset_write_hook)
+	}
+	if compute_threads > 0 && !vset_handlers_threaded {
+		vset_handlers_threaded = true
+		vset_handlers_install()
+	}
+}
+
 vset_worker_enter :: proc() {
 	vset_role = .Worker
 }
@@ -349,6 +360,96 @@ vset_argv_bytes :: proc "contextless" (argv: [][]u8) -> u128 {
 	return n
 }
 
+vset_vsim_submit :: proc(c: ^Conn, argv: [][]u8, s: vt.Vset, view: ^vt.View, q: vmath.Query, req: ^vt.Search_Request, scores: bool, attribs: bool, sc: ^vt.Scratch) -> bool {
+	if s == nil || !compute_admits(c) {
+		return false
+	}
+	arena := &s.arena if view == nil else &view.parts[0].part.arena
+	qbytes := max(vmath.query_bytes(arena), 8)
+	count := req.count if req.count > 0 else vt.COUNT_DEFAULT
+	elements := vt.card(s) if view == nil else vt.view_elements(view)
+	room := max(min(count, elements), 0)
+	bytes := u128(size_of(Vsim_Task)) + vset_argv_bytes(argv) + u128(qbytes) + u128(vmath.ARENA_ALIGN) + u128(len(req.filter)) + u128(align_of(vt.Hit)) + u128(room) * size_of(vt.Hit)
+	total, sized := compute_pages(bytes)
+	if !sized {
+		compute_fallbacks += 1
+		return false
+	}
+	detached := vt.view_detach_bytes(view, sc) if view != nil else 0
+	reserved, pooled := compute_route(u128(total) + u128(detached))
+	block := mem_alloc(total)
+	if block == nil {
+		compute_fallbacks += 1
+		return false
+	}
+	region := block[:total]
+	task := cast(^Vsim_Task)raw_data(region)
+	task^ = Vsim_Task{}
+	task.kind = .Vsim
+	task.region = region
+	offset := size_of(Vsim_Task)
+	task.argv = vset_copy_argv(region, &offset, argv)
+	text := region[offset:offset + len(req.filter)]
+	copy(text, req.filter)
+	offset += len(req.filter)
+	aligned := (uintptr(raw_data(region)) + uintptr(offset) + uintptr(vmath.ARENA_ALIGN - 1)) & ~uintptr(vmath.ARENA_ALIGN - 1)
+	offset = int(aligned - uintptr(raw_data(region)))
+	qcopy := region[offset:offset + qbytes]
+	intrinsics.mem_copy_non_overlapping(raw_data(qcopy), q.data, qbytes)
+	offset += qbytes
+	at := (uintptr(raw_data(region)) + uintptr(offset) + uintptr(align_of(vt.Hit) - 1)) & ~uintptr(align_of(vt.Hit) - 1)
+	task.hits = (cast([^]vt.Hit)rawptr(at))[:room]
+	task.query = q
+	task.query.data = raw_data(qcopy)
+	task.request = req^
+	task.request.vector = nil
+	task.request.element = nil
+	task.request.filter = string(text)
+	task.resp = c.resp
+	task.scores = scores
+	task.attribs = attribs
+	task.labelled = view != nil
+	compute_bind(c, task)
+	if pooled {
+		detach_ok := true
+		if view != nil {
+			d, ok := vt.view_detach(view, sc, runtime.heap_allocator())
+			if ok {
+				task.detached = d
+				task.extra = d.bytes
+			}
+			detach_ok = ok
+		}
+		if detach_ok {
+			task.reserved = reserved
+			task.job.procedure = vsim_worker
+			task.job.data = task
+			vset_pin(task, s)
+			if cp.submit(&compute_pool, &task.job) {
+				compute_admitted(c, task)
+				return true
+			}
+			vset_unpin(task)
+		}
+		vt.view_detached_destroy(&task.detached)
+		task.extra = 0
+		task.reserved = 0
+		compute_fallbacks += 1
+	}
+	hits := vset_task_hits(task)
+	if view != nil {
+		task.failure = vt.view_search_query(view, task.query, &task.request, sc, &hits)
+	} else {
+		task.failure = vt.search_query(s, task.query, &task.request, sc, &hits)
+	}
+	task.hit_count = len(hits)
+	task.searched = true
+	task.slot = -1
+	vset_pin(task, s)
+	compute_coordinate(c, task)
+	return true
+}
+
 vsim_worker :: proc "contextless" (job: ^cp.Job) {
 	context = runtime.default_context()
 	task := cast(^Vsim_Task)job.data
@@ -513,6 +614,27 @@ vset_reply_bytes :: proc(c: ^Conn, bytes: []u8) {
 	c.wlen += n
 }
 
+vset_vsim_publish :: proc(c: ^Conn, task: ^Compute_Task) {
+	t := cast(^Vsim_Task)task
+	before := c.wlen
+	if t.failure.err != .None {
+		vset_reply_failure(c, t.failure)
+	} else if t.formatted {
+		vset_reply_bytes(c, t.reply[:])
+	} else if !task.suppressed {
+		hits := t.hits[:t.hit_count]
+		if t.labelled {
+			vset_reply_named_hits(c, t.set, hits, t.scores, t.attribs)
+		} else {
+			vset_reply_hits(c, t.set, hits, t.scores, t.attribs)
+		}
+	}
+	t.formatted = true
+	if task.suppressed {
+		c.wlen = before
+	}
+}
+
 vset_cas_submit :: proc(c: ^Conn, original: [][]u8, s: vt.Vset, add: ^vt.Add_Request, label: lb.Id, owner: vt.Owner, sc: ^vt.Scratch) -> bool {
 	if s == nil || !compute_admits(c) {
 		return false
@@ -573,6 +695,27 @@ cas_worker :: proc "contextless" (job: ^cp.Job) {
 	context = runtime.default_context()
 	task := cast(^Vset_Cas_Task)job.data
 	vt.cas_plan_record(&task.plan, task.target, vset_worker_scratch_get())
+}
+
+vset_cas_commit :: proc(c: ^Conn, task: ^Compute_Task) {
+	t := cast(^Vset_Cas_Task)task
+	vset_settle(task)
+	saved := vset_commit_task
+	vset_commit_task = t
+	if task.suppressed && c.reply == {} {
+		c.reply += {.Skip}
+	}
+	pending := c.wlen - c.wpos
+	tx_reply_managed = false
+	execute_slot(c, t.argv, lookup_entry(t.argv[0]))
+	vset_commit_task = saved
+	if !tx_reply_managed && c.reply & {.Off, .Skip} != {} {
+		c.wlen = c.wpos + pending
+	}
+	c.reply -= {.Skip}
+	if labels_on {
+		access_reset_to_bottom()
+	}
 }
 
 vset_commit_take :: proc(c: ^Conn) -> ^Vset_Cas_Task {

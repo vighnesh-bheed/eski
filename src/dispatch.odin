@@ -376,11 +376,16 @@ execute_hooked :: #force_no_inline proc(c: ^Conn, slot: ^Cmd_Slot, argv: [][]u8)
 	ps_hooked = true
 	stat_cur = &st.stats
 	t0 := mono_now()
+	settled := compute_settle_ticks
 	if len(monitors) > 0 && lua_is_eval(cmd) {
 		monitor_feed_raw(c, argv)
 	}
 	cmd.handler(c, argv)
-	ticks := mono_now() - t0
+	if labels_on {
+		keyspace_label_leave()
+		access_pin_ran(c)
+	}
+	ticks := compute_own_ticks(t0, settled)
 	ps_hooked = false
 	deferred := compute_note_deferred(c, cmd, st, ticks)
 	if deferred {

@@ -453,6 +453,9 @@ persist_serve_events :: proc() {
 	if werr != .NONE {
 		return
 	}
+	if n > 0 && access_ld.active {
+		access_ld.served = true
+	}
 	update_clock()
 	for i in 0 ..< int(n) {
 		ev := events[i]
