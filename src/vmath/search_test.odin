@@ -198,6 +198,44 @@ search_random_blob :: proc(r: ^Rng, elem: Elem, dim: int, wide: bool) -> []u8 {
 }
 
 @(test)
+search_kernels_match_scalar_reference :: proc(t: ^testing.T) {
+	saved := kernels.level
+	defer use_level(saved)
+	r: Rng
+	rng_seed(&r, 61)
+	checked := 0
+	for level in search_probe_levels() {
+		use_level(level)
+		for elem in SEARCH_ELEMS {
+			for metric in Metric {
+				for dim in SEARCH_TEST_DIMS {
+					a: Arena
+					testing.expect_value(t, arena_init(&a, elem, metric, dim, context.allocator, 8, .Search), nil)
+					for k in 0 ..< 8 {
+						_, err := arena_insert_blob(&a, search_random_blob(&r, elem, dim, k % 2 == 1))
+						testing.expect_value(t, err, nil)
+					}
+					buf, _ := query_alloc(&a, context.temp_allocator)
+					q, ok := query_encode_blob(&a, search_random_blob(&r, elem, dim, true), buf)
+					testing.expect(t, ok)
+					for slot in 0 ..< u32(8) {
+						got := arena_query_score(&a, q, slot)
+						want := search_ref(elem, metric, q.data[:a.stride], q.aux, arena_bytes(&a, slot), arena_aux(&a, slot))
+						testing.expectf(t, transmute(u64)got == transmute(u64)want, "%v %v %v dim %d slot %d: %v against %v", level, elem, metric, dim, slot, got, want)
+						d := arena_query_distance(&a, q, slot)
+						testing.expectf(t, transmute(u32)d == transmute(u32)f32(want), "%v %v %v dim %d distance %v against %v", level, elem, metric, dim, d, want)
+						checked += 1
+					}
+					arena_destroy(&a)
+					free_all(context.temp_allocator)
+				}
+			}
+		}
+	}
+	testing.expect(t, checked >= 6 * 3 * len(SEARCH_TEST_DIMS) * 8)
+}
+
+@(test)
 search_conversions_are_exact :: proc(t: ^testing.T) {
 	for h in 0 ..= 0xFFFF {
 		v := f16_to_f32(u16(h))
