@@ -108,6 +108,14 @@ sort_hits :: proc(hits: []Vector_Hit) {
 	slice.sort_by(hits, hit_before)
 }
 
+default_factory :: proc(ctx: rawptr, field: ^Field, allocator: runtime.Allocator) -> (Vector_Source, Error) {
+	a := vector_algorithm(field.vector.method)
+	if a == nil || a.refused || a.make == nil {
+		return {}, .Unsupported
+	}
+	return a.make(ctx, field, allocator)
+}
+
 Hnsw_Source :: struct {
 	arena:      vmath.Arena,
 	graph:      hnsw.Index,

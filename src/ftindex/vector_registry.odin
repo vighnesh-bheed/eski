@@ -165,6 +165,32 @@ vector_algorithm :: proc "contextless" (id: Vector_Method) -> ^Vector_Algorithm 
 	return nil
 }
 
+vector_algorithm_named :: proc "contextless" (name: string) -> ^Vector_Algorithm {
+	for &a in vector_builtin {
+		if registry_name_equal(name, a.name) {
+			return &a
+		}
+	}
+	for &a in vector_extra[:vector_extra_count] {
+		if registry_name_equal(name, a.name) {
+			return &a
+		}
+	}
+	return nil
+}
+
+vector_algorithm_register :: proc "contextless" (a: Vector_Algorithm) -> bool {
+	if a.name == "" || vector_extra_count == VECTOR_ALGORITHMS_EXTRA || vector_algorithm(a.id) != nil || vector_algorithm_named(a.name) != nil {
+		return false
+	}
+	if !a.refused && a.make == nil {
+		return false
+	}
+	vector_extra[vector_extra_count] = a
+	vector_extra_count += 1
+	return true
+}
+
 vector_algorithm_unregister :: proc "contextless" (id: Vector_Method) -> bool {
 	for i in 0 ..< vector_extra_count {
 		if vector_extra[i].id == id {
@@ -175,6 +201,16 @@ vector_algorithm_unregister :: proc "contextless" (id: Vector_Method) -> bool {
 		}
 	}
 	return false
+}
+
+vector_has :: proc "contextless" (v: Vector_Options, feature: Vector_Feature) -> bool {
+	a := vector_algorithm(v.method)
+	return a != nil && feature in a.features
+}
+
+vector_name :: proc "contextless" (v: Vector_Options) -> string {
+	a := vector_algorithm(v.method)
+	return a.name if a != nil else ""
 }
 
 vector_param_value :: proc "contextless" (v: Vector_Options, p: Vector_Param) -> i64 {
@@ -194,4 +230,12 @@ vector_param_value :: proc "contextless" (v: Vector_Options, p: Vector_Param) ->
 vector_query_method :: proc "contextless" (v: Vector_Options) -> ftq.Vector_Method {
 	a := vector_algorithm(v.method)
 	return a.query if a != nil else .Flat
+}
+
+vector_query_accepts :: proc "contextless" (v: Vector_Options, ef_runtime, epsilon: bool) -> bool {
+	a := vector_algorithm(v.method)
+	if a == nil {
+		return !ef_runtime && !epsilon
+	}
+	return (!ef_runtime || .Ef_Runtime in a.query_params) && (!epsilon || .Epsilon in a.query_params)
 }

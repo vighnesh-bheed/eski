@@ -276,6 +276,102 @@ free_definition :: proc(d: ^Definition, allocator: runtime.Allocator) {
 	d^ = {}
 }
 
+init :: proc(ix: ^Index, def: Definition, factory: Vector_Factory = nil, factory_ctx: rawptr = nil, allocator := context.allocator, scoped := false, sorted: runtime.Allocator = {}) -> Error {
+	d := def
+	if !valid_definition(&d) {
+		return .Invalid_Definition
+	}
+	ix^ = Index{allocator = allocator}
+	roaring.init(&ix.dirty, allocator)
+	roaring.init(&ix.sweep.docs, allocator)
+	ix.dead_terms = make([dynamic]u32, 0, 0, allocator)
+	ix.dead_tags = make([dynamic]Dead_Tag, 0, 0, allocator)
+	owned, ce := clone_definition(&d, allocator)
+	if ce != .None {
+		return ce
+	}
+	ix.definition = owned
+	slots, se := make([]Slot, len(owned.fields), allocator)
+	if se != nil {
+		free_definition(&ix.definition, allocator)
+		return .Out_Of_Memory
+	}
+	ix.slots = slots
+	texts := make([dynamic]int, 0, len(owned.fields), allocator)
+	for &f, i in ix.definition.fields {
+		s := &ix.slots[i]
+		s.ordinal = -1
+		roaring.init(&s.missing, allocator)
+		switch f.kind {
+		case .Text:
+			s.ordinal = len(texts)
+			append(&texts, i)
+		case .Tag:
+			s.tag = new(Tag_Index, allocator)
+			tagindex.init(&s.tag.values, allocator)
+			termstats.init(&s.tag.stats, allocator)
+		case .Numeric:
+			s.numbers = new(numindex.Index, allocator)
+			numindex.init(s.numbers, allocator)
+		case .Vector:
+			make_source: Vector_Factory = default_factory
+			if factory != nil {
+				make_source = factory
+			}
+			source, ve := make_source(factory_ctx, &f, allocator)
+			if ve != .None {
+				delete(texts)
+				destroy(ix)
+				return ve
+			}
+			s.vector = new(Vector_Source, allocator)
+			s.vector^ = source
+		case .Geo:
+			s.locations = make(map[u32]Geo_Point, allocator)
+		case .Geoshape:
+		}
+	}
+	ix.text_fields = texts[:]
+	ix.layout = postings.layout_make(len(texts), true)
+	doctable.init(&ix.docs, allocator)
+	termdict.init(&ix.terms, allocator)
+	ix.lists = make([dynamic]^postings.List, 0, 0, allocator)
+	ix.term_fields = make([dynamic]postings.Fields, 0, 0, allocator)
+	termstats.init(&ix.stats, allocator)
+	ix.tracked = scoped
+	stop_err: text.Error
+	switch ix.definition.stop_mode {
+	case .Default:
+		stop_err = text.stop_words_default(&ix.stop, allocator)
+	case .None:
+		stop_err = text.stop_words_none(&ix.stop, allocator)
+	case .Custom:
+		words := make([][]u8, len(ix.definition.stop_words), context.temp_allocator)
+		for w, i in ix.definition.stop_words {
+			words[i] = transmute([]u8)w
+		}
+		stop_err = text.stop_words_custom(&ix.stop, words, allocator)
+	}
+	if stop_err != .None {
+		destroy(ix)
+		return .Out_Of_Memory
+	}
+	install_stemmers(&ix.stemmers)
+	text.analyzer_init(&ix.analyzer, &ix.stop, &ix.stemmers, allocator)
+	work_init(&ix.work, allocator)
+	if e := build_query_schema(ix); e != .None {
+		destroy(ix)
+		return e
+	}
+	if sorted.procedure != nil {
+		if e := sorted_make(ix, sorted); e != .None {
+			destroy(ix)
+			return e
+		}
+	}
+	return .None
+}
+
 destroy :: proc(ix: ^Index) {
 	a := ix.allocator
 	sorted_destroy(ix)

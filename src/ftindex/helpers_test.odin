@@ -1,6 +1,9 @@
 package ftindex
 
 import "base:runtime"
+import "core:c/libc"
+import "core:slice"
+import "core:strings"
 import "../vmath"
 
 Scan_Source :: struct {
@@ -112,6 +115,19 @@ scan_all :: proc(s: ^Scan_Source, q: ^Vector_Query, radius: f64) -> [dynamic]Vec
 	return out
 }
 
+test_factory :: proc(ctx: rawptr, field: ^Field, allocator: runtime.Allocator) -> (Vector_Source, Error) {
+	if field.vector.method == .Svs_Vamana {
+		return flat_source_make(field, allocator)
+	}
+	return default_factory(ctx, field, allocator)
+}
+
+g12 :: proc(v: f64, allocator := context.temp_allocator) -> string {
+	buf: [64]u8
+	n := libc.snprintf(raw_data(buf[:]), len(buf), "%.12g", v)
+	return strings.clone(string(buf[:n]), allocator)
+}
+
 Rng :: struct {
 	state: u64,
 }
@@ -126,4 +142,10 @@ rng_next :: proc(r: ^Rng) -> u64 {
 
 rng_below :: proc(r: ^Rng, n: int) -> int {
 	return int(rng_next(r) % u64(n))
+}
+
+sorted_strings :: proc(xs: []string) -> []string {
+	out := slice.clone(xs, context.temp_allocator)
+	slice.sort(out)
+	return out
 }

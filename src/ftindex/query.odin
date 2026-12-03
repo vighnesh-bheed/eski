@@ -13,6 +13,54 @@ Query_Options :: struct {
 	language:      string,
 }
 
+build_query_schema :: proc(ix: ^Index) -> Error {
+	def := &ix.definition
+	fields, fe := make([]ftq.Field, len(def.fields), ix.allocator)
+	if fe != nil {
+		return .Out_Of_Memory
+	}
+	for f, i in def.fields {
+		opts: ftq.Field_Options
+		if f.no_stem {
+			opts += {.No_Stem}
+		}
+		if f.index_missing {
+			opts += {.Index_Missing}
+		}
+		if f.index_empty {
+			opts += {.Index_Empty}
+		}
+		if f.case_sensitive {
+			opts += {.Case_Sensitive}
+		}
+		blob := 0
+		if f.kind == .Vector {
+			blob = f.vector.dim * vector_elem_size(f.vector.elem)
+		}
+		fields[i] = ftq.Field {
+			name      = f.name,
+			kind      = ftq.Field_Kind(f.kind),
+			options   = opts,
+			method    = vector_query_method(f.vector),
+			blob_size = blob,
+		}
+	}
+	ix.query_fields = fields
+	ix.query_schema = ftq.Schema{fields = fields}
+	if def.stop_mode != .Default {
+		listed := text.stop_words_list(&ix.stop)
+		words, we := make([]string, len(listed), ix.allocator)
+		if we != nil {
+			return .Out_Of_Memory
+		}
+		copy(words, listed)
+		ix.query_schema.stopwords = words
+		ix.query_schema.custom_stopwords = true
+	}
+	ix.no_stop = ftq.Schema{fields = fields, custom_stopwords = true}
+	return .None
+}
+
 query_normalize :: proc(user: rawptr, s: string, allocator: mem.Allocator) -> string {
 	out := make([dynamic]u8, 0, len(s), allocator)
 	text.fold(transmute([]u8)s, nil, &out)
