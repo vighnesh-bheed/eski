@@ -389,6 +389,9 @@ copy_object_dup :: proc(src: ^Entry) -> (obj: rawptr, extra: u64, ok: bool) {
 		return zset_copy_dup(src)
 	case .Stream:
 		return stream_copy_dup(src)
+	case .Json:
+		object := json_object_dup(json_object_at(src))
+		return object, 0, object != nil
 	}
 	return nil, 0, false
 }

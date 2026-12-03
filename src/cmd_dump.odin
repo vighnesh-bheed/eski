@@ -264,8 +264,16 @@ restore_decode :: proc(r: ^rdb.Reader, payload: []u8, deep: bool) -> (v: Loaded_
 	if kind < 0 || !rdb.is_object_type(kind) {
 		return
 	}
-	v = persist_load_object(r, kind, deep)
-	if r.status != .Ok {
+	if kind == rdb.TYPE_MODULE_2 {
+		id := persist_module_id(r)
+		if id == JSON_RDB_MODULE {
+			r.end -= DUMP_TRAILER_LEN
+		}
+		v = persist_load_module(r, id)
+	} else {
+		v = persist_load_object(r, kind, deep)
+	}
+	if r.status != .Ok || (v.type == .Json && rdb.reader_remaining(r) != 0) {
 		if v.obj != nil {
 			persist_free_loaded(v)
 		}

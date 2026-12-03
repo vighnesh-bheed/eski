@@ -16,6 +16,7 @@ import "seal"
 import st "settype"
 import sm "streamtype"
 import zt "zsettype"
+import vt "vsettype"
 import "sysclock"
 
 AOF_ITEMS_PER_EMITTED_COMMAND :: 64
@@ -4115,7 +4116,10 @@ aof_rewrite_value :: proc(w: ^rdb.Writer, key: []u8, v: Slot_Value) {
 		aof_rewrite_hash(w, key, cast(ht.Hash)v.obj)
 	case .Stream:
 		aof_rewrite_stream(w, key, cast(sm.Stream)v.obj)
-	case .Vectorset, .Json:
+	case .Vectorset:
+		vset_aof_rewrite(w, key, cast(vt.Vset)v.obj)
+	case .Json:
+		json_aof_rewrite(w, key, cast(^Json_Object)v.obj)
 	}
 }
 
@@ -5457,8 +5461,11 @@ AOF_REJECT_LABELLED_FILE :: "the file was written by a server with a label schem
 aof_run_handler :: proc(c: ^Conn, cmd: ^Command, argv: [][]u8, name: string) -> bool {
 	c.wlen = 0
 	c.wpos = 0
+	aof_json_replayed_partial = false
 	cmd.handler(c, argv)
-	if c.wlen > 0 && c.wbuf[0] == '-' {
+	json_partial := aof_json_replayed_partial
+	aof_json_replayed_partial = false
+	if c.wlen > 0 && c.wbuf[0] == '-' && !json_partial {
 		last := c.wlen
 		if last >= 2 && c.wbuf[last - 2] == '\r' && c.wbuf[last - 1] == '\n' { last -= 2 }
 		plog(LOG_WARNING, "Error executing '", cmd.name, "' while reading AOF ", name, ": ", string(c.wbuf[1:last]))

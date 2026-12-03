@@ -157,6 +157,10 @@ cmd_debug :: proc(c: ^Conn, argv: [][]u8) {
 			addr = uintptr(l)
 		} else if sm := entry_object(e, .Stream); sm != nil {
 			addr = uintptr(sm)
+		} else if vs := entry_object(e, .Vectorset); vs != nil {
+			addr = uintptr(vs)
+		} else if json := json_object_at(e); json != nil {
+			addr = uintptr(json)
 		}
 		size := debug_serialized_length(e, argv[2])
 		debug_lru := entry_debug_lru(e)

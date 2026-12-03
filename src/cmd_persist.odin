@@ -338,7 +338,10 @@ persist_write_value :: proc(w: ^rdb.Writer, key: []u8, v: Slot_Value, with_key: 
 		ht.rdb_save(w, cast(ht.Hash)v.obj)
 	case .Stream:
 		sm.rdb_save(w, cast(sm.Stream)v.obj)
-	case .Vectorset, .Json:
+	case .Vectorset:
+		vset_rdb_save(w, cast(vt.Vset)v.obj)
+	case .Json:
+		json_rdb_save(w, cast(^Json_Object)v.obj)
 	}
 	return !w.failed
 }
@@ -787,14 +790,7 @@ persist_load_object :: proc(r: ^rdb.Reader, rdbtype: int, deep: bool) -> (v: Loa
 	case rdb.TYPE_MODULE_PRE_GA:
 		rdb.corrupt(r, "holds module data in a pre-release format")
 	case rdb.TYPE_MODULE_2:
-		id := rdb.get_len(r)
-		if !rdb.ok(r) {
-			rdb.corrupt(r, "holds module data with an unreadable module id")
-			return
-		}
-		name: [9]u8
-		rdb.corrupt(r, "holds data of unknown module type '", 0, false, rdb.module_name_by_id(id, &name))
-		rdb.corrupt_append(r, "'")
+		v = persist_load_module(r, persist_module_id(r))
 	case:
 		rdb.corrupt(r, "has unknown encoding type ", u64(max(rdbtype, 0)), true)
 	}
@@ -803,6 +799,35 @@ persist_load_object :: proc(r: ^rdb.Reader, rdbtype: int, deep: bool) -> (v: Loa
 		v = {}
 	}
 	return
+}
+
+persist_module_id :: proc(r: ^rdb.Reader) -> u64 {
+	id, encoded, ok := rdb.get_len_enc(r)
+	if !ok || encoded {
+		rdb.corrupt(r, "holds module data with an unreadable module id")
+	}
+	return id
+}
+
+persist_load_module :: proc(r: ^rdb.Reader, id: u64) -> Loaded_Value {
+	if !rdb.ok(r) {
+		return {}
+	}
+	switch {
+	case id == JSON_RDB_MODULE:
+		if object := json_rdb_load(r); object != nil {
+			return {type = .Json, obj = object}
+		}
+	case vset_rdb_module(id):
+		if vs := vset_rdb_load(r, id); vs != nil {
+			return {type = .Vectorset, obj = vs}
+		}
+	case:
+		name: [9]u8
+		rdb.corrupt(r, "holds data of unknown module type '", 0, false, rdb.module_name_by_id(id, &name))
+		rdb.corrupt_append(r, "'")
+	}
+	return {}
 }
 
 persist_free_loaded :: proc(v: Loaded_Value) {
@@ -830,7 +855,9 @@ persist_attach :: proc(e: ^Entry, key: []u8, v: Loaded_Value) {
 		s := cast(sm.Stream)v.obj
 		s.acct = sm.memory_usage(s)
 		stream_copy_attach(e, v.obj)
-	case .Vectorset, .Json:
+	case .Vectorset:
+		vset_attach(e, cast(vt.Vset)v.obj)
+	case .Json:
 	}
 }
 
@@ -2134,6 +2161,12 @@ digest_of_value :: proc(v: Slot_Value) -> Digest {
 	case .Stream:
 		digest_begin(&h, .Stream)
 		digest_stream(&h, cast(sm.Stream)v.obj)
+	case .Vectorset:
+		digest_begin(&h, .Vectorset)
+		digest_vset(&h, cast(vt.Vset)v.obj)
+	case .Json:
+		digest_begin(&h, .Json)
+		json_digest(&h, cast(^Json_Object)v.obj)
 	case:
 		blake2b.init(&h, DIGEST_BYTES)
 	}

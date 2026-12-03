@@ -1086,6 +1086,7 @@ server_cron :: proc() {
 	mem_cron()
 	persist_cron()
 	db_active_expire()
+	json_pack_cron()
 	pubsub_cron()
 	if cfg.timeout > 0 && srv.now_ms - srv.last_timeout_ms >= 1000 {
 		srv.last_timeout_ms = srv.now_ms

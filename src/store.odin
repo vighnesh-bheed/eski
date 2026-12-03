@@ -92,7 +92,6 @@ TABLE_SHORT_SHRINK :: 4
 DB_ROLE_HEAP :: u8(4)
 DB_ROLE_OWNER :: u8(8)
 DB_MAX :: 1024
-ENTRY_OVERHEAD :: 96
 EMBEDDED_STRING_MAX :: 44
 MAX_STRING_LEN :: 512 * 1024 * 1024
 ENTRY_RING :: 8
@@ -342,6 +341,10 @@ val_release :: proc "contextless" (db: ^Db, kp: ^Key_Handle, vp: ^Val_Handle) {
 		mem_free(bs)
 	case FORM_OBJECT:
 		n: int
+		held := 0
+		if labels_on {
+			held = object_chg_of(vp.slab.info.type, rawptr(vp.ref.addr))
+		}
 		queued := false
 		if lazy_mode == .Async || (lazy_mode == .Server && cfg.lazyfree_lazy_server_del) {
 			n, queued = lazyfree_object(vp.slab.info.type, rawptr(vp.ref.addr))
@@ -364,7 +367,7 @@ val_release :: proc "contextless" (db: ^Db, kp: ^Key_Handle, vp: ^Val_Handle) {
 			block_note_removed()
 		}
 		db.heap_objs -= 1
-		db.heap_bytes -= n
+		db.heap_bytes -= held if labels_on else n
 		db_used_memory -= n
 	}
 	kp.small.tag.val_form = FORM_NONE
@@ -1801,11 +1804,11 @@ db_move :: proc(src: ^Db, dst: ^Db, key: []u8) -> bool #no_bounds_check {
 		case .Set:
 			n = set_object_move(rawptr(vh.ref.addr), src, dst)
 		case .List:
-			n = list_object_acct(rawptr(vh.ref.addr))
+			n = object_held_of(.List, rawptr(vh.ref.addr))
 		case .Zset:
 			n = zset_object_move(rawptr(vh.ref.addr), src, dst)
 		case .Stream:
-			n = stream_object_acct(rawptr(vh.ref.addr))
+			n = object_held_of(.Stream, rawptr(vh.ref.addr))
 		case:
 			n = object_move(vh.slab.info.type, rawptr(vh.ref.addr), src, dst)
 		}

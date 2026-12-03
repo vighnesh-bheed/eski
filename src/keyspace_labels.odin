@@ -1,5 +1,6 @@
 package main
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:sys/linux"
 import ht "hashtype"
@@ -574,6 +575,42 @@ label_registry_purge :: proc(db: ^Db) {
 		cp := ld.copies[name]
 		delete_key(&ld.copies, name)
 		label_copies_free(cp)
+	}
+}
+
+label_flush_prepare :: proc(db: ^Db) {
+	if label_dbs == nil || db.role & LABEL_ROLE_SENTINEL != 0 {
+		return
+	}
+	label_registry_purge(db)
+	if db.heap_objs == 0 {
+		return
+	}
+	owned := db.role & DB_ROLE_OWNER != 0
+	for k in 0 ..< 2 {
+		if k == 1 && db.rehash_idx < 0 {
+			break
+		}
+		t := &db.t[k]
+		for g in 0 ..< t.groups {
+			full := group_full(group_load(t.ctrl, g))
+			for full != 0 {
+				i := int(g << GROUP_SHIFT) + int(intrinsics.count_trailing_zeros(full))
+				full &= full - 1
+				kp := &t.slots[i].key
+				vp := &t.slots[i].val
+				if kp.small.tag.val_form == FORM_OBJECT && vp.slab.info.type == .Vectorset {
+					label_vset_flush_one(db, vp)
+					continue
+				}
+				if kp.small.tag.val_form == FORM_OBJECT {
+					label_flush_charged(db, vp)
+				}
+				if owned && kp.small.tag.val_form == FORM_OBJECT {
+					owner_object_unbind(vp)
+				}
+			}
+		}
 	}
 }
 

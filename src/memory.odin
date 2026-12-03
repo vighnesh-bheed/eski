@@ -571,7 +571,55 @@ memory_usage :: proc(c: ^Conn, argv: [][]u8) {
 		reply_null(c)
 		return
 	}
-	reply_int(c, i64(len(argv[2]) + entry_memory(e) + ENTRY_OVERHEAD))
+	below := labels_on && (!access.top || owner_user())
+	size := entry_memory_seen(e) if below else entry_memory(e)
+	reply_int(c, i64(TABLE_SLOT_BYTES + entry_key_memory(e, !below) + size))
+}
+
+entry_key_memory :: proc "contextless" (e: ^Entry, real: bool) -> int {
+	kp := e.kp
+	switch kp.small.tag.key_form {
+	case FORM_SLAB:
+		extra := DEADLINE_BYTES if kp.slab.timed != 0 else 0
+		return slab_size_of(int(kp.slab.len) + extra)
+	case FORM_HEAP:
+		extra := DEADLINE_BYTES if kp.heap.timed != 0 else 0
+		if real {
+			return heap_chunk_bytes(rawptr(kp.heap.addr - uintptr(extra)))
+		}
+		return (^int)(kp.heap.addr)^ + 8 + extra
+	}
+	return 0
+}
+
+entry_string_memory :: proc "contextless" (e: ^Entry, real: bool) -> int {
+	switch e.kp.small.tag.val_form {
+	case FORM_SLAB:
+		return slab_size_of(int(e.vp.slab.len))
+	case FORM_HEAP:
+		bs := (^Big_Str)(e.vp.ref.addr)
+		if real {
+			return heap_chunk_bytes(bs) + heap_chunk_bytes(bs.data)
+		}
+		return int(bs.cap) + BIG_STR_BYTES
+	}
+	return 0
+}
+
+entry_memory_seen :: proc(e: ^Entry) -> int {
+	if e.kp.small.tag.val_form == FORM_OBJECT {
+		#partial switch type := e.vp.slab.info.type; type {
+		case .Hash, .Set, .List, .Zset, .Stream:
+			return object_chg_of(type, rawptr(e.vp.ref.addr))
+		}
+	}
+	if v := entry_object(e, .Vectorset); v != nil {
+		return vset_view_memory(v)
+	}
+	if json := json_object_at(e); json != nil {
+		return json_object_content_memory(json)
+	}
+	return entry_string_memory(e, false)
 }
 
 entry_memory :: proc(e: ^Entry) -> int {
@@ -590,7 +638,16 @@ entry_memory :: proc(e: ^Entry) -> int {
 	if sm := entry_object(e, .Stream); sm != nil {
 		return stream_memory(sm)
 	}
-	return int(e.cap)
+	if v := entry_object(e, .Vectorset); v != nil {
+		if labels_on {
+			return vset_view_memory(v)
+		}
+		return vset_object_acct(v)
+	}
+	if json := json_object_at(e); json != nil {
+		return json.bytes
+	}
+	return entry_string_memory(e, true)
 }
 
 cmd_memory :: proc(c: ^Conn, argv: [][]u8) {
