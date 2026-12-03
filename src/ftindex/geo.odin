@@ -2,8 +2,11 @@ package ftindex
 
 import "core:fmt"
 import "core:math"
+import "core:slice"
 import "core:strings"
 import ftq "../ftquery"
+import "../geo"
+import "../retrieve"
 
 Geo_Point :: struct {
 	lon, lat: f64,
@@ -42,3 +45,40 @@ geo_parse_point :: proc(value: string) -> (Geo_Point, string) {
 }
 
 GEO_UNIT_METRES := [ftq.Unit]f64{.M=1, .Km=1000, .Mi=1609.34, .Ft=0.3048}
+
+geo_node :: proc(b: ^Builder, n: ^ftq.Node) -> Built {
+	if n.field < 0 || n.field >= len(b.ix.slots) {
+		return NONE_BUILT
+	}
+	location := b.ix.slots[n.field].locations
+	if len(location) == 0 {
+		return NONE_BUILT
+	}
+	docs := make([dynamic]u32, b.a)
+	radius := n.radius * GEO_UNIT_METRES[n.unit]
+	for id, point in location {
+		if !check_deadline(b) {
+			return NONE_BUILT
+		}
+		if geo.distance(n.lon, n.lat, point.lon, point.lat) <= radius {
+			append(&docs, id)
+			continue
+		}
+		for extra in b.ix.slots[n.field].extra_locations[id] {
+			if !check_deadline(b) {
+				return NONE_BUILT
+			}
+			if geo.distance(n.lon, n.lat, extra.lon, extra.lat) <= radius {
+				append(&docs, id)
+				break
+			}
+		}
+	}
+	if len(docs) == 0 {
+		return NONE_BUILT
+	}
+	slice.sort(docs[:])
+	cursor := new(retrieve.Array_Cursor, b.a)
+	retrieve.array_cursor_init(cursor, docs[:], b.deleted, value_filter_leaf(b))
+	return Built{cursor = cursor}
+}

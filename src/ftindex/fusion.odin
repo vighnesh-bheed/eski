@@ -3,11 +3,28 @@ package ftindex
 import "core:c/libc"
 import "core:fmt"
 import "core:strings"
+import "../linear"
 import "../retrieve"
 
 Fusion_Kind :: enum u8 {
 	Rrf    = 0,
 	Linear = 1,
+}
+
+Fusion_Param :: enum u8 {
+	Window,
+	Yield_Score_As,
+	Constant,
+	Alpha,
+	Beta,
+}
+
+Fusion_Settings :: struct {
+	method:   ^Fusion_Method,
+	window:   int,
+	constant: f64,
+	weights:  linear.Params,
+	given:    bit_set[Fusion_Param],
 }
 
 Fusion_Hit :: struct {
@@ -19,6 +36,22 @@ Fusion_Hit :: struct {
 	ranged:       bool,
 	scorer:       string,
 	text:         retrieve.Explanation,
+}
+
+Fusion_Check_Proc :: #type proc(s: ^Fusion_Settings) -> string
+
+Fusion_Contribution_Proc :: #type proc(s: ^Fusion_Settings, branch: int, rank: int, score: f64) -> f64
+
+Fusion_Explain_Proc :: #type proc(s: ^Fusion_Settings, hit: ^Fusion_Hit) -> retrieve.Explanation
+
+Fusion_Method :: struct {
+	name:         string,
+	id:           Fusion_Kind,
+	params:       bit_set[Fusion_Param],
+	check:        Fusion_Check_Proc,
+	contribution: Fusion_Contribution_Proc,
+	explain:      Fusion_Explain_Proc,
+	merger:       string,
 }
 
 FUSION_METHODS_EXTRA :: 8

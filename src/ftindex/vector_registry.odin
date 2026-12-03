@@ -77,8 +77,51 @@ Vector_Algorithm :: struct {
 }
 
 @(private = "file")
+flat_factory :: proc(ctx: rawptr, field: ^Field, allocator: runtime.Allocator) -> (Vector_Source, Error) {
+	return flat_source_make(field, allocator)
+}
+
+@(private = "file")
 hnsw_factory :: proc(ctx: rawptr, field: ^Field, allocator: runtime.Allocator) -> (Vector_Source, Error) {
 	return hnsw_source_make(field, allocator)
+}
+
+@(private = "file")
+vector_builtin := [3]Vector_Algorithm {
+	{
+		name = "FLAT",
+		id = .Flat,
+		params = {.Block_Size},
+		elems = VECTOR_ELEMS_SEARCH,
+		metrics = VECTOR_METRICS_ALL,
+		features = {.Ranges, .Filters, .Exhaustive},
+		query = .Flat,
+		saved = []Vector_Param{.Block_Size},
+		make = flat_factory,
+	},
+	{
+		name = "HNSW",
+		id = .Hnsw,
+		params = {.M, .Ef_Construction, .Ef_Runtime, .Epsilon},
+		elems = VECTOR_ELEMS_SEARCH,
+		metrics = VECTOR_METRICS_ALL,
+		features = {.Ranges, .Filters, .Graph},
+		query_params = {.Ef_Runtime, .Epsilon},
+		query = .Hnsw,
+		described = []Vector_Report{{.M, "M"}, {.Ef_Construction, "ef_construction"}, {.Ef_Runtime, "ef_runtime"}},
+		saved = []Vector_Param{.M, .Ef_Construction, .Ef_Runtime, .Epsilon},
+		make = hnsw_factory,
+	},
+	{
+		name = "SVS-VAMANA",
+		id = .Svs_Vamana,
+		params = {.Epsilon, .Compression, .Construction_Window_Size, .Graph_Max_Degree, .Search_Window_Size, .Training_Threshold, .Reduce},
+		elems = {.F32, .F16},
+		elem_refusal = "SEARCH_PARSE_ARGS Not supported data type is given. Expected: FLOAT16, FLOAT32",
+		metrics = VECTOR_METRICS_ALL,
+		query = .Svs_Vamana,
+		refused = true,
+	},
 }
 
 VECTOR_ALGORITHMS_EXTRA :: 8
@@ -108,6 +151,20 @@ registry_name_equal :: proc "contextless" (a, b: string) -> bool {
 	return true
 }
 
+vector_algorithm :: proc "contextless" (id: Vector_Method) -> ^Vector_Algorithm {
+	for &a in vector_builtin {
+		if a.id == id {
+			return &a
+		}
+	}
+	for &a in vector_extra[:vector_extra_count] {
+		if a.id == id {
+			return &a
+		}
+	}
+	return nil
+}
+
 vector_algorithm_unregister :: proc "contextless" (id: Vector_Method) -> bool {
 	for i in 0 ..< vector_extra_count {
 		if vector_extra[i].id == id {
@@ -132,4 +189,9 @@ vector_param_value :: proc "contextless" (v: Vector_Options, p: Vector_Param) ->
 		return i64(v.ef_runtime)
 	}
 	return 0
+}
+
+vector_query_method :: proc "contextless" (v: Vector_Options) -> ftq.Vector_Method {
+	a := vector_algorithm(v.method)
+	return a.query if a != nil else .Flat
 }

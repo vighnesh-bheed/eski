@@ -11,6 +11,20 @@ Pattern :: struct {
 	row, next: []int,
 }
 
+pattern_init :: proc(b: ^Builder, node: ^ftq.Node) -> Pattern {
+	out := Pattern{node = node}
+	if node.kind == .Fuzzy {
+		out.query = make([dynamic]rune, b.a)
+		out.word = make([dynamic]rune, b.a)
+		for ch in node.text {
+			append(&out.query, ch)
+		}
+		out.row = make([]int, len(out.query) + 1, b.a)
+		out.next = make([]int, len(out.query) + 1, b.a)
+	}
+	return out
+}
+
 pattern_eligible :: proc(node: ^ftq.Node, minimum: int) -> bool {
 	#partial switch node.kind {
 	case .Prefix, .Infix, .Suffix:
