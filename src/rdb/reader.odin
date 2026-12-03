@@ -65,7 +65,6 @@ reader_init_file :: proc "contextless" (r: ^Reader, fd: linux.Fd, checksum: bool
 	r.owned = true
 }
 
-@(private)
 reader_remaining :: proc "contextless" (r: ^Reader) -> i64 {
 	if !r.from_file {
 		return i64(r.end - r.pos)

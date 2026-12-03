@@ -286,6 +286,47 @@ packed_plan :: proc "contextless" (items: []^Value) -> (width: int, tag: u8, ok:
 	return width, 0 if width == PACKED_WORDS else plan.tag, true
 }
 
+packed_pair :: #force_inline proc "contextless" (word: u64, tag: u8) -> (v: Value) {
+	v.kind = Kind(tag & 15)
+	if v.kind != .Text {
+		v.narrow = Float_Format(tag >> 4)
+	}
+	v.charge = tag_charge(tag)
+	v.payload = word
+	return
+}
+
+packed_from_pairs :: proc(words: []u64, tags: []u8, narrow: Float_Format, allocator: mem.Allocator) -> ^Value {
+	plan: Packed_Plan
+	total := 8
+	for word, i in words {
+		item := packed_pair(word, tags[i])
+		plan_add(&plan, &item)
+		total += item.charge
+	}
+	width := plan_width(&plan)
+	v := new_value(nil, allocator)
+	if v == nil {
+		return nil
+	}
+	block, err := mem.alloc(packed_bytes(len(words), width), align_of(Packed), allocator)
+	if err != nil || block == nil {
+		free_node(v, allocator)
+		return nil
+	}
+	p := (^Packed)(block)
+	p^ = {count = u32(len(words)), width = u8(width), tag = 0 if width == PACKED_WORDS else plan.tag}
+	for word, i in words {
+		item := packed_pair(word, tags[i])
+		packed_store(p, i, &item)
+	}
+	v.charge = total
+	v.narrow = narrow
+	v.kind = .Packed
+	v.payload = u64(uintptr(p))
+	return v
+}
+
 packed_store :: proc "contextless" (p: ^Packed, i: int, item: ^Value) {
 	data := packed_data(p)
 	if p.width == PACKED_WORDS {
@@ -409,6 +450,21 @@ array_item :: #force_inline proc "contextless" (v: ^Value, i: int, slot: ^Value)
 		return (^Array)(uintptr(v.payload)).items[i]
 	}
 	return packed_item(v, i, slot)
+}
+
+first_item :: proc(v: ^Value, allocator: mem.Allocator) -> ^Value {
+	count, listed := array_count(v)
+	if !listed || count == 0 {
+		return v
+	}
+	if v.kind == .Array {
+		return (^Array)(uintptr(v.payload)).items[0]
+	}
+	slot, err := new(Value, allocator)
+	if err != nil {
+		return nil
+	}
+	return packed_item(v, 0, slot)
 }
 
 packed_make :: proc(items: []^Value, width: int, tag: u8, narrow: Float_Format, allocator: mem.Allocator) -> ^Value {
@@ -617,6 +673,46 @@ reserve_clone :: proc(source: ^Value, allocator: mem.Allocator) {
 
 block_footprint :: proc "contextless" (size, limit: int) -> int {
 	return 0 if size > limit else (size + 7) &~ 7
+}
+
+clone_footprint :: proc "contextless" (v: ^Value, limit: int, editing := false) -> int {
+	if v == nil {
+		return 0
+	}
+	total := block_footprint(size_of(Value), limit)
+	#partial switch node in value_data(v) {
+	case string:
+		if len(node) > INLINE_TEXT {
+			total += block_footprint(len(node), limit)
+		}
+	case ^Array:
+		if width, _, packs := packed_plan(node.items); packs && !editing {
+			total += block_footprint(packed_bytes(len(node.items), width), limit)
+			break
+		}
+		total += block_footprint(size_of(Array), limit) + block_footprint(len(node.items) * size_of(^Value), limit)
+		for child in node.items {
+			total += clone_footprint(child, limit, editing)
+		}
+	case ^Packed:
+		count := int(node.count)
+		if editing {
+			total += block_footprint(size_of(Array), limit) + block_footprint(count * size_of(^Value), limit) + count * block_footprint(size_of(Value), limit)
+		} else {
+			total += block_footprint(packed_bytes(count, int(node.width)), limit)
+		}
+	case ^Object:
+		total += block_footprint(size_of(Object), limit) + block_footprint(len(node.members) * member_width(editing), limit)
+		if len(node.members) > MAP_MEMBERS {
+			total += block_footprint(size_of(map[string]int), limit)
+		}
+		for member in node.members {
+			_, name_size := member_name_bytes(member)
+			total += block_footprint(name_size, limit) + clone_footprint(member.value, limit, editing)
+		}
+	case:
+	}
+	return total
 }
 
 free_node :: proc(p: ^$T, allocator: mem.Allocator) {
