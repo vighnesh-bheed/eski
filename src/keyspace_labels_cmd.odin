@@ -277,6 +277,76 @@ label_copies_owner :: proc(c: ^Conn, e: ^Owner_Entry, args: [][]u8) {
 	}
 }
 
+label_cmd_quota :: proc(c: ^Conn, argv: [][]u8) {
+	if len(argv) < 3 {
+		reply_wrong_args(c, "label|quota")
+		return
+	}
+	if !access.top {
+		reply_error(c, access_top_refusal())
+		return
+	}
+	marking := argv[2]
+	trust: []u8
+	has_trust := false
+	limit: i64 = -1
+	i := 3
+	for i < len(argv) {
+		switch {
+		case eq_nocase(argv[i], "trust") && i + 1 < len(argv) && !has_trust:
+			trust = argv[i + 1]
+			has_trust = true
+			i += 2
+		case eq_nocase(argv[i], "limit") && i + 1 < len(argv) && limit < 0:
+			n, parsed := parse_i64(argv[i + 1])
+			if !parsed || n < 0 {
+				reply_error(c, ERR_NOT_INT)
+				return
+			}
+			limit = n
+			i += 2
+		case:
+			reply_error(c, ERR_SYNTAX)
+			return
+		}
+	}
+	l, parsed := label_key_parse_label(marking, trust, has_trust)
+	if !parsed {
+		reply_error(c, ERR_LABEL_INVALID)
+		return
+	}
+	id, interned := access_intern(l)
+	if !interned {
+		reply_error(c, ERR_LABEL_INVALID)
+		return
+	}
+	if limit >= 0 {
+		if limit == 0 {
+			delete_key(&label_quotas, id)
+		} else {
+			label_quotas[id] = int(limit)
+		}
+		if !aof.loading {
+			label_audit(c, "label-quota", "label", string(marking), "limit", string(argv[len(argv) - 1]))
+		}
+		digits: [24]u8
+		n := format_i64(&digits[0], limit)
+		record := [7][]u8{argv[0], argv[1], marking, aof_bytes("TRUST"), trust, aof_bytes("LIMIT"), digits[:n]}
+		if has_trust {
+			aof_emit_explicit(c, record[:], true)
+		} else {
+			record[3] = record[5]
+			record[4] = record[6]
+			aof_emit_explicit(c, record[:5], true)
+		}
+		reply_ok(c)
+		return
+	}
+	reply_array(c, 2)
+	reply_int(c, i64(label_quotas[id]) if id in label_quotas else 0)
+	reply_int(c, i64(label_used(id)))
+}
+
 label_key_parse_label :: proc(marking: []u8, trust: []u8, has_trust: bool) -> (l: lb.Label, ok: bool) {
 	parsed, f := lb.parse(&label_scheme, string(marking))
 	if f.error != .None {

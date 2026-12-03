@@ -2,6 +2,7 @@ package main
 
 import ht "hashtype"
 import lb "label"
+import ow "owner"
 import lt "listtype"
 import st "settype"
 import sm "streamtype"
@@ -96,6 +97,16 @@ label_flush_charged :: proc "contextless" (db: ^Db, vp: ^Val_Handle) {
 	type := vp.slab.info.type
 	obj := rawptr(vp.ref.addr)
 	db.heap_bytes += object_acct_of(type, obj) - object_chg_of(type, obj)
+}
+
+label_used :: proc(id: lb.Id) -> int {
+	total := search_scope_charged(ow.Scope{label = id, owner = ow.SHARED})
+	for i in 0 ..< len(label_dbs) {
+		if p := label_part(i, id); p != nil {
+			total += label_partition_bytes(p)
+		}
+	}
+	return total
 }
 
 debug_charge_skew :: proc(c: ^Conn, arg: []u8) {

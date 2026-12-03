@@ -1,6 +1,6 @@
 # Roadmap
 
-Eski is becoming a single-node memory engine for AI applications: one binary that holds an application's state, queues, cache, vectors and documents, retrieves from them, and backs each claim with evidence a reader can rerun. The command surface underneath is complete and verified, as the delivered groups below record. The milestones that follow add vector search, the search interface that AI frameworks already use, full-text and hybrid retrieval, and simulation testing of durability. The order below is the plan; the roadmap promises no dates.
+Eski is becoming a single-node memory engine for AI applications: one binary that holds an application's state, queues, cache, vectors and documents, retrieves from them, and backs each claim with evidence a reader can rerun. The delivered groups below record the evidence for the single-node command surface. Vector sets, search over hashes and JSON, and hybrid retrieval are implemented. Combined search and JSON qualification and durability simulation remain ahead. The order below is the plan; the roadmap promises no dates.
 
 ## Where Eski is going
 

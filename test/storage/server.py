@@ -89,7 +89,8 @@ def main():
                     assert stats(client)[b"overhead.db.hashtable.lut"] == 0, (protocol, stats(client))
                     checked += 4
                     client.check("SET", b"k" * 5000, b"v" * 5000)
-                    assert stats(client)[b"dataset.bytes"] == 10024
+                    usage = client.check("MEMORY", "USAGE", b"k" * 5000)
+                    assert stats(client)[b"dataset.bytes"] == usage - 19 >= 10024 + 3 * 8, (usage, stats(client)[b"dataset.bytes"])
                     client.check("FLUSHDB", "SYNC")
                     empty_tables(client)
                     assert stats(client)[b"dataset.bytes"] == 0

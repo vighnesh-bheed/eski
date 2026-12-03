@@ -33,7 +33,8 @@
     "version": "2.5.2",
     "image": "docker.io/redislabs/memtier_benchmark:2.5.2@sha256:389090e9ef13701f36f5ac97485742618e648adbf76c008418383594a05c1659"
   },
-  "cli_image": "docker.io/library/redis:7.4.12@sha256:b6b6e3dc0c0952737748e55d5d885272840c7e42ba41ab1d5489f693419882f5",
+  "search_engine": {"target": "redis-search", "label": "Redis 8.12.0", "version": "8.12.0", "image": "docker.io/library/redis:8.12.0@sha256:56a1737794e36c3ebe8a4544a8ab421af3ab1a6488fb2238aec228c404933fed"},
+  "cli_image": "docker.io/library/redis:8.12.0@sha256:56a1737794e36c3ebe8a4544a8ab421af3ab1a6488fb2238aec228c404933fed",
   "tools": {
     "jq": {
       "source": "the Debian archive configured on the test machine, fetched with apt-get download and unpacked into the root",

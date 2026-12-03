@@ -1216,6 +1216,13 @@ persist_load_stream :: proc(r: ^rdb.Reader, merge: bool, preserve_libraries: boo
 		plog(LOG_WARNING, "Can't handle RDB format version ", string(tmp[:n]))
 		return .Failed
 	}
+	access_load_begin()
+	search_load: Search_Load
+	defer runtime.arena_destroy(&search_load.arena)
+	search_past_definitions := false
+	persist_past_aux = false
+	persist_seed_found = false
+	persist_seed_value = 0
 	if !preserve_libraries {
 		lua_library_flush(false)
 	}
@@ -1232,6 +1239,13 @@ persist_load_stream :: proc(r: ^rdb.Reader, merge: bool, preserve_libraries: boo
 		t := rdb.get_type(r)
 		if t < 0 {
 			persist_load_failed(r)
+		}
+		if labels_on && !access_ld.active && t != rdb.OPCODE_AUX && t != rdb.OPCODE_MODULE_AUX {
+			return persist_refuse(LABEL_STARTUP_FILE)
+		}
+		if t != rdb.OPCODE_AUX && t != rdb.OPCODE_MODULE_AUX {
+			persist_past_aux = true
+			search_past_definitions = true
 		}
 		switch t {
 		case rdb.OPCODE_EXPIRETIME:
@@ -2273,6 +2287,12 @@ persist_debug_reload :: proc(c: ^Conn, argv: [][]u8) {
 		}
 		if !persist_rdb_save() {
 			reply_error(c, "ERR")
+			return
+		}
+	} else {
+		if msg := access_file_probe(persist_filename()); msg != "" {
+			plog(LOG_WARNING, "Refusing to load the data file ", persist_filename(), ": it ", msg)
+			reply_error(c, "ERR Error trying to load the RDB dump, check server logs.")
 			return
 		}
 	}

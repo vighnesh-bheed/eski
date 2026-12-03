@@ -86,3 +86,7 @@ owner_forget_walk :: proc(d: ^Db, o: ow.Owner, events: bool) {
 		}
 	}
 }
+
+keyspace_owner_holds :: proc(e: ^Owner_Entry) -> bool {
+	return owner_live_keys(e) > 0 || search_owner_charges[e.number] > 0
+}

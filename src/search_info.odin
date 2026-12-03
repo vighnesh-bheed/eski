@@ -1,0 +1,302 @@
+package main
+
+import fi "ftindex"
+import "rax"
+import td "termdict"
+import "text"
+import "vmath"
+import vt "vsettype"
+
+search_field_kinds := [fi.Field_Kind]string{
+	.Text = "TEXT", .Tag = "TAG", .Numeric = "NUMERIC", .Vector = "VECTOR", .Geo = "GEO", .Geoshape = "GEOSHAPE",
+}
+
+@(private = "file")
+search_info_text :: proc(c: ^Conn, key, value: string) {
+	reply_simple(c, key)
+	search_reply_string(c, value)
+}
+
+@(private = "file")
+search_info_int :: proc(c: ^Conn, key: string, value: i64) {
+	reply_simple(c, key)
+	reply_int(c, value)
+}
+
+@(private = "file")
+search_info_double :: proc(c: ^Conn, key: string, value: f64) {
+	reply_simple(c, key)
+	reply_double(c, value)
+}
+
+@(private = "file")
+search_info_decimal :: proc(c: ^Conn, key, value: string) {
+	reply_simple(c, key)
+	reply_double_text(c, transmute([]u8)value)
+}
+
+Search_Figures :: struct {
+	docs:    i64,
+	max_id:  i64,
+	terms:   i64,
+	records:       i64,
+	errors:        []Search_Error_Figures,
+	bytes:         Search_Bytes,
+	real:          int,
+	positions:     int,
+	blocks:        int,
+	vector_fields: []int,
+	activity:      Search_Activity,
+}
+
+Search_Error_Figures :: struct {
+	count: i64,
+	order: u64,
+	text:  string,
+	key:   string,
+}
+
+@(private = "file")
+search_info_content_sizes :: #force_inline proc "contextless" () -> bool {
+	return labels_on && (!access.top || owner_user())
+}
+
+@(private = "file")
+search_dictionary_real :: proc(d: ^td.Dictionary) -> int {
+	bytes := vt.usable_size(raw_data(d.entries)) + vt.usable_size(raw_data(d.free))
+	if d.tree != nil {
+		bytes += rax.memory(d.tree)
+	}
+	for &e in d.entries {
+		if e.live {
+			bytes += vt.usable_size(raw_data(e.text))
+		}
+	}
+	return bytes
+}
+
+@(private = "file")
+search_figures_real :: proc(figures: ^Search_Figures, measured: Search_Bytes) {
+	b := &figures.bytes
+	vector := b[.Vector]
+	b^ = measured
+	b[.Vector] = vector
+	b[.Overhead] = max(figures.real - search_charge_sum(b^), 0)
+}
+
+@(private = "file")
+search_error_latest :: proc(total: ^Search_Error_Figures, tracked: Search_Error_Order, errors: fi.Field_Errors) {
+	if tracked.order > total.order {
+		total.order = tracked.order
+		total.text = errors.last_error
+		total.key = errors.last_key
+	}
+}
+
+@(private = "file")
+search_info_definition :: proc(c: ^Conn, spec: ^Search_Create) {
+	def := &spec.definition
+	custom_language := def.language != text.DEFAULT_LANGUAGE
+	reply_map(c, 4 + int(custom_language) + int(def.language_field != "") + int(def.score_field != "") + int(def.payload_field != ""))
+	search_info_text(c, "key_type", "JSON" if spec.on_json else "HASH")
+	reply_simple(c, "prefixes")
+	reply_array(c, len(spec.prefixes))
+	for prefix in spec.prefixes {
+		search_reply_string(c, prefix)
+	}
+	if custom_language {
+		search_info_text(c, "default_language", text.language_name(def.language))
+	}
+	if def.language_field != "" {
+		search_info_text(c, "language_field", def.language_field)
+	}
+	search_info_double(c, "default_score", spec.default_score)
+	if def.score_field != "" {
+		search_info_text(c, "score_field", def.score_field)
+	}
+	if def.payload_field != "" {
+		search_info_text(c, "payload_field", def.payload_field)
+	}
+	search_info_text(c, "indexes_all", "true" if spec.indexes_all else "false")
+}
+
+@(private = "file")
+search_info_attribute :: proc(c: ^Conn, f: ^fi.Field, options: Search_Attribute, on_json: bool) {
+	flags: [8]string
+	n := 0
+	if f.kind == .Text && f.no_stem {
+		flags[n] = "NOSTEM"
+		n += 1
+	}
+	if f.kind == .Tag && f.case_sensitive {
+		flags[n] = "CASESENSITIVE"
+		n += 1
+	}
+	if f.sortable {
+		flags[n] = "SORTABLE"
+		n += 1
+		if options.unf {
+			flags[n] = "UNF"
+			n += 1
+		}
+	}
+	if f.no_index {
+		flags[n] = "NOINDEX"
+		n += 1
+	}
+	if f.suffix_trie {
+		flags[n] = "WITHSUFFIXTRIE"
+		n += 1
+	}
+	if f.index_empty {
+		flags[n] = "INDEXEMPTY"
+		n += 1
+	}
+	if f.index_missing {
+		flags[n] = "INDEXMISSING"
+		n += 1
+	}
+	pairs := 3
+	switch f.kind {
+	case .Text, .Tag:
+		pairs += 1
+	case .Vector:
+		pairs += 4
+		if a := fi.vector_algorithm(f.vector.method); a != nil {
+			pairs += len(a.described)
+		}
+	case .Numeric, .Geo, .Geoshape:
+	}
+	if c.resp >= RESP3 {
+		reply_map(c, pairs + 1)
+	} else {
+		reply_array(c, 2*pairs + n)
+	}
+	search_info_text(c, "identifier", f.source)
+	search_info_text(c, "attribute", f.name)
+	search_info_text(c, "type", search_field_kinds[f.kind])
+	#partial switch f.kind {
+	case .Text:
+		search_info_double(c, "WEIGHT", f.weight)
+	case .Tag:
+		sep := [1]u8{f.separator}
+		search_info_text(c, "SEPARATOR", "" if on_json && f.separator == 0 else string(sep[:]))
+	case .Vector:
+		v := f.vector
+		search_info_text(c, "algorithm", fi.vector_name(v))
+		search_info_text(c, "data_type", vmath.search_type_name(v.elem))
+		search_info_int(c, "dim", i64(v.dim))
+		search_info_text(c, "distance_metric", vmath.metric_name(v.metric))
+		if a := fi.vector_algorithm(v.method); a != nil {
+			for report in a.described {
+				search_info_int(c, report.label, fi.vector_param_value(v, report.param))
+			}
+		}
+	}
+	if c.resp >= RESP3 {
+		reply_simple(c, "flags")
+		reply_array(c, n)
+	}
+	for flag in flags[:n] {
+		reply_simple(c, flag)
+	}
+}
+
+@(private = "file")
+search_info_counts :: proc(c: ^Conn, figures: Search_Figures) {
+	search_info_int(c, "num_docs", figures.docs)
+	search_info_int(c, "max_doc_id", figures.max_id)
+	search_info_int(c, "num_terms", figures.terms)
+	search_info_int(c, "num_records", figures.records)
+}
+
+@(private = "file")
+search_info_mb :: proc(c: ^Conn, name: string, bytes: int) {
+	search_info_double(c, name, f64(bytes) / (1024 * 1024))
+}
+
+@(private = "file")
+search_info_sizes :: proc(c: ^Conn, figures: ^Search_Figures) {
+	b := figures.bytes
+	search_info_mb(c, "inverted_sz_mb", b[.Inverted])
+	search_info_mb(c, "vector_index_sz_mb", b[.Vector])
+	search_info_int(c, "total_inverted_index_blocks", i64(figures.blocks))
+	search_info_mb(c, "offset_vectors_sz_mb", b[.Offsets])
+	search_info_mb(c, "doc_table_size_mb", b[.Documents])
+	search_info_decimal(c, "sortable_values_size_mb", "0")
+	search_info_mb(c, "key_table_size_mb", b[.Keys])
+	search_info_mb(c, "tag_overhead_sz_mb", b[.Tag])
+	search_info_mb(c, "text_overhead_sz_mb", b[.Text])
+	search_info_mb(c, "total_index_memory_sz_mb", search_charge_sum(b) if search_info_content_sizes() else figures.real)
+	search_info_decimal(c, "geoshapes_sz_mb", "0")
+	if figures.docs > 0 {
+		search_info_double(c, "records_per_doc_avg", f64(f32(figures.records) / f32(figures.docs)))
+	} else {
+		search_info_decimal(c, "records_per_doc_avg", "nan")
+	}
+	if figures.records > 0 {
+		search_info_double(c, "bytes_per_record_avg", f64(b[.Inverted]) / f64(figures.records))
+	} else {
+		search_info_decimal(c, "bytes_per_record_avg", "nan")
+	}
+	offsets := figures.positions
+	if figures.records > 0 {
+		search_info_double(c, "offsets_per_term_avg", f64(f32(offsets) / f32(figures.records)))
+	} else {
+		search_info_decimal(c, "offsets_per_term_avg", "nan")
+	}
+	if offsets > 0 {
+		search_info_double(c, "offset_bits_per_record_avg", f64(f32(8 * b[.Offsets]) / f32(offsets)))
+	} else {
+		search_info_decimal(c, "offset_bits_per_record_avg", "nan")
+	}
+}
+
+@(private = "file")
+search_info_gc :: proc(c: ^Conn, activity: ^Search_Activity) {
+	visible_only := labels_on && !access.top
+	reply_simple(c, "gc_stats")
+	reply_map(c, 7)
+	search_info_double(c, "bytes_collected", 0 if visible_only else f64(activity.gc_bytes))
+	search_info_double(c, "total_ms_run", 0 if visible_only else f64(activity.gc_ns) / 1e6)
+	search_info_double(c, "total_cycles", 0 if visible_only else f64(activity.gc_cycles))
+	if visible_only || activity.gc_cycles > 0 {
+		average := 0 if visible_only else f64(activity.gc_ns) / f64(activity.gc_cycles) / 1e6
+		search_info_double(c, "average_cycle_time_ms", average)
+	} else {
+		search_info_decimal(c, "average_cycle_time_ms", "nan")
+	}
+	search_info_double(c, "last_run_time_ms", 0 if visible_only else f64(activity.gc_last_ns) / 1e6)
+	search_info_decimal(c, "gc_numeric_trees_missed", "0")
+	search_info_decimal(c, "gc_blocks_denied", "0")
+}
+
+@(private = "file")
+search_info_stopwords :: proc(c: ^Conn, input: []string) {
+	words := make([][]u8, len(input), context.temp_allocator)
+	for word, i in input {
+		words[i] = transmute([]u8)word
+	}
+	list: text.Stop_Words
+	if text.stop_words_custom(&list, words, context.temp_allocator) != .None {
+		store_fatal("out of memory")
+	}
+	reply_simple(c, "stopwords_list")
+	reported := text.stop_words_list(&list)
+	reply_array(c, len(reported))
+	for word in reported {
+		reply_bulk_str(c, word)
+	}
+}
+
+@(private = "file")
+search_info_errors :: proc(c: ^Conn, errors: Search_Error_Figures, index: bool) {
+	reply_map(c, 4 if index else 3)
+	search_info_int(c, "indexing failures", errors.count)
+	search_info_text(c, "last indexing error", "N/A" if errors.text == "" else errors.text)
+	reply_simple(c, "last indexing error key")
+	reply_bulk_str(c, "N/A" if errors.order == 0 else errors.key)
+	if index {
+		search_info_text(c, "background indexing status", "OK")
+	}
+}
