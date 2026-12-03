@@ -40,6 +40,34 @@ Vector_Query :: struct {
 	stop_ctx:   rawptr,
 }
 
+filter_set_stop :: proc(ctx: rawptr) -> bool {
+	f := (^Filter_Set)(ctx)
+	if f.timed_out || execution_timed_out_now(f.opts) {
+		f.timed_out = true
+	}
+	return f.timed_out
+}
+
+vector_query_plan :: proc(q: ^Vector_Query) {
+	if q.planned {
+		return
+	}
+	q.planned = true
+	if q.accept != filter_accept || q.accept_ctx == nil {
+		return
+	}
+	f := (^Filter_Set)(q.accept_ctx)
+	if f.opts == nil {
+		return
+	}
+	q.stop, q.stop_ctx = filter_set_stop, f
+	q.screened = execution_screened(f.opts)
+	if !f.all {
+		q.ids = f.docs[:]
+		q.restricted = true
+	}
+}
+
 Vector_Add_Proc :: #type proc(ctx: rawptr, id: u32, blob: []u8) -> Error
 
 Vector_Remove_Proc :: #type proc(ctx: rawptr, id: u32)
