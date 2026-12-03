@@ -259,11 +259,11 @@ def server_checks(binary, output, label):
     try:
         node.start()
         client = node.client()
-        commands = [('SET', 'snapshot:' + str(i), 'accepted:' + str(i)) for i in range(8)]
+        commands = [('SET', 'snapshot:' + str(i), 'accepted:' + str(i), 'KEEPTTL') for i in range(8)]
         replies = client.pipeline(commands + [('BGSAVE',)])
         if replies[:8] != ['OK'] * 8 or not str(replies[-1]).startswith('Background saving started'):
             raise AssertionError('worker mutation/BGSAVE pipeline failed')
-        if client.pipeline([('SET', 'parent-after-fork', 'retained'), ('GET', 'parent-after-fork')]) != ['OK', b'retained']:
+        if client.pipeline([('SET', 'parent-after-fork', 'retained', 'KEEPTTL'), ('GET', 'parent-after-fork')]) != ['OK', b'retained']:
             raise AssertionError('parent failed to resume keyspace workers')
         wait_until(lambda: info(client, 'persistence').get('rdb_bgsave_in_progress') == '0')
         state = info(client, 'persistence')
