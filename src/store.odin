@@ -4,19 +4,9 @@ import "base:intrinsics"
 import "base:runtime"
 import "core:sys/linux"
 import ht "hashtype"
-import lb "label"
-import ow "owner"
 import st "settype"
 import zt "zsettype"
 import "sysclock"
-
-foreign import store_libc "system:c"
-
-@(private = "file")
-foreign store_libc {
-	@(link_name = "malloc_usable_size")
-	store_usable_size :: proc "c" (p: rawptr) -> uint ---
-}
 
 Entry :: struct {
 	val:       []u8,
@@ -30,30 +20,23 @@ Entry :: struct {
 	vp:        ^Val_Handle,
 }
 
-Db_Core :: struct {
+Db :: struct {
 	t:             [2]Table,
 	rehash_idx:    i64,
+	slab:          Slab,
 	expires:       int,
 	heap_objs:     int,
 	heap_bytes:    int,
 	expire_cursor: int,
 	rehash_credit: int,
+	next:          Table,
+	next_warm:     int,
 	id:            int,
 	avg_ttl:       i64,
 	hreg:          ^ht.Registry,
 	mc:            ^Mc_Table,
 	sctx:          ^st.Context,
 	zctx:          ^zt.Context,
-	label:         lb.Id,
-	role:          u8,
-	owner:         ow.Owner,
-}
-
-Db :: struct {
-	using core: Db_Core,
-	slab:       Slab,
-	next:       Table,
-	next_warm:  int,
 }
 
 Release :: struct {
@@ -68,35 +51,21 @@ Dead :: struct {
 }
 
 #assert(size_of(Entry) == 64)
-#assert(size_of(Db) == 3 * size_of(Table) + 8 + size_of(Slab) + 13 * 8)
-#assert(size_of(Db) == 936)
-#assert(size_of(Db_Core) == DB_CORE_BYTES)
-#assert(offset_of(Db, core) == 0)
-#assert(offset_of(Db, owner) == DB_CORE_BYTES - 4)
-#assert(offset_of(Db, sctx) == 2 * size_of(Table) + 8 + 9 * 8)
-#assert(offset_of(Db, zctx) == 2 * size_of(Table) + 8 + 10 * 8)
-#assert(offset_of(Db, slab) == DB_CORE_BYTES)
-#assert(offset_of(Db, next) == DB_CORE_BYTES + size_of(Slab))
-#assert(offset_of(Db, next_warm) + size_of(int) == size_of(Db))
+#assert(size_of(Db) == 3 * size_of(Table) + 8 + size_of(Slab) + 12 * 8)
+#assert(size_of(Db) == 928)
+#assert(offset_of(Db, zctx) == 3 * size_of(Table) + 8 + size_of(Slab) + 11 * 8)
+#assert(offset_of(Db, sctx) == 3 * size_of(Table) + 8 + size_of(Slab) + 10 * 8)
 #assert(size_of(Release) == 24)
+#assert(offset_of(Db, slab) == 2 * size_of(Table) + size_of(i64))
 #assert(size_of(Dead) == size_of(Table) + 8)
-#assert(TABLE_SHORT_KEEP < TABLE_SHORT_SHRINK && TABLE_SHORT_SHRINK < TABLE_SHORT_FULL && TABLE_SHORT_FULL < GROUP_SLOTS)
-#assert(TABLE_SHORT_SHRINK * 2 == TABLE_SHORT_FULL && TABLE_SHORT_FIRST * 4 == TABLE_SHORT_SHRINK)
 
 DB_COUNT :: 16
-DB_CORE_BYTES :: 328
-TABLE_SHORT_FIRST :: 1
-TABLE_SHORT_FULL :: 8
-TABLE_SHORT_KEEP :: 2
-TABLE_SHORT_SHRINK :: 4
-DB_ROLE_HEAP :: u8(4)
-DB_ROLE_OWNER :: u8(8)
 DB_MAX :: 1024
+ENTRY_OVERHEAD :: 96
 EMBEDDED_STRING_MAX :: 44
 MAX_STRING_LEN :: 512 * 1024 * 1024
 ENTRY_RING :: 8
 BIG_STR_BYTES :: size_of(Big_Str)
-HEAP_CHUNK_HEADER :: 8
 STRING_DOUBLING_LIMIT :: 1 << 20
 REHASH_OP_BATCH :: 16
 REHASH_OP_CREDIT :: 2
@@ -125,15 +94,12 @@ DEAD_MAX :: 16
 DEAD_SCAN_SLOTS :: 65536
 
 dbs: []Db
-db_parts: [dynamic]^Db
 db_count: int = DB_COUNT
 db_cur: ^Db
 expire_db_next: int
-expire_owners_first: bool
 rehash_db_next: int
 pressure_db_next: int
 db_used_memory: int
-heap_slack: int
 store_rehashing: int
 store_warming: int
 store_tick_commands: i64
@@ -187,34 +153,6 @@ db_init :: proc() {
 		d.rehash_idx = -1
 	}
 	db_cur = &dbs[0]
-	if db_parts.allocator.procedure == nil {
-		db_parts = make([dynamic]^Db, 0, len(dbs), runtime.heap_allocator())
-	}
-	clear(&db_parts)
-	for &d in dbs {
-		append(&db_parts, &d)
-	}
-	if labels_on {
-		keyspace_labels_enable()
-	}
-}
-
-db_part_init :: proc "contextless" (db: ^Db, id: int) {
-	db.id = id
-	db.t[0] = table_empty()
-	db.rehash_idx = -1
-}
-
-db_view_slot :: #force_inline proc "contextless" (db: ^Db, t: ^Table, i: int) -> ^Entry {
-	return entry_view(db, t, i)
-}
-
-db_random_slot :: proc "contextless" (t: ^Table) -> int {
-	return random_full_slot(t)
-}
-
-db_locate_slot :: #force_inline proc "contextless" (db: ^Db, l: ^Lookup) -> (^Table, int) {
-	return db_locate(db, l)
 }
 
 cur_db :: #force_inline proc "contextless" () -> ^Db {
@@ -232,39 +170,6 @@ mem_free :: #force_inline proc "contextless" (p: rawptr) {
 	if p != nil {
 		runtime.heap_free(p)
 	}
-}
-
-heap_chunk_bytes :: #force_inline proc "contextless" (p: rawptr) -> int {
-	if p == nil {
-		return 0
-	}
-	return int(store_usable_size(p)) + HEAP_CHUNK_HEADER
-}
-
-heap_slack_add :: #force_inline proc "contextless" (p: rawptr, counted: int) {
-	if p != nil {
-		intrinsics.atomic_add_explicit(&heap_slack, heap_chunk_bytes(p) - counted, .Relaxed)
-	}
-}
-
-heap_slack_drop :: #force_inline proc "contextless" (p: rawptr, counted: int) {
-	if p != nil {
-		intrinsics.atomic_sub_explicit(&heap_slack, heap_chunk_bytes(p) - counted, .Relaxed)
-	}
-}
-
-heap_slack_bytes :: #force_inline proc "contextless" () -> int {
-	return intrinsics.atomic_load_explicit(&heap_slack, .Relaxed)
-}
-
-heap_key_slack_drop :: #force_inline proc "contextless" (kp: ^Key_Handle) {
-	extra := DEADLINE_BYTES if kp.heap.timed != 0 else 0
-	heap_slack_drop(rawptr(kp.heap.addr - uintptr(extra)), (^int)(kp.heap.addr)^ + 8 + extra)
-}
-
-heap_big_slack_drop :: #force_inline proc "contextless" (bs: ^Big_Str) {
-	heap_slack_drop(bs, BIG_STR_BYTES)
-	heap_slack_drop(bs.data, int(bs.cap))
 }
 
 clone_key :: proc "contextless" (key: []u8) -> string {
@@ -313,8 +218,6 @@ big_new :: proc "contextless" (db: ^Db, data: [^]u8, n: int, cap: int) -> ^Big_S
 	db.heap_objs += 1
 	db.heap_bytes += cap + BIG_STR_BYTES
 	db_used_memory += cap + BIG_STR_BYTES
-	heap_slack_add(bs, BIG_STR_BYTES)
-	heap_slack_add(data, cap)
 	return bs
 }
 
@@ -336,26 +239,10 @@ val_release :: proc "contextless" (db: ^Db, kp: ^Key_Handle, vp: ^Val_Handle) {
 		db.heap_objs -= 1
 		db.heap_bytes -= n
 		db_used_memory -= n
-		heap_big_slack_drop(bs)
 		mem_free(bs.data)
 		mem_free(bs)
 	case FORM_OBJECT:
-		kind := vp.slab.info.type
-		if (kind == .Hash || kind == .Json) && search_active_in(db) {
-			search_document_changed(db, key_bytes(kp, &db.slab), nil, kind == .Json)
-		}
-		if labels_on && vp.slab.info.type == .Vectorset {
-			label_vset_release(db, rawptr(vp.ref.addr))
-			db.heap_objs -= 1
-			kp.small.tag.val_form = FORM_NONE
-			vp.bits &= u64(0xFF) << TALLY_SHIFT
-			return
-		}
 		n: int
-		held := 0
-		if labels_on {
-			held = object_chg_of(vp.slab.info.type, rawptr(vp.ref.addr))
-		}
 		queued := false
 		if lazy_mode == .Async || (lazy_mode == .Server && cfg.lazyfree_lazy_server_del) {
 			n, queued = lazyfree_object(vp.slab.info.type, rawptr(vp.ref.addr))
@@ -378,7 +265,7 @@ val_release :: proc "contextless" (db: ^Db, kp: ^Key_Handle, vp: ^Val_Handle) {
 			block_note_removed()
 		}
 		db.heap_objs -= 1
-		db.heap_bytes -= held if labels_on else n
+		db.heap_bytes -= n
 		db_used_memory -= n
 	}
 	kp.small.tag.val_form = FORM_NONE
@@ -393,10 +280,6 @@ key_store :: proc "contextless" (db: ^Db, kp: ^Key_Handle, key: []u8) #no_bounds
 		return
 	}
 	if n <= SLAB_MAX {
-		if db.role & DB_ROLE_HEAP != 0 {
-			key_store_heap(db, kp, key)
-			return
-		}
 		off := slab_alloc(&db.slab, n)
 		intrinsics.mem_copy_non_overlapping(slab_ptr(&db.slab, off), raw_data(key), n)
 		kp.bits = 0
@@ -423,17 +306,12 @@ key_store_heap :: #force_no_inline proc "contextless" (db: ^Db, kp: ^Key_Handle,
 	db.heap_objs += 1
 	db.heap_bytes += n + 8
 	db_used_memory += n + 8
-	heap_slack_add(hp, n + 8)
 }
 
 @(private = "file")
 key_store_timed :: proc "contextless" (db: ^Db, kp: ^Key_Handle, key: []u8, at: u64) #no_bounds_check {
 	n := len(key)
 	if n + DEADLINE_BYTES <= SLAB_MAX {
-		if db.role & DB_ROLE_HEAP != 0 {
-			key_store_timed_heap(db, kp, key, at)
-			return
-		}
 		off := slab_alloc(&db.slab, n + DEADLINE_BYTES)
 		p := slab_ptr(&db.slab, off)
 		(^u64)(p)^ = at
@@ -447,21 +325,13 @@ key_store_timed :: proc "contextless" (db: ^Db, kp: ^Key_Handle, key: []u8, at: 
 		kp.small.tag.key_form = FORM_SLAB
 		return
 	}
-	key_store_timed_heap(db, kp, key, at)
-}
-
-@(cold)
-key_store_timed_heap :: #force_no_inline proc "contextless" (db: ^Db, kp: ^Key_Handle, key: []u8, at: u64) {
-	n := len(key)
 	hp := mem_alloc(n + DEADLINE_BYTES + 8)
 	if hp == nil {
 		store_fatal("out of memory")
 	}
 	(^u64)(hp)^ = at
 	(^int)(&hp[DEADLINE_BYTES])^ = n
-	if n > 0 {
-		intrinsics.mem_copy_non_overlapping(&hp[DEADLINE_BYTES + 8], raw_data(key), n)
-	}
+	intrinsics.mem_copy_non_overlapping(&hp[DEADLINE_BYTES + 8], raw_data(key), n)
 	kp.bits = 0
 	kp.heap.addr = uintptr(&hp[DEADLINE_BYTES])
 	kp.heap.timed = KEY_TIMED
@@ -469,7 +339,6 @@ key_store_timed_heap :: #force_no_inline proc "contextless" (db: ^Db, kp: ^Key_H
 	db.heap_objs += 1
 	db.heap_bytes += n + DEADLINE_BYTES + 8
 	db_used_memory += n + DEADLINE_BYTES + 8
-	heap_slack_add(hp, n + DEADLINE_BYTES + 8)
 }
 
 @(private = "file")
@@ -488,7 +357,6 @@ key_release :: proc "contextless" (db: ^Db, kp: ^Key_Handle) {
 		db.heap_objs -= 1
 		db.heap_bytes -= n
 		db_used_memory -= n
-		heap_key_slack_drop(kp)
 		mem_free(rawptr(kp.heap.addr - uintptr(extra)))
 	}
 }
@@ -509,12 +377,7 @@ key_restore :: proc "contextless" (db: ^Db, kp: ^Key_Handle, at: u64) {
 	}
 }
 
-key_set_deadline :: proc "contextless" (db: ^Db, kp: ^Key_Handle, vp: ^Val_Handle, at: i64) {
-	if at != 0 && kp.small.tag.val_form == FORM_OBJECT && search_active_in(db) {
-		if type := vp.slab.info.type; type == .Hash || type == .Json {
-			search_deadline_written(db, key_bytes(kp, &db.slab), type == .Json, at)
-		}
-	}
+key_set_deadline :: proc "contextless" (db: ^Db, kp: ^Key_Handle, at: i64) {
 	if key_timed(kp^) {
 		if at != 0 {
 			key_deadline_ptr(kp^, &db.slab)^ = u64(at)
@@ -598,10 +461,6 @@ entry_store :: proc "contextless" (e: ^Entry, v: []u8, enc: Obj_Encoding, inline
 	if n <= SLAB_MAX {
 		c := slab_class(n)
 		if form != FORM_SLAB || slab_class(int(vp.slab.len)) != c {
-			if db.role & DB_ROLE_HEAP != 0 {
-				entry_store_heap(e, v, enc)
-				return
-			}
 			if form >= FORM_SLAB {
 				val_release(db, kp, vp)
 			}
@@ -628,13 +487,11 @@ entry_store :: proc "contextless" (e: ^Entry, v: []u8, enc: Obj_Encoding, inline
 	if form == FORM_HEAP {
 		bs = (^Big_Str)(vp.ref.addr)
 		if n > int(bs.cap) || int(bs.cap) > 2 * n + 64 {
-			heap_slack_drop(bs.data, int(bs.cap))
 			mem_free(bs.data)
 			db.heap_bytes += n - int(bs.cap)
 			db_used_memory += n - int(bs.cap)
 			bs.data = mem_alloc(n)
 			bs.cap = u32(n)
-			heap_slack_add(bs.data, n)
 		}
 	} else {
 		if form >= FORM_SLAB {
@@ -651,50 +508,6 @@ entry_store :: proc "contextless" (e: ^Entry, v: []u8, enc: Obj_Encoding, inline
 		enc  = enc,
 	}
 	intrinsics.mem_copy_non_overlapping(bs.data, raw_data(v), n)
-	bs.len = u32(n)
-	e.val = bs.data[:n]
-	e.cap = bs.cap
-	e.raw_enc = enc == .Raw
-}
-
-@(cold)
-entry_store_heap :: #force_no_inline proc "contextless" (e: ^Entry, v: []u8, enc: Obj_Encoding) #no_bounds_check {
-	db := e.db
-	kp := e.kp
-	vp := e.vp
-	n := len(v)
-	form := kp.small.tag.val_form
-	tally := vp.small.tally
-	bs: ^Big_Str
-	if form == FORM_HEAP {
-		bs = (^Big_Str)(vp.ref.addr)
-		if bs.data == nil || n > int(bs.cap) || int(bs.cap) > 2 * n + 64 {
-			heap_slack_drop(bs.data, int(bs.cap))
-			mem_free(bs.data)
-			size := max(n, 1)
-			db.heap_bytes += size - int(bs.cap)
-			db_used_memory += size - int(bs.cap)
-			bs.data = mem_alloc(size)
-			bs.cap = u32(size)
-			heap_slack_add(bs.data, size)
-		}
-	} else {
-		if form >= FORM_SLAB {
-			val_release(db, kp, vp)
-		}
-		bs = big_new(db, mem_alloc(max(n, 1)), n, max(n, 1))
-		big_attach(kp, vp, bs, tally)
-	}
-	if bs.data == nil {
-		store_fatal("out of memory")
-	}
-	vp.slab.info = Val_Info {
-		type = .String,
-		enc  = enc,
-	}
-	if n > 0 {
-		intrinsics.mem_copy_non_overlapping(bs.data, raw_data(v), n)
-	}
 	bs.len = u32(n)
 	e.val = bs.data[:n]
 	e.cap = bs.cap
@@ -752,10 +565,6 @@ entry_append :: proc "contextless" (e: ^Entry, v: []u8) #no_bounds_check {
 		if form == FORM_SLAB && newlen <= slab_size_of(cur) {
 			p = slab_ptr(&db.slab, vp.slab.offset)
 		} else {
-			if db.role & DB_ROLE_HEAP != 0 {
-				entry_append_heap(e, v)
-				return
-			}
 			off := slab_alloc(&db.slab, newlen)
 			p = slab_ptr(&db.slab, off)
 			if cur > 0 {
@@ -786,7 +595,6 @@ entry_append :: proc "contextless" (e: ^Entry, v: []u8) #no_bounds_check {
 		bs = (^Big_Str)(vp.ref.addr)
 		if newlen > int(bs.cap) {
 			newcap := max(newlen, int(bs.cap) * 2)
-			heap_slack_drop(bs.data, int(bs.cap))
 			p := ([^]u8)(runtime.heap_resize(bs.data, newcap))
 			if p == nil {
 				store_fatal("out of memory")
@@ -795,7 +603,6 @@ entry_append :: proc "contextless" (e: ^Entry, v: []u8) #no_bounds_check {
 			db_used_memory += newcap - int(bs.cap)
 			bs.data = p
 			bs.cap = u32(newcap)
-			heap_slack_add(p, newcap)
 		}
 	} else {
 		newcap := max(newlen, int(e.cap) * 2)
@@ -823,66 +630,11 @@ entry_append :: proc "contextless" (e: ^Entry, v: []u8) #no_bounds_check {
 	e.raw_enc = true
 }
 
-@(cold)
-entry_append_heap :: #force_no_inline proc "contextless" (e: ^Entry, v: []u8) #no_bounds_check {
-	db := e.db
-	kp := e.kp
-	vp := e.vp
-	cur := len(e.val)
-	add := len(v)
-	newlen := cur + add
-	form := kp.small.tag.val_form
-	tally := vp.small.tally
-	bs: ^Big_Str
-	if form == FORM_HEAP {
-		bs = (^Big_Str)(vp.ref.addr)
-		if newlen > int(bs.cap) {
-			newcap := max(newlen, int(bs.cap) * 2)
-			heap_slack_drop(bs.data, int(bs.cap))
-			p := ([^]u8)(runtime.heap_resize(bs.data, newcap))
-			if p == nil {
-				store_fatal("out of memory")
-			}
-			db.heap_bytes += newcap - int(bs.cap)
-			db_used_memory += newcap - int(bs.cap)
-			bs.data = p
-			bs.cap = u32(newcap)
-			heap_slack_add(p, newcap)
-		}
-	} else {
-		newcap := max(newlen, int(e.cap) * 2, 1)
-		data := mem_alloc(newcap)
-		if data == nil {
-			store_fatal("out of memory")
-		}
-		if cur > 0 {
-			intrinsics.mem_copy_non_overlapping(data, raw_data(e.val), cur)
-		}
-		if form >= FORM_SLAB {
-			val_release(db, kp, vp)
-		}
-		bs = big_new(db, data, cur, newcap)
-		big_attach(kp, vp, bs, tally)
-	}
-	if add > 0 {
-		intrinsics.mem_copy_non_overlapping(&bs.data[cur], raw_data(v), add)
-	}
-	bs.len = u32(newlen)
-	vp.slab.info = Val_Info {
-		type = .String,
-		enc  = .Raw,
-	}
-	e.val = bs.data[:newlen]
-	e.cap = bs.cap
-	e.raw_enc = true
-}
-
 entry_heap_open :: proc "contextless" (e: ^Entry, exact: bool) {
 	form := e.kp.small.tag.val_form
 	e.heap_tmp = false
 	if form == FORM_HEAP {
 		bs := (^Big_Str)(e.vp.ref.addr)
-		heap_slack_drop(bs.data, int(bs.cap))
 		if exact && bs.len > 0 && bs.cap != bs.len {
 			p := ([^]u8)(runtime.heap_resize(bs.data, int(bs.len)))
 			if p != nil {
@@ -928,14 +680,13 @@ entry_heap_close :: proc "contextless" (e: ^Entry) {
 	mc_meta_on_write(db, kp)
 	if form == FORM_HEAP {
 		bs := (^Big_Str)(vp.ref.addr)
-		if n > SLAB_MAX || db.role & DB_ROLE_HEAP != 0 {
+		if n > SLAB_MAX {
 			d := cap - int(bs.cap)
 			db.heap_bytes += d
 			db_used_memory += d
 			bs.data = buf
 			bs.len = u32(n)
 			bs.cap = u32(cap)
-			heap_slack_add(buf, cap)
 			vp.slab.info.enc = .Raw
 			e.cap = u32(cap)
 			e.raw_enc = true
@@ -945,11 +696,10 @@ entry_heap_close :: proc "contextless" (e: ^Entry) {
 		db.heap_objs -= 1
 		db.heap_bytes -= d
 		db_used_memory -= d
-		heap_slack_drop(bs, BIG_STR_BYTES)
 		mem_free(bs)
 		kp.small.tag.val_form = FORM_NONE
 		vp.bits = u64(tally) << TALLY_SHIFT
-	} else if n > SLAB_MAX || db.role & DB_ROLE_HEAP != 0 {
+	} else if n > SLAB_MAX {
 		if form != FORM_NONE {
 			val_release(db, kp, vp)
 		}
@@ -1014,9 +764,6 @@ entry_object_attach :: proc "contextless" (e: ^Entry, obj: rawptr, type: Obj_Typ
 	vp := e.vp
 	tally := vp.small.tally
 	mc_meta_on_write(db, kp)
-	if db.role & DB_ROLE_OWNER != 0 {
-		owner_ctx_need(db, type)
-	}
 	if kp.small.tag.val_form >= FORM_SLAB {
 		val_release(db, kp, vp)
 	}
@@ -1030,9 +777,6 @@ entry_object_attach :: proc "contextless" (e: ^Entry, obj: rawptr, type: Obj_Typ
 	db.heap_objs += 1
 	db.heap_bytes += bytes
 	db_used_memory += bytes
-	if labels_on {
-		object_charge_attach(db, type, obj, bytes)
-	}
 	e.val = nil
 	e.cap = 0
 	e.raw_enc = false
@@ -1056,7 +800,7 @@ entry_set_expire :: #force_inline proc "contextless" (e: ^Entry, t: i64) {
 		e.expire_at = 0
 		return
 	}
-	key_set_deadline(e.db, e.kp, e.vp, at)
+	key_set_deadline(e.db, e.kp, at)
 	e.expire_at = at
 }
 
@@ -1104,9 +848,6 @@ db_erase :: proc "contextless" (db: ^Db, t: ^Table, i: int) #no_bounds_check {
 }
 
 db_erase_expired :: proc "contextless" (db: ^Db, t: ^Table, i: int) {
-	if labels_on {
-		label_note_erased(db, key_bytes(&t.slots[i].key, &db.slab))
-	}
 	saved := lazy_set(cfg.lazyfree_lazy_expire)
 	start: i64 = 0
 	if cfg.latency_monitor_threshold != 0 {
@@ -1163,32 +904,6 @@ db_rehash_step :: #force_inline proc "contextless" (db: ^Db) {
 	}
 }
 
-@(cold)
-owner_rehash_tick :: #force_no_inline proc "contextless" (deadline: i64) {
-	context = runtime.default_context()
-	list := &owner_active[.Rehash]
-	for i := len(list) - 1; i >= 0; i -= 1 {
-		if i >= len(list) {
-			continue
-		}
-		p := list[i]
-		owner_touch(owner_db(p))
-		for p.db.rehash_idx >= 0 {
-			db_rehash_groups(owner_db(p), REHASH_TICK_GROUPS, REHASH_TICK_SLOTS)
-			if now_ns() >= deadline {
-				break
-			}
-		}
-		if p.db.rehash_idx < 0 {
-			owner_active_drop(p, .Rehash)
-		}
-		owner_settle()
-		if now_ns() >= deadline {
-			return
-		}
-	}
-}
-
 @(private = "file")
 db_rehash_finish :: proc "contextless" (db: ^Db) {
 	for db.rehash_idx >= 0 {
@@ -1198,81 +913,8 @@ db_rehash_finish :: proc "contextless" (db: ^Db) {
 
 @(private = "file")
 db_rehash_start :: proc "contextless" (db: ^Db, cap: int) {
-	db.t[1] = table_alloc_for(db, cap)
+	db.t[1] = table_alloc(cap)
 	db_rehash_begin(db)
-}
-
-table_alloc_for :: proc "contextless" (db: ^Db, cap: int) -> Table {
-	if db.role & DB_ROLE_HEAP != 0 {
-		return table_alloc_owner(db, cap)
-	}
-	return table_alloc(cap)
-}
-
-@(cold)
-table_alloc_owner :: #force_no_inline proc "contextless" (db: ^Db, cap: int) -> Table {
-	if cap == TABLE_MIN_CAP && owner_compact {
-		lanes := TABLE_SHORT_FIRST
-		if db.t[0].region != nil {
-			lanes = table_lanes(&db.t[0]) * 2
-		}
-		if lanes < TABLE_SHORT_FULL {
-			return table_alloc_short(lanes)
-		}
-	}
-	if cap <= TABLE_HEAP_MAX_CAP {
-		return table_alloc_heap(cap)
-	}
-	t := table_alloc(cap)
-	t.warm_at = TABLE_COLD_WARM
-	return t
-}
-
-table_lanes :: #force_inline proc "contextless" (t: ^Table) -> int {
-	return len(t.slots)
-}
-
-table_alloc_short :: proc "contextless" (lanes: int) -> (t: Table) {
-	size := GROUP_SLOTS + lanes * SLOT_BYTES
-	base := ([^]u8)(runtime.heap_alloc(size, true))
-	if base == nil {
-		store_fatal("cannot allocate the key table")
-	}
-	intrinsics.atomic_add_explicit(&storage_table_bytes, size, .Relaxed)
-	keys := ([^]Key_Handle)(&base[GROUP_SLOTS])[:lanes]
-	vals := ([^]Val_Handle)(&base[GROUP_SLOTS + lanes * size_of(Key_Handle)])[:lanes]
-	metas := ([^]Slot_Meta)(&base[GROUP_SLOTS + lanes * (size_of(Key_Handle) + size_of(Val_Handle))])[:lanes]
-	t.region = base
-	t.size = size
-	t.ctrl = base
-	t.slots = soa_zip(meta = metas, key = keys, val = vals)
-	t.groups = 1
-	t.pmask = 0
-	t.cap = TABLE_MIN_CAP
-	t.growth = lanes
-	t.warm_at = TABLE_HEAP_WARM
-	return
-}
-
-@(cold)
-db_table_compact :: #force_no_inline proc "contextless" (db: ^Db) {
-	t := &db.t[0]
-	if !owner_compact || db.role & DB_ROLE_HEAP == 0 || db.rehash_idx >= 0 || t.region == nil || t.cap != TABLE_MIN_CAP || table_lanes(t) != TABLE_MIN_CAP || t.tombs != 0 {
-		return
-	}
-	full := group_full(group_load(t.ctrl, 0))
-	if full == 0 || full >= u32(1) << TABLE_SHORT_KEEP {
-		return
-	}
-	short := table_alloc_short(TABLE_SHORT_SHRINK)
-	for i in 0 ..< TABLE_SHORT_KEEP {
-		short.ctrl[i] = t.ctrl[i]
-		short.slots[i] = t.slots[i]
-	}
-	short.live = t.live
-	short.growth = TABLE_SHORT_SHRINK - t.live
-	table_detach(t)
-	t^ = short
 }
 
 @(private = "file")
@@ -1287,9 +929,6 @@ db_rehash_begin :: proc "contextless" (db: ^Db) {
 
 @(private = "file")
 db_drop_next :: proc "contextless" (db: ^Db) {
-	if db.role & DB_ROLE_HEAP != 0 {
-		return
-	}
 	if db.next.region != nil {
 		if db.next_warm < db.next.size {
 			store_warming -= 1
@@ -1300,15 +939,15 @@ db_drop_next :: proc "contextless" (db: ^Db) {
 }
 
 db_drop_prepared :: proc "contextless" () {
-	for d in db_parts {
-		db_drop_next(d)
+	for &d in dbs {
+		db_drop_next(&d)
 	}
 }
 
 @(cold)
 db_prepare_next :: #force_no_inline proc "contextless" (db: ^Db) {
 	t := &db.t[0]
-	if db.role & DB_ROLE_HEAP != 0 || db.rehash_idx >= 0 || db.next.region != nil || t.cap <= REHASH_SYNC_CAP || t.live <= t.cap * 7 / 16 || maxmemory_bytes != 0 {
+	if db.rehash_idx >= 0 || db.next.region != nil || t.cap <= REHASH_SYNC_CAP || t.live <= t.cap * 7 / 16 || maxmemory_bytes != 0 {
 		return
 	}
 	db.next = table_alloc(table_grow_cap(t.cap))
@@ -1337,7 +976,7 @@ db_warm :: proc "contextless" (db: ^Db, deadline: i64) {
 @(cold)
 db_make_room :: #force_no_inline proc "contextless" (db: ^Db) -> ^Table {
 	if db.t[0].region == nil && db.rehash_idx < 0 {
-		db.t[0] = table_alloc_for(db, TABLE_MIN_CAP)
+		db.t[0] = table_alloc(TABLE_MIN_CAP)
 		return &db.t[0]
 	}
 	db_rehash_finish(db)
@@ -1349,7 +988,7 @@ db_make_room :: #force_no_inline proc "contextless" (db: ^Db) -> ^Table {
 			cap = table_tight_cap(t.cap)
 		}
 	}
-	if db.role & DB_ROLE_HEAP == 0 && db.next.region != nil && db.next.cap == cap {
+	if db.next.region != nil && db.next.cap == cap {
 		if db.next_warm < db.next.size {
 			store_warming -= 1
 		}
@@ -1388,8 +1027,8 @@ db_maybe_shrink :: #force_inline proc "contextless" (db: ^Db) {
 }
 
 db_resize_all :: proc "contextless" () {
-	for d in db_parts {
-		db_maybe_shrink(d)
+	for &d in dbs {
+		db_maybe_shrink(&d)
 	}
 }
 
@@ -1403,15 +1042,15 @@ db_pressure_shrink :: proc "contextless" (deadline: i64) -> (work: Table_Pressur
 	if !over || len(dbs) == 0 {
 		return
 	}
-	if pressure_db_next >= len(db_parts) {
+	if pressure_db_next >= len(dbs) {
 		pressure_db_next = 0
 	}
-	for work.visited < min(len(db_parts), REHASH_PRESSURE_DBS) {
+	for work.visited < min(len(dbs), REHASH_PRESSURE_DBS) {
 		if now_ns() >= deadline {
 			break
 		}
-		d := db_parts[pressure_db_next]
-		pressure_db_next = (pressure_db_next + 1) % len(db_parts)
+		d := &dbs[pressure_db_next]
+		pressure_db_next = (pressure_db_next + 1) % len(dbs)
 		work.visited += 1
 		t := &d.t[0]
 		if d.rehash_idx >= 0 {
@@ -1447,9 +1086,6 @@ db_find_in :: proc(db: ^Db, key: []u8) -> ^Entry #no_bounds_check {
 	l := lookup_make(key)
 	t, i := db_locate(db, &l)
 	if i < 0 {
-		if labels_on {
-			return label_find_miss(db, key, &l)
-		}
 		return nil
 	}
 	if db.expires > 0 {
@@ -1458,9 +1094,6 @@ db_find_in :: proc(db: ^Db, key: []u8) -> ^Entry #no_bounds_check {
 			if !expiry_deletion_paused() {
 				db_erase_expired(db, t, i)
 				key_expired_event(key, db)
-			}
-			if labels_on {
-				return label_find_miss(db, key, &l)
 			}
 			return nil
 		}
@@ -1609,6 +1242,19 @@ keyspace_store_import_list :: proc(db: ^Db, key: []u8, object: rawptr, access_wo
 	entry_set_access_word(e, access_word)
 }
 
+lua_store_reply_bound :: proc(db: ^Db, key: []u8) -> u128 {
+	l := lookup_make(key)
+	t, i := db_locate(db, &l)
+	if i < 0 {
+		return 0
+	}
+	e := entry_view(db, t, i)
+	if entry_type(e) == .String {
+		return u128(len(e.val)) + 64
+	}
+	return u128(entry_memory(e))*64 + 128
+}
+
 keyspace_store_import :: proc(db: ^Db, key, value: []u8, access_word: u32, changed: bool, expires: i64) {
 	if changed {
 		saved := store_no_touch
@@ -1652,9 +1298,6 @@ db_remove_in :: proc(db: ^Db, key: []u8) -> (found: bool, expired: bool) #no_bou
 	if db.expires > 0 {
 		exp := slot_deadline(db, t, i)
 		expired = exp != 0 && exp <= expire_now()
-	}
-	if labels_on {
-		label_note_erased(db, key)
 	}
 	if expired {
 		saved := lazy_set(cfg.lazyfree_lazy_expire)
@@ -1736,9 +1379,6 @@ db_upsert_in :: proc(db: ^Db, key: []u8) -> (^Entry, bool) #no_bounds_check {
 	}
 	t.slots[i].val = transmute(Val_Handle)(u64(fresh.tally) << TALLY_SHIFT)
 	e := entry_view(db, t, i)
-	if labels_on {
-		label_note_created(db, key)
-	}
 	if !store_reconciling { notify_in(.New, "new", key, db) }
 	return e, true
 }
@@ -1766,9 +1406,6 @@ db_rename :: proc(src: []u8, dst: []u8) -> bool #no_bounds_check {
 	vh := t.slots[i].val
 	vform := t.slots[i].key.small.tag.val_form
 	t.slots[i].key.small.tag.val_form = FORM_NONE
-	if labels_on {
-		label_note_erased(db, src)
-	}
 	db_erase(db, t, i)
 	db_find_in(db, dst)
 	e, _ := db_upsert_timed_in(db, dst, due)
@@ -1778,9 +1415,6 @@ db_rename :: proc(src: []u8, dst: []u8) -> bool #no_bounds_check {
 	e.kp.small.tag.val_form = vform
 	e.mp.stamp = stamp
 	entry_set_expire(e, due)
-	if vform == FORM_OBJECT && (vh.slab.info.type == .Hash || vh.slab.info.type == .Json) {
-		search_document_renamed(db, src, dst, rawptr(vh.ref.addr), vh.slab.info.type == .Json)
-	}
 	return true
 }
 
@@ -1807,14 +1441,9 @@ db_move :: proc(src: ^Db, dst: ^Db, key: []u8) -> bool #no_bounds_check {
 	switch form {
 	case FORM_SLAB:
 		n := int(vh.slab.len)
-		if dst.role & DB_ROLE_HEAP != 0 {
-			vh = db_move_heap(dst, slab_ptr(&src.slab, vh.slab.offset), n, vh)
-			form = FORM_HEAP
-		} else {
-			off := slab_alloc(&dst.slab, n)
-			intrinsics.mem_copy_non_overlapping(slab_ptr(&dst.slab, off), slab_ptr(&src.slab, vh.slab.offset), n)
-			vh.slab.offset = off
-		}
+		off := slab_alloc(&dst.slab, n)
+		intrinsics.mem_copy_non_overlapping(slab_ptr(&dst.slab, off), slab_ptr(&src.slab, vh.slab.offset), n)
+		vh.slab.offset = off
 	case FORM_HEAP:
 		bs := (^Big_Str)(vh.ref.addr)
 		n := int(bs.cap) + BIG_STR_BYTES
@@ -1825,18 +1454,15 @@ db_move :: proc(src: ^Db, dst: ^Db, key: []u8) -> bool #no_bounds_check {
 		kp.small.tag.val_form = FORM_NONE
 	case FORM_OBJECT:
 		n: int
-		if dst.role & DB_ROLE_OWNER != 0 {
-			owner_ctx_need(dst, vh.slab.info.type)
-		}
 		#partial switch vh.slab.info.type {
 		case .Set:
 			n = set_object_move(rawptr(vh.ref.addr), src, dst)
 		case .List:
-			n = object_held_of(.List, rawptr(vh.ref.addr))
+			n = list_object_acct(rawptr(vh.ref.addr))
 		case .Zset:
 			n = zset_object_move(rawptr(vh.ref.addr), src, dst)
 		case .Stream:
-			n = object_held_of(.Stream, rawptr(vh.ref.addr))
+			n = stream_object_acct(rawptr(vh.ref.addr))
 		case:
 			n = object_move(vh.slab.info.type, rawptr(vh.ref.addr), src, dst)
 		}
@@ -1850,34 +1476,9 @@ db_move :: proc(src: ^Db, dst: ^Db, key: []u8) -> bool #no_bounds_check {
 	e.kp.small.tag.val_form = form
 	e.mp.stamp = stamp
 	entry_set_expire(e, due)
-	if form == FORM_OBJECT && (vh.slab.info.type == .Hash || vh.slab.info.type == .Json) {
-		on_json := vh.slab.info.type == .Json
-		search_document_changed(src, key, nil, on_json)
-		search_document_changed(dst, key, rawptr(vh.ref.addr), on_json)
-	}
-	if labels_on {
-		label_note_erased(src, key)
-	}
 	db_erase(src, t, i)
 	db_maybe_shrink(src)
 	return true
-}
-
-@(cold)
-db_move_heap :: #force_no_inline proc "contextless" (dst: ^Db, from: [^]u8, n: int, vh: Val_Handle) -> Val_Handle {
-	data := mem_alloc(max(n, 1))
-	if data == nil {
-		store_fatal("out of memory")
-	}
-	if n > 0 {
-		intrinsics.mem_copy_non_overlapping(data, from, n)
-	}
-	bs := big_new(dst, data, n, max(n, 1))
-	out: Val_Handle
-	out.bits = u64(vh.slab.tally) << TALLY_SHIFT
-	out.ref.addr = uintptr(bs)
-	out.slab.info = vh.slab.info
-	return out
 }
 
 db_swap :: proc(a: int, b: int) {
@@ -1895,12 +1496,6 @@ db_swap :: proc(a: int, b: int) {
 	y.sctx.owner = y
 	x.zctx.owner = x
 	y.zctx.owner = y
-	if labels_on {
-		label_swap(a, b)
-	}
-	if a == 0 || b == 0 {
-		search_rebuild_db0()
-	}
 }
 
 db_flush :: proc() {
@@ -1908,26 +1503,18 @@ db_flush :: proc() {
 }
 
 db_flush_all :: proc(lazy: bool = false) {
-	for d in db_parts {
-		db_flush_in(d, lazy)
+	for &d in dbs {
+		db_flush_in(&d, lazy)
 	}
 }
 
 db_flush_in :: proc(db: ^Db, lazy: bool = false) {
-	search_part_flush(db)
-	vset_quiesce_all()
-	if labels_on {
-		label_flush_prepare(db)
-	}
 	mc_meta_on_flush(db)
 	hash_registry_flush(db)
-	if db.sctx != nil {
-		st.maintenance_clear(db.sctx)
-		zt.maintenance_clear(db.zctx)
-	}
+	st.maintenance_clear(db.sctx)
+	zt.maintenance_clear(db.zctx)
 	db.avg_ttl = 0
-	heap := db.role & DB_ROLE_HEAP != 0
-	if db_size_of(db) == 0 && db.rehash_idx < 0 && db.t[0].region == nil && (heap || db.slab.base == nil) && db.heap_objs == 0 {
+	if db_size_of(db) == 0 && db.rehash_idx < 0 && db.t[0].region == nil && db.slab.base == nil && db.heap_objs == 0 {
 		db.expires = 0
 		db.expire_cursor = 0
 		return
@@ -1962,14 +1549,11 @@ db_flush_in :: proc(db: ^Db, lazy: bool = false) {
 	}
 	db_used_memory -= db.heap_bytes
 	if lazy {
-		job.bytes += db.heap_bytes
-		if !heap {
-			job.bytes += db.slab.live
-			job.slab_live = db.slab.live
-			job.slab_base, job.slab_size = slab_take(&db.slab)
-		}
+		job.bytes += db.heap_bytes + db.slab.live
+		job.slab_live = db.slab.live
+		job.slab_base, job.slab_size = slab_take(&db.slab)
 		lazyfree_submit(job)
-	} else if !heap {
+	} else {
 		slab_detach(&db.slab)
 	}
 	db.t[0] = table_empty()
@@ -2024,13 +1608,11 @@ dead_free_range :: proc "contextless" (t: ^Table, from: int, to: int) -> (releas
 		if kp.small.tag.key_form == FORM_HEAP {
 			extra := DEADLINE_BYTES if kp.heap.timed != 0 else 0
 			released += (^int)(kp.heap.addr)^ + 8 + extra
-			heap_key_slack_drop(kp)
 			mem_free(rawptr(kp.heap.addr - uintptr(extra)))
 		}
 		if kp.small.tag.val_form == FORM_HEAP {
 			bs := (^Big_Str)(t.slots[i].val.ref.addr)
 			released += int(bs.cap) + BIG_STR_BYTES
-			heap_big_slack_drop(bs)
 			mem_free(bs.data)
 			mem_free(bs)
 		} else if kp.small.tag.val_form == FORM_OBJECT {
@@ -2092,7 +1674,7 @@ db_tick :: proc "contextless" () {
 	if slab_cold_pages {
 		slab_cold_pages = false
 		warm_deadline := start + (WARM_TICK_NS if idle else WARM_BUSY_TICK_NS)
-		for d in db_parts {
+		for &d in dbs {
 			if slab_warm(&d.slab, warm_deadline) && d.slab.warm < d.slab.top + slab_warm_ahead(&d.slab) {
 				slab_cold_pages = true
 			}
@@ -2100,20 +1682,20 @@ db_tick :: proc "contextless" () {
 	}
 	if store_warming > 0 {
 		deadline := start + (WARM_TICK_NS if idle else WARM_BUSY_TICK_NS)
-		for d in db_parts {
+		for &d in dbs {
 			if d.next.region != nil && d.next_warm < d.next.size {
-				db_warm(d, deadline)
+				db_warm(&d, deadline)
 			}
 		}
 	}
 	if cfg.activerehashing && store_rehashing > 0 {
 		deadline := start + (REHASH_TICK_NS if idle else REHASH_BUSY_TICK_NS)
-		n := len(db_parts)
+		n := len(dbs)
 		for _ in 0 ..< n {
 			if store_rehashing == 0 {
 				break
 			}
-			d := db_parts[rehash_db_next]
+			d := &dbs[rehash_db_next]
 			for d.rehash_idx >= 0 {
 				db_rehash_groups(d, REHASH_TICK_GROUPS, REHASH_TICK_SLOTS)
 				if now_ns() >= deadline {
@@ -2124,9 +1706,6 @@ db_tick :: proc "contextless" () {
 				break
 			}
 			rehash_db_next = rehash_db_next + 1 if rehash_db_next + 1 < n else 0
-		}
-		if owners_on && store_rehashing > 0 && len(owner_active[.Rehash]) > 0 {
-			owner_rehash_tick(deadline)
 		}
 	}
 	if dead_len > 0 {
@@ -2148,47 +1727,7 @@ db_expire_slot :: proc(db: ^Db, t: ^Table, slot: int) {
 	key_expired_event(expired_key_buf[:], db)
 }
 
-db_quota_expire :: proc(db: ^Db, now: i64) -> bool #no_bounds_check {
-	expired := false
-	for k in 0 ..< 2 {
-		if db.expires == 0 || (k == 1 && db.rehash_idx < 0) {
-			break
-		}
-		t := &db.t[k]
-		for group in 0 ..< t.groups {
-			occupied := group_full(group_load(t.ctrl, group))
-			for occupied != 0 {
-				slot := int(group << GROUP_SHIFT) + int(intrinsics.count_trailing_zeros(occupied))
-				occupied &= occupied - 1
-				due := slot_deadline(db, t, slot)
-				if due != 0 && due <= now {
-					if !expired {
-						owner_touch_db(db)
-						expired = true
-					}
-					db_expire_slot(db, t, slot)
-				}
-			}
-			if db.expires == 0 {
-				break
-			}
-		}
-	}
-	if expired {
-		db_maybe_shrink(db)
-	}
-	if ht.registry_next_expire(db.hreg) <= u64(now) {
-		if !expired {
-			owner_touch_db(db)
-			expired = true
-		}
-		for ht.registry_next_expire(db.hreg) <= u64(now) {
-			hash_expire_partition(db, u64(now))
-		}
-	}
-	return expired
-}
-
+@(private = "file")
 db_expire_scan :: proc(db: ^Db, deadline: i64) #no_bounds_check {
 	t := &db.t[1] if db.rehash_idx >= 0 else &db.t[0]
 	group := u64(db.expire_cursor) >> GROUP_SHIFT
@@ -2257,7 +1796,7 @@ db_active_expire :: proc() {
 	if !expiry_sweep_on || expiry_deletion_paused() {
 		return
 	}
-	n := len(db_parts)
+	n := len(dbs)
 	effort := cfg.active_expire_effort - 1
 	expire_slots_limit = EXPIRE_SLOTS_PER_TICK * int(4 + effort) / 4
 	start := now_ns()
@@ -2265,16 +1804,8 @@ db_active_expire :: proc() {
 	expire_cycle_expired = 0
 	expire_cycle_sampled = 0
 	timelimit_exit := false
-	owners_ready := owners_on && len(owner_active[.Expire]) > 0
-	owners_first := owners_ready && expire_owners_first
-	if owners_first {
-		timelimit_exit = owner_active_expire(deadline)
-	}
 	for _ in 0 ..< n {
-		if timelimit_exit {
-			break
-		}
-		d := db_parts[expire_db_next]
+		d := &dbs[expire_db_next]
 		expire_db_next = expire_db_next + 1 if expire_db_next + 1 < n else 0
 		if d.expires == 0 {
 			d.avg_ttl = 0
@@ -2283,13 +1814,8 @@ db_active_expire :: proc() {
 		db_expire_scan(d, deadline)
 		if now_ns() >= deadline {
 			timelimit_exit = true
+			break
 		}
-	}
-	if owners_ready && !owners_first && !timelimit_exit {
-		timelimit_exit = owner_active_expire(deadline)
-	}
-	if owners_ready && timelimit_exit {
-		expire_owners_first = !owners_first
 	}
 	elapsed := now_ns() - start
 	stat_expire_cycle_us += elapsed / 1000
@@ -2659,15 +2185,6 @@ db_find_raw_in :: proc(db: ^Db, key: []u8) -> ^Entry {
 	return entry_view(db, table, index) if index >= 0 else nil
 }
 
-db_deadline_in :: proc "contextless" (db: ^Db, key: []u8) -> i64 {
-	saved := store_no_touch
-	store_no_touch = true
-	lookup := lookup_make(key)
-	table, index := db_locate(db, &lookup)
-	store_no_touch = saved
-	return slot_deadline(db, table, index) if index >= 0 else 0
-}
-
 db_find_notouch :: proc(key: []u8) -> ^Entry {
 	saved := store_no_touch
 	store_no_touch = true
@@ -2784,6 +2301,7 @@ db_evict_sample :: proc(db: ^Db, out: []Evict_Sample, volatile: bool, score: Evi
 	return n
 }
 
+@(private = "file")
 slot_evict_rank :: #force_inline proc "contextless" (meta: Slot_Meta, val: Val_Handle, due: i64, score: Evict_Score) -> u64 {
 	note := Access_Note{stamp = meta.stamp, tally = val.small.tally}
 	switch score {

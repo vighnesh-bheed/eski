@@ -1,6 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
 #include "internal.h"
-#include "lstate.h"
 #include <stdatomic.h>
 #include <strings.h>
 
@@ -390,55 +389,6 @@ static int es_random(lua_State *L) {
     }
     return 1;
 }
-uint64_t eslua_random_exchange(uint64_t next) {
-    uint64_t previous = es_random_initialized ? (es_random_state | (UINT64_C(1) << 63)) : 0;
-    es_random_initialized = (int)(next >> 63);
-    es_random_state = next & UINT64_C(0xffffffffffff);
-    return previous;
-}
-static const char *const es_cjson_settings[] = {"encode_sparse_array", "encode_max_depth", "decode_max_depth", "encode_number_precision",
-                                                 "encode_keep_buffer", "encode_invalid_numbers", "decode_invalid_numbers", NULL};
-static void es_isolation_snapshot(lua_State *L) {
-    es_context *ctx = es_context_of(L);
-    ctx->gc_pause = lua_gc(L, LUA_GCSETPAUSE, 200); lua_gc(L, LUA_GCSETPAUSE, ctx->gc_pause);
-    ctx->gc_stepmul = lua_gc(L, LUA_GCSETSTEPMUL, 200); lua_gc(L, LUA_GCSETSTEPMUL, ctx->gc_stepmul);
-    lua_getglobal(L, "cjson");
-    if (lua_type(L, -1) != LUA_TTABLE) { lua_pop(L, 1); return; }
-    int module = lua_gettop(L);
-    lua_newtable(L);
-    int saved = lua_gettop(L);
-    lua_pushvalue(L, module); lua_rawseti(L, saved, 1);
-    if (!ctx->options.isolate) {
-        for (int i = 0; es_cjson_settings[i]; i++) {
-            int top = lua_gettop(L);
-            lua_getfield(L, module, es_cjson_settings[i]);
-            lua_call(L, 0, LUA_MULTRET);
-            int count = lua_gettop(L) - top;
-            lua_createtable(L, count, 1);
-            lua_insert(L, top + 1);
-            for (int j = count; j >= 1; j--) lua_rawseti(L, top + 1, j);
-            lua_pushliteral(L, "n"); lua_pushinteger(L, count); lua_rawset(L, top + 1);
-            lua_rawseti(L, saved, i + 2);
-        }
-    }
-    ctx->cjson_reference = luaL_ref(L, LUA_REGISTRYINDEX);
-    lua_pop(L, 1);
-}
-static void es_isolate(lua_State *L) {
-    es_context *ctx = es_context_of(L);
-    if (ctx->globals_reference) { lua_rawgeti(L, LUA_REGISTRYINDEX, ctx->globals_reference); lua_replace(L, LUA_GLOBALSINDEX); }
-    if (ctx->gc_pause) lua_gc(L, LUA_GCSETPAUSE, ctx->gc_pause);
-    if (ctx->gc_stepmul) lua_gc(L, LUA_GCSETSTEPMUL, ctx->gc_stepmul);
-    if (!ctx->cjson_reference) return;
-    int base = lua_gettop(L);
-    lua_rawgeti(L, LUA_REGISTRYINDEX, ctx->cjson_reference);
-    lua_rawgeti(L, -1, 1);
-    lua_getfield(L, -1, es_cjson_settings[0]);
-    if (!lua_getupvalue(L, -1, 1) || !lua_getupvalue(L, -1, 1) || lua_type(L, -1) != LUA_TUSERDATA)
-        luaL_error(L, "CJSON configuration unavailable");
-    es_cjson_reset(lua_touserdata(L, -1));
-    lua_settop(L, base);
-}
 typedef struct es_registered {
     eslua_function_info info;
     int reference;
@@ -688,7 +638,6 @@ static void es_setup(lua_State *L) {
     lua_pushinteger(L,2);lua_setfield(L,-2,"REPL_SLAVE");
     lua_setglobal(L, "redis");
     es_install_libraries(L);
-    es_isolation_snapshot(L);
     lua_newtable(L); es_function(L, "clock", es_os_clock); lua_setglobal(L, "os");
     if (ctx->numkeys > INT_MAX || ctx->argc > INT_MAX) es_fail(L, ESLUA_ARGUMENT, "too many script arguments");
     lua_createtable(L, (int)ctx->numkeys, 0);
@@ -765,7 +714,6 @@ static int es_run(lua_State *L) {
     es_context *ctx = es_context_of(L);
     if (!ctx->compile_only && !ctx->library) es_debug_begin(L);
     if (ctx->calling) {
-        if (ctx->options.isolate) es_isolate(L);
         lua_rawgeti(L, LUA_REGISTRYINDEX, ctx->library->functions[ctx->function_index].reference);
         lua_createtable(L, (int)ctx->numkeys, 0);
         for (size_t i = 0; i < ctx->numkeys; i++) { lua_pushlstring(L, (const char *)ctx->keys[i].data, ctx->keys[i].len); lua_rawseti(L, -2, (int)i + 1); }
@@ -789,7 +737,6 @@ static int es_run(lua_State *L) {
         lua_setfield(L, globals, "ARGV");
         lua_enablereadonlytable(L, globals, 1); lua_pop(L, 1);
     }
-    if (ctx->options.isolate && !ctx->compile_only && !ctx->loading) es_isolate(L);
     es_check_abort(L);
     if (ctx->digest.len) {
         es_load_cached(L, ctx);
@@ -965,14 +912,7 @@ static eslua_result es_library_invoke(eslua_library *library) {
     ctx->debug = NULL;
     es_module_bind(ctx->L);
     lua_settop(ctx->L, 0);
-    uint64_t idle_scope = ctx->options.isolate ? UINT64_MAX : 1;
-    uint64_t active_scope = idle_scope;
-    if (ctx->options.isolate && !ctx->compile_only && !ctx->loading &&
-        ctx->options.finalizer_scope < UINT64_MAX - 2)
-        active_scope = ctx->options.finalizer_scope + 2;
-    G(ctx->L)->finalizer_scope = active_scope;
     int status = lua_cpcall(ctx->L, es_protected, ctx);
-    G(ctx->L)->finalizer_scope = idle_scope;
     lua_sethook(ctx->L, NULL, 0, 0);
     if (status || ctx->sticky) {
         result.status = ctx->sticky ? ctx->sticky : (status == LUA_ERRMEM ? ESLUA_MEMORY : ESLUA_ERROR);
@@ -1119,14 +1059,6 @@ void eslua_library_free(eslua_library *library) {
 eslua_stats eslua_library_stats(eslua_library *library) { return library ? es_library_context(library)->stats : (eslua_stats){0}; }
 
 static _Thread_local eslua_library *es_eval_engine;
-
-void eslua_enable_access(void) {
-    if (es_eval_engine && es_eval_engine->context.L)
-        G(es_eval_engine->context.L)->finalizer_scope = UINT64_MAX;
-    for (eslua_library *engine = es_functions_engines; engine; engine = engine->engine_next) {
-        if (engine->context.L) G(engine->context.L)->finalizer_scope = UINT64_MAX;
-    }
-}
 
 eslua_stats eslua_eval_stats(void) { return es_eval_engine ? es_eval_engine->context.stats : (eslua_stats){0}; }
 eslua_stats eslua_eval_active_stats(void) {

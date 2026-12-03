@@ -546,8 +546,7 @@ def load_yaml(text):
     return Reader(text).parse()
 
 
-SPEC_TOOLS = ("memtier_benchmark", "redis-benchmark")
-CLIENT_TOOLS = SPEC_TOOLS + ("paced",)
+CLIENT_TOOLS = ("memtier_benchmark", "redis-benchmark")
 CONTAINER_COMMANDS = {
     "acl", "client", "cluster", "command", "config", "debug", "function", "latency", "memory",
     "module", "object", "pubsub", "script", "slowlog", "xgroup", "xinfo",
@@ -747,10 +746,10 @@ def assess(doc, implemented, reference=None):
     if not clients:
         reasons.append("declares no clientconfig")
     for c in clients:
-        if c.get("tool") not in SPEC_TOOLS:
+        if c.get("tool") not in CLIENT_TOOLS:
             reasons.append(f"client tool {c.get('tool')} is not memtier_benchmark or redis-benchmark")
     pre = db.get("preload_tool")
-    if isinstance(pre, dict) and pre.get("tool") not in SPEC_TOOLS:
+    if isinstance(pre, dict) and pre.get("tool") not in CLIENT_TOOLS:
         reasons.append(f"preload tool {pre.get('tool')} is not memtier_benchmark or redis-benchmark")
     for cfg in clients + ([pre] if isinstance(pre, dict) else []):
         try:

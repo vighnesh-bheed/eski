@@ -132,17 +132,6 @@ def timed_argv(design, workload, seconds):
                                                      '--test-time=%d' % seconds]
 
 
-def paced_argv(design, workload, seconds, rates, seed=1):
-    dataset, client = design['dataset'], design['client']
-    if workload['type'] == 'string':
-        shape = ['--ratio', workload['ratio']]
-    else:
-        shape = ['--command', workload['command']]
-    return ['--key-prefix', dataset['key_prefix'], '--key-minimum', '1', '--key-maximum', str(dataset['keys']), '--data-size', str(workload['data_size']),
-            *shape, '--threads', str(client['threads']), '--connections', str(client['connections_per_thread']), '--pipeline', str(workload['pipeline']),
-            '--seconds', str(seconds), '--rates', ','.join('%d' % rate for rate in rates), '--seed', str(seed)]
-
-
 def checks(design, workload):
     dataset = design['dataset']
     replies = [dict(argv=['DBSIZE'], equals=dataset['keys'])]

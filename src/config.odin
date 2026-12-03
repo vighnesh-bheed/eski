@@ -635,7 +635,7 @@ config_cmd_set :: proc(c: ^Conn, argv: [][]u8) {
 			invalid = true
 			continue
 		}
-		if pst.loading && .Deny_Loading in cf.flags && !(aof.loading && c == aof.fake && labels_on && aof_scheme_setting(name)) {
+		if pst.loading && .Deny_Loading in cf.flags {
 			deny_loading = true
 			invalid = true
 			continue
@@ -667,19 +667,12 @@ config_cmd_set :: proc(c: ^Conn, argv: [][]u8) {
 		}
 		return
 	}
-	label_scheme_checkpoint()
-	defer label_scheme_abandon()
-	scheme_was_on := labels_on
 	for i in 0 ..< n {
 		old_values[i] = clone_string_temp(config_value_string(set_cfgs[i]))
 	}
-	scheme_changed := make([dynamic]^Config, context.temp_allocator)
 	for i in 0 ..< n {
 		cf := set_cfgs[i]
 		changed, e := config_set_value(cf, argv[3 + i * 2])
-		if changed && e == "" && aof_scheme_setting(transmute([]u8)cf.name) {
-			append(&scheme_changed, cf)
-		}
 		if e != "" {
 			msg := clone_string_temp(e)
 			config_restore(set_cfgs[:i + 1], old_values[:i + 1])
@@ -701,16 +694,6 @@ config_cmd_set :: proc(c: ^Conn, argv: [][]u8) {
 		}
 	}
 	for a, k in applies {
-		if a == label_scheme_apply && k < len(applies) - 1 {
-			owner := apply_owner[k]
-			ordered_remove(&applies, k)
-			ordered_remove(&apply_owner, k)
-			append(&applies, label_scheme_apply)
-			append(&apply_owner, owner)
-			break
-		}
-	}
-	for a, k in applies {
 		if e := a(); e != "" {
 			msg := clone_string_temp(e)
 			plog(LOG_WARNING, "Failed applying new configuration. Possibly related to new ", set_names[apply_owner[k]], " setting. Restoring previous settings.")
@@ -724,12 +707,6 @@ config_cmd_set :: proc(c: ^Conn, argv: [][]u8) {
 			return
 		}
 	}
-	if scheme_was_on {
-		for cf in scheme_changed {
-			aof_scheme_changed(c, cf.name, config_value_string(cf))
-		}
-	}
-	label_scheme_committed(c)
 	reply_ok(c)
 }
 
@@ -906,7 +883,6 @@ cmd_config :: proc(c: ^Conn, argv: [][]u8) {
 }
 
 config_init :: proc() {
-	access_init()
 	config_table_init()
 	for &cf in configs {
 		switch cf.type {
@@ -1654,9 +1630,6 @@ config_rewrite_string_line :: proc(rs: ^Rewrite_State, name: string, value: stri
 }
 
 config_dir_set :: proc(args: [][]u8) -> (bool, string) {
-	if aof.started && change_log_dir != "" {
-		return false, CHANGE_LOG_DIRECTORY
-	}
 	if len(args) != 1 {
 		return false, "wrong number of arguments"
 	}
@@ -2112,12 +2085,6 @@ config_appendonly_set :: proc(args: [][]u8) -> (bool, string) {
 	}
 	if v == config_appendonly_value() {
 		return false, ""
-	}
-	if aof.started && !v && change_log_dir != "" {
-		return false, CHANGE_LOG_APPENDONLY
-	}
-	if e := label_persistence_refusal(v); e != "" {
-		return false, e
 	}
 	aof.wanted = v
 	return true, ""
@@ -2717,11 +2684,6 @@ clients_timeout_cron :: proc() {
 }
 
 config_startup :: proc() {
-	if debug_hash_seed != 0 && cfg.enable_debug_command == 0 {
-		config_fatal(0, "", "debug-hash-seed is a test setting and needs enable-debug-command set to yes or local")
-	}
-	label_scheme_startup()
-	change_log_config_startup()
 	process_title_init()
 	if cfg.logfile != "" {
 		buf: [4096]u8
@@ -2731,7 +2693,6 @@ config_startup :: proc() {
 		}
 		log_fd = fd
 	}
-	seal_load_keys()
 	supervised := runtime_supervised_requested()
 	if cfg.daemonize && !supervised {
 		daemonize()

@@ -11,15 +11,12 @@ sys.path.insert(0, str(ROOT / 'test/threading'))
 from support import Server, ServerError, encode, info, wait_for
 
 BINARY = ROOT / 'bin/eski'
-KEYSPACE_THREADS = 0
-COMPUTE_THREADS = 0
 
 
 class AofManifest(unittest.TestCase):
     def server(self, enabled=True):
-        server = Server(BINARY, workers=COMPUTE_THREADS, arguments=('--appendonly', 'yes' if enabled else 'no',
-                        '--appendfsync', 'always', '--auto-aof-rewrite-percentage', '0') + (
-                        ('--keyspace-threads', str(KEYSPACE_THREADS)) if KEYSPACE_THREADS else ()))
+        server = Server(BINARY, workers=0, arguments=('--appendonly', 'yes' if enabled else 'no',
+                        '--appendfsync', 'always', '--auto-aof-rewrite-percentage', '0'))
         self.addCleanup(server.close)
         return server
 
@@ -174,14 +171,11 @@ class AofManifest(unittest.TestCase):
 
 
 def main():
-    global BINARY, KEYSPACE_THREADS, COMPUTE_THREADS
+    global BINARY
     parser = argparse.ArgumentParser(description='Owned multipart AOF manifest, retirement and retry correctness regressions.')
     parser.add_argument('--server', type=Path, default=BINARY)
-    parser.add_argument('--keyspace-threads', type=int, default=0)
-    parser.add_argument('--compute-threads', type=int, default=0)
     args = parser.parse_args()
     BINARY = args.server.resolve()
-    KEYSPACE_THREADS, COMPUTE_THREADS = args.keyspace_threads, args.compute_threads
     if not BINARY.is_file():
         parser.error('existing server binary required')
     signal.alarm(90)

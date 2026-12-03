@@ -6,7 +6,6 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest import mock
 from contextlib import redirect_stdout
 
 
@@ -101,57 +100,6 @@ class Parsing(unittest.TestCase):
     def test_a_key_count_below_one_is_refused_before_any_work(self):
         with self.assertRaisesRegex(SystemExit, '--keys must be at least 1'):
             ab.main(['--a', 'x', '--b', 'y', '--label', 'l', '--out', '/nonexistent', '--keys', '0'])
-
-
-class PacedFloor(unittest.TestCase):
-    def test_every_fixed_rate_workload_gets_the_paced_form_of_its_memtier_settings(self):
-        for key, (extra, target) in ab.WORKLOADS.items():
-            if target is None:
-                continue
-            argv = ab.paced_argv(extra, 5000, 20, '10,11', 3)
-            option = lambda name: argv[argv.index(name) + 1]
-            memtier = dict(arg.partition('=')[::2] for arg in ab.common(5000) + extra)
-            self.assertEqual(int(option('--rates')) * int(option('--threads')) * int(option('--connections')), target, key)
-            self.assertEqual((option('--threads'), option('--connections')), (memtier['--threads'], memtier['--clients']), key)
-            self.assertEqual((option('--pipeline'), option('--key-prefix'), option('--key-maximum'), option('--data-size')),
-                             (memtier['--pipeline'], 'testbed:', '5000', '64'), key)
-            self.assertEqual((option('--seconds'), option('--repetition'), option('--cpus'), option('--late-share')), ('20', '3', '10,11', '0.001'), key)
-            if '--command' in memtier:
-                self.assertEqual(option('--command'), memtier['--command'])
-                self.assertNotIn('--ratio', argv)
-            else:
-                self.assertEqual(option('--ratio'), memtier['--ratio'])
-
-    def test_only_the_fixed_rate_workloads_move_to_the_paced_client(self):
-        started = []
-        args = ab.parser().parse_args(['--a', 'x', '--b', 'y', '--label', 'l', '--out', 'o', '--keys', '7'])
-        with mock.patch.object(ab, 'paced_start', lambda *a, **k: started.append(('paced', a[1], a[4])) or 'p'), \
-                mock.patch.object(ab, 'memtier_start', lambda *a, **k: started.append(('memtier', a[1], a[4])) or 'm'), \
-                mock.patch.object(ab, 'PACED', '/w/paced'):
-            self.assertEqual(ab.client_start(args, Path('d'), 'get64-p1-r3k', 1, '10,11', 'get64-p1-r3k', 20, rnd=2), 'p')
-            self.assertEqual(ab.client_start(args, Path('d'), 'get64-p16-max', 1, '10,11', 'get64-p16-max', 20, rnd=2), 'm')
-        with mock.patch.object(ab, 'memtier_start', lambda *a, **k: started.append(('memtier', a[1], a[4])) or 'm'):
-            self.assertEqual(ab.client_start(args, Path('d'), 'get64-p1-r3k', 1, '10,11', 'get64-p1-r3k', 20), 'm')
-        self.assertEqual([item[0] for item in started], ['paced', 'memtier', 'memtier'])
-        self.assertIn('--rate-limiting=3000', started[2][2])
-        self.assertIn('--repetition', started[0][2])
-
-    def test_a_paced_run_that_lost_its_schedule_is_flagged(self):
-        data = {'ALL STATS': {'Totals': {'Ops/sec': 96000.0, 'Percentile Latencies': {'p50.00': 0.02, 'p99.00': 0.05, 'p99.90': 0.1}}},
-                'PACED': {'phases': [dict(valid=False, invalid_reasons=['client_behind_schedule'], lateness_us={'p99': 300.0}, client_cpu_cores=0.4)]}}
-        found = ab.client_result(data)
-        self.assertEqual((found['ops'], found['p99'], found['client'], found['valid']), (96000.0, 0.05, 'paced', False))
-        value = row(1, 'A', 1000.0)
-        value['memtier'] = found
-        self.assertIn('paced_client_invalid', ab.flags(value, ab.LIMITS['concurrent']))
-        value['memtier'] = dict(found, valid=True)
-        self.assertNotIn('paced_client_invalid', ab.flags(value, ab.LIMITS['concurrent']))
-        self.assertNotIn('client', ab.client_result({'ALL STATS': data['ALL STATS']}))
-
-    def test_the_native_client_cpu_comes_from_its_process_times(self):
-        self.assertEqual(ab.process_usec('12 (paced client) S 1 2 3 4 5 6 7 8 9 10 250 50 0 0', 100), 3000000)
-        self.assertIsNone(ab.process_usec('', 100))
-        self.assertIsNone(ab.process_usec('12 (x) S 1', 100))
 
 
 class Throttle(unittest.TestCase):

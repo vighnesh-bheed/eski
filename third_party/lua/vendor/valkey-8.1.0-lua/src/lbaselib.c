@@ -20,7 +20,6 @@
 
 #include "lauxlib.h"
 #include "lualib.h"
-#include "lstate.h"
 
 
 
@@ -428,7 +427,6 @@ static int luaB_tostring (lua_State *L) {
 static int luaB_newproxy (lua_State *L) {
   lua_settop(L, 1);
   lua_newuserdata(L, 0);  /* create proxy */
-  uvalue(L->top-1)->proxy_scope = G(L)->finalizer_scope;
   if (lua_toboolean(L, 1) == 0)
     return 1;  /* no metatable */
   else if (lua_isboolean(L, 1)) {

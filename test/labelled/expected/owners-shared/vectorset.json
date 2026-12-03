@@ -1,6 +1,0 @@
-{
- "runner": "vectorset",
- "mode": "owners-shared",
- "description": "Tests of the vector set unit that pass labels-off and do not pass in owners-shared mode.",
- "categories": []
-}

@@ -1,8 +1,8 @@
 # Command inventory
 
-Generated from a temporary instance of the built executable using `COMMAND DOCS`, `COMMAND LIST` and `COMMAND COUNT`. The inventory contains 296 top-level commands and 420 names including subcommands. Metadata describes the protocol surface; the [command-group pages](README.md) and [conformance record](conformance.md) define implemented behavior and remaining gaps. Lua scripts, Function libraries and debugging have the scope documented in [scripting](scripting.md). Replication and clustering remain outside the node scope. Usage, compatible clients and execution limits are documented in the [search guide](search.md) and the [JSON guide](json.md).
+Generated from a temporary instance of the built executable using `COMMAND DOCS`, `COMMAND LIST` and `COMMAND COUNT`. The inventory contains 237 top-level commands and 333 names including subcommands. Metadata describes the protocol surface; the [command-group pages](README.md) and [conformance record](conformance.md) define implemented behavior and remaining gaps. Lua scripts, Function libraries and debugging have the scope documented in [scripting](scripting.md). Replication and clustering remain outside the node scope.
 
-Regenerate with `python3 -I test/readme_tables.py`; verify with `python3 -I test/readme_tables.py --check`. Use `--server HOST:PORT` to inspect an existing instance without starting one. The canonical command-metadata SHA256 is `197d6e92239b2638d5bc30d5d1b98f681b6af556241c4290b00e5e8163eed06e`.
+Regenerate with `python3 -I test/readme_tables.py`; verify with `python3 -I test/readme_tables.py --check`. Use `--server HOST:PORT` to inspect an existing instance without starting one. The canonical command-metadata SHA256 is `59394b4b9174331baa6663ff0177594986147848923e37b9a4f14b9f368638b3`.
 
 ## Bitmap
 
@@ -40,22 +40,8 @@ Regenerate with `python3 -I test/readme_tables.py`; verify with `python3 -I test
 | `CLIENT TRACKINGINFO` | — | Returns information about server-assisted client-side caching for the connection. |
 | `CLIENT UNBLOCK` | `<client-id> [(TIMEOUT \| ERROR)]` | Unblocks a client blocked by a blocking command from a different connection. |
 | `CLIENT UNPAUSE` | — | Resumes processing commands from paused clients. |
-| `CONTEXT` | — | A container for commands that manage label contexts. |
-| `CONTEXT CREATE` | `[LEVEL <marking>] [TRUST <trust>]` | Creates a context with a fixed label, bound to the current login, and returns its handle. |
-| `CONTEXT DROP` | `<handle>` | Ends a context. |
-| `CONTEXT HELP` | — | Returns helpful text about the different subcommands. |
-| `CONTEXT INFO` | `<handle>` | Returns the marking and trust of a context. |
 | `ECHO` | `<message>` | Returns the given string. |
 | `HELLO` | `[<protover> [AUTH <username> <password>] [SETNAME <clientname>]]` | Handshakes with the server. |
-| `LABEL` | — | A container for commands that set the label a command runs at. |
-| `LABEL AS` | `(<marking> [TRUST <trust>] [CONTEXT <handle>] \| CONTEXT <handle> \| TOKEN <token>) <command> [<arg> ...]` | Runs one command at a label given by a marking, a context or a signed label token. |
-| `LABEL COPIES` | `[<key>]` | Lists the names held at more than one label, or every copy of one key. |
-| `LABEL DECLASSIFY` | `<key> <marking> [TRUST <trust>] [ELEMENT <element>]` | Moves the copy at the command's label, or one of its vector set elements, to a label the command's label dominates. |
-| `LABEL HELP` | — | Returns helpful text about the different subcommands. |
-| `LABEL OF` | `<key> [<element>]` | Returns the label of the copy that a read of the key, or of one vector set element, resolves to. |
-| `LABEL QUOTA` | `<marking> [TRUST <trust>] [LIMIT <bytes>]` | Returns or sets the memory quota of a label. |
-| `LABEL SESSION` | `<marking> [TRUST <trust>]` | Sets the label of the connection's later commands. |
-| `LABEL WHOAMI` | — | Returns the login, its clearance and the label of the current command. |
 | `PING` | `[<message>]` | Returns the server's liveliness response. |
 | `QUIT` | — | Closes the connection. |
 | `RESET` | — | Resets the connection. |
@@ -182,72 +168,6 @@ Regenerate with `python3 -I test/readme_tables.py`; verify with `python3 -I test
 | `RPUSH` | `<key> <element> ...` | Appends one or more elements to a list. Creates the key if it doesn't exist. |
 | `RPUSHX` | `<key> <element> ...` | Appends an element to a list only when the list exists. |
 
-## Module
-
-| Command | Arguments | Metadata summary |
-| --- | --- | --- |
-| `FT._LIST` | `[WITHCLUSTERSTATE]` | Lists the names of all indexes |
-| `FT.AGGREGATE` | `<index> <query> [ADDSCORES] [LOAD <fields>] [<pipeline-step> ...]` | Runs a query and transforms its results through an aggregation pipeline |
-| `FT.ALIASADD` | `<alias> <index>` | Adds an alias to an index |
-| `FT.ALIASDEL` | `<alias>` | Removes an alias |
-| `FT.ALIASUPDATE` | `<alias> <index>` | Changes the index an alias resolves to |
-| `FT.ALTER` | `<index> [SKIPINITIALSCAN] SCHEMA ADD <field> ...` | Adds fields to an index schema |
-| `FT.CONFIG` | — | Gets and sets search configuration options |
-| `FT.CONFIG GET` | `<option>` | Reads search configuration values |
-| `FT.CONFIG HELP` | `<option>` | Describes search configuration options |
-| `FT.CONFIG SET` | `<option> <value>` | Changes a search configuration option |
-| `FT.CREATE` | `<index> [ON (HASH \| JSON)] [INDEXALL (ENABLE \| DISABLE)] [PREFIX <count> <prefix> ...] [FILTER <filter>] [LANGUAGE <default_lang>] [LANGUAGE_FIELD <lang_attribute>] [SCORE <default_score>] [SCORE_FIELD <score_attribute>] [PAYLOAD_FIELD <payload_attribute>] [MAXTEXTFIELDS] [TEMPORARY <seconds>] [NOOFFSETS] [NOHL] [NOFIELDS] [NOFREQS] [STOPWORDS <count> [<stopword> ...]] [SKIPINITIALSCAN] SCHEMA <field_name> [AS <alias>] (TEXT \| TAG \| NUMERIC \| GEO \| GEOSHAPE \| VECTOR) [WITHSUFFIXTRIE] [INDEXEMPTY] [INDEXMISSING] [SORTABLE [UNF]] [NOINDEX] ...` | Creates a search index over hashes or JSON documents |
-| `FT.CURSOR` | — | Reads or releases search result cursors |
-| `FT.CURSOR DEL` | `<index> <cursor>` | Releases a search result cursor |
-| `FT.CURSOR GC` | `<index> <cursor>` | Releases expired search result cursors |
-| `FT.CURSOR READ` | `<index> <cursor> [COUNT <read-size>]` | Reads the next page from a search result cursor |
-| `FT.DROPINDEX` | `<index> [(DD)]` | Removes an index, and with DD the documents it covers |
-| `FT.EXPLAIN` | `<index> <query> [DIALECT <dialect>]` | Returns the execution plan for a search query |
-| `FT.EXPLAINCLI` | `<index> <query> [DIALECT <dialect>]` | Returns the lines of a search query plan |
-| `FT.HYBRID` | `<index> SEARCH <query> [<text-option> ...] VSIM <vector-field> <vector-parameter> [<option> ...]` | Combines text and vector matches using reciprocal rank fusion or a linear combination |
-| `FT.INFO` | `<index>` | Reports the definition, counters and memory figures of an index |
-| `FT.PROFILE` | `<index> <operation> [LIMITED] QUERY <argument> ...` | Runs a search query and reports iterator and result processor statistics |
-| `FT.SEARCH` | `<index> <query> [NOCONTENT] [VERBATIM] [NOSTOPWORDS] [WITHSCORES] [WITHPAYLOADS] [WITHSORTKEYS] [FILTER <numeric_field> <min> <max> ...] [GEOFILTER <geo_field> <lon> <lat> <radius> (M \| KM \| MI \| FT) ...] [INKEYS <count> <key> ...] [INFIELDS <count> <field> ...] [RETURN <count> <identifier> [AS <property>] ...] [SUMMARIZE [FIELDS <count> <field> ...] [FRAGS <num>] [LEN <fragsize>] [SEPARATOR <separator>]] [HIGHLIGHT [FIELDS <count> <field> ...] [TAGS <open> <close>]] [SLOP <slop>] [TIMEOUT <timeout>] [INORDER] [LANGUAGE <language>] [EXPANDER <expander>] [SCORER <scorer>] [EXPLAINSCORE] [PAYLOAD <payload>] [SORTBY <sortby> [(ASC \| DESC)]] [LIMIT <offset> <num>] [PARAMS <nargs> <name> <value> ...] [DIALECT <dialect>]` | Runs a query against an index and returns the matching keys, with or without their fields |
-| `FT.TAGVALS` | `<index> <field>` | Returns the distinct indexed values of a tag field |
-| `JSON.ARRAPPEND` | `<key> <path> <json> ...` | Append the JSON values into the array at path after the last element in it |
-| `JSON.ARRINDEX` | `<key> <path> <json-value> [<start> [<stop>]]` | Search for the first occurrence of a JSON value in an array |
-| `JSON.ARRINSERT` | `<key> <path> <index> <json> ...` | Insert the json values into the array at path before the index (shifts to the right) |
-| `JSON.ARRLEN` | `<key> [<path>]` | Report the length of the JSON array at path in key |
-| `JSON.ARRPOP` | `<key> [FORMAT (STRINGS \| EXPAND1 \| EXPAND)] [<path> [<index>]]` | Remove and return the element at the specified index in the array at path |
-| `JSON.ARRTRIM` | `<key> <path> <start> <stop>` | Trim an array so that it contains only the specified inclusive range of elements |
-| `JSON.CLEAR` | `<key> [<path>]` | Clear container values (arrays/objects) and set numeric values to 0 |
-| `JSON.DEBUG` | `(MEMORY \| HELP) [<key>] [<path>]` | This is a container command for debugging related tasks |
-| `JSON.DEL` | `<key> [<path>]` | Delete a value |
-| `JSON.FORGET` | `<key> [<path>]` | Delete a value |
-| `JSON.GET` | `<key> [INDENT <indent>] [NEWLINE <newline>] [SPACE <space>] [FORMAT (STRING \| EXPAND1 \| EXPAND)] [<path> ...]` | Get JSON value at path |
-| `JSON.MERGE` | `<key> <path> <json> [FORMAT (STRING \| JSON \| BSON)]` | Merge a given JSON value into matching paths. Consequently, JSON values at matching paths are updated, deleted, or expanded with new children |
-| `JSON.MGET` | `<key> ... <path>` | Return the values at path from multiple key arguments |
-| `JSON.MSET` | `<key> <path> <json> ...` | Set or update one or more JSON values according to the specified key-path-value triplets |
-| `JSON.NUMINCRBY` | `<key> <path> <number>` | Increment the number value stored at path by number |
-| `JSON.NUMMULTBY` | `<key> <path> <number>` | Multiply the number value stored at path by number |
-| `JSON.NUMPOWBY` | `<key> <path> <number>` | Raise the number value stored at path to the power of number |
-| `JSON.OBJKEYS` | `<key> [<path>]` | Return the keys in the object that's referenced by path |
-| `JSON.OBJLEN` | `<key> [<path>]` | Report the number of keys in the JSON object at path in key |
-| `JSON.RESP` | `<key> [<path>]` | Return the JSON in key in Redis serialization protocol specification form |
-| `JSON.SET` | `<key> <path> <json> [(NX \| XX)] [FPHA (BF16 \| FP16 \| FP32 \| FP64)] [FORMAT (STRING \| JSON \| BSON)]` | Set the JSON value at path in key |
-| `JSON.STRAPPEND` | `<key> [<path>] <json-string>` | Append the json-string values to the string at path |
-| `JSON.STRLEN` | `<key> [<path>]` | Report the length of the JSON String at path in key |
-| `JSON.TOGGLE` | `<key> <path>` | Toggle the boolean value stored at path |
-| `JSON.TYPE` | `<key> [<path>]` | Report the type of JSON value at path |
-| `VADD` | `<key> [REDUCE <dim>] (FP32 \| VALUES) <vector> <element> [CAS] [(NOQUANT \| BIN \| Q8)] [EF <build-exploration-factor>] [SETATTR <attributes>] [M <numlinks>]` | Stores a vector under an element name, creating the vector set on first use and replacing the vector of an element that is already present. |
-| `VCARD` | `<key>` | Counts the elements stored in a vector set, answering 0 for a missing key. |
-| `VDIM` | `<key>` | Reports how many components each stored vector has, which after a REDUCE projection is the reduced size. |
-| `VEMB` | `<key> <element> [RAW]` | Reads back the stored vector of an element as numbers, or with RAW in the encoded form the set keeps. |
-| `VGETATTR` | `<key> <element>` | Fetches the JSON text attached to an element, or null when the element carries none. |
-| `VINFO` | `<key>` | Describes the quantization, dimensions, element and attribute counts and graph parameters of a vector set. |
-| `VISMEMBER` | `<key> <element>` | Tells whether the named element belongs to the vector set at the key. |
-| `VLINKS` | `<key> <element> [WITHSCORES]` | Lists, for each graph layer the element sits on, the elements it links to, optionally with their similarity scores. |
-| `VRANDMEMBER` | `<key> [<count>]` | Picks an element at random, or with a count that many, all distinct when the count is positive and possibly repeated when it is negative. |
-| `VRANGE` | `<key> <start> <end> [<count>]` | Lists the element names that sort between two bounds, in byte order, up to an optional count. |
-| `VREM` | `<key> <element>` | Takes the named element, its vector and its attribute out of the set, and deletes the key when no element is left. |
-| `VSETATTR` | `<key> <element> <json>` | Replaces the JSON text attached to an existing element, and clears it when given an empty string. |
-| `VSIM` | `<key> (ELE \| FP32 \| VALUES) <vector_or_element> [WITHSCORES] [WITHATTRIBS] [COUNT <count>] [EPSILON <max_distance>] [EF <search-exploration-factor>] [FILTER <expression>] [FILTER-EF <max-filtering-effort>] [TRUTH] [NOTHREAD]` | Searches a vector set for the elements closest to a query vector or to an existing element. |
-
 ## Pubsub
 
 | Command | Arguments | Metadata summary |
@@ -352,19 +272,7 @@ Regenerate with `python3 -I test/readme_tables.py`; verify with `python3 -I test
 | `MEMORY PURGE` | — | Asks the allocator to release memory. |
 | `MEMORY STATS` | — | Returns details about memory usage. |
 | `MEMORY USAGE` | `<key> [SAMPLES <count>]` | Estimates the memory usage of a key. |
-| `MODULE` | — | A container for module commands. |
-| `MODULE HELP` | — | Returns helpful text about the different subcommands. |
-| `MODULE LIST` | — | Returns all loaded modules. |
-| `MODULE LOAD` | `<path> [<arg> ...]` | Loads a module. |
-| `MODULE LOADEX` | `<path> [CONFIG <name> <value> ...] [ARGS <args> ...]` | Loads a module using extended parameters. |
-| `MODULE UNLOAD` | `<name>` | Unloads a module. |
 | `MONITOR` | — | Listens for all requests received by the server in real-time. |
-| `OWNERS` | — | A container for commands that manage the owners of private data. |
-| `OWNERS FORGET` | `<id>` | Removes every key, element, context, cached token and slow log entry of an owner, closes its connections and drops its id. |
-| `OWNERS HELP` | — | Returns helpful text about the different subcommands. |
-| `OWNERS INFO` | `<id>` | Returns the keys, elements, bytes, partitions, labels and quota of an owner. |
-| `OWNERS LIST` | `<cursor> [COUNT <count>]` | Iterates over the ids of the owners holding data. |
-| `OWNERS QUOTA` | `<id> [LIMIT <bytes>]` | Returns or sets the memory quota of an owner. |
 | `SAVE` | — | Synchronously saves the database(s) to disk. |
 | `SHUTDOWN` | `[(NOSAVE \| SAVE)] [NOW] [FORCE] [ABORT]` | Synchronously saves the database(s) to disk and shuts down the server. |
 | `SLOWLOG` | — | A container for slow log commands. |

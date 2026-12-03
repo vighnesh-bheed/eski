@@ -18,7 +18,6 @@ from support import Client, Push, Server, ServerError, info, wait_for
 BINARY = ROOT / 'bin/eski'
 REFERENCE_PORT = None
 KEYSPACE_THREADS = 0
-COMPUTE_THREADS = 0
 NODENAME_ERROR = ("ERR CONFIG SET failed (possibly related to argument 'cluster-announce-human-nodename') - "
                   "Announced human node name contained invalid character")
 MANY_SCRIPTS = (" * Many scripts: There seem to be many cached scripts in this instance (more than 1000). This may be "
@@ -55,7 +54,7 @@ def link_local_address():
 class ServerParity(unittest.TestCase):
     def setUp(self):
         if REFERENCE_PORT is None:
-            self.server = Server(BINARY, workers=COMPUTE_THREADS, arguments=('--keyspace-threads', str(KEYSPACE_THREADS)))
+            self.server = Server(BINARY, workers=0, arguments=('--keyspace-threads', str(KEYSPACE_THREADS)))
             self.addCleanup(self.server.close)
             self.server.start()
             self.port = self.server.port
@@ -148,30 +147,6 @@ class ServerParity(unittest.TestCase):
         self.assertIsNone(self.client.call('RANDOMKEY'))
         self.assertEqual(self.client.call('DBSIZE'), 0)
 
-    def test_debug_sleep_inside_exec_keeps_the_transaction_time(self):
-        c = self.client
-        c.call('DEL', 'k')
-        self.assertEqual(c.call('MULTI'), 'OK')
-        for command in (('SET', 'k', 'v', 'PX', 100), ('DEBUG', 'SLEEP', '0.3'), ('GET', 'k'), ('SET', 'k', 'w', 'NX'), ('PTTL', 'k')):
-            self.assertEqual(c.call(*command), 'QUEUED')
-        self.assertEqual(c.call('EXEC'), ['OK', 'OK', b'v', None, 100])
-
-    def test_blocked_pop_after_a_sleeping_exec_sees_the_key_expired(self):
-        c = self.client
-        c.call('DEBUG', 'SET-ACTIVE-EXPIRE', 0)
-        for pop, push in ((('BZPOPMIN', 'z', 0), ('ZADD', 'z', 1, 'one')), (('BLPOP', 'z', 0), ('RPUSH', 'z', 'a'))):
-            waiter = self.connection()
-            waiter_id = waiter.call('CLIENT', 'ID')
-            waiter.send(*pop)
-            wait_for(lambda: info(c, 'clients')['blocked_clients'] == '1', label='one blocked client')
-            self.assertEqual(c.call('MULTI'), 'OK')
-            for command in (push, ('PEXPIRE', 'z', 100), ('DEBUG', 'SLEEP', '0.2')):
-                self.assertEqual(c.call(*command), 'QUEUED')
-            self.assertEqual(c.call('EXEC'), [1, 1, 'OK'])
-            self.assertEqual(c.call('CLIENT', 'UNBLOCK', waiter_id), 1)
-            self.assertIsNone(waiter.reply())
-            self.assertEqual(c.call('EXISTS', 'z'), 0)
-
     def test_randomkey_while_expiry_is_paused(self):
         pauser = self.connection()
         self.client.call('DEBUG', 'SET-ACTIVE-EXPIRE', 0)
@@ -212,9 +187,6 @@ class ServerParity(unittest.TestCase):
         self.client.call('CONFIG', 'SET', 'maxmemory-policy', 'allkeys-lfu')
         self.client.call('CONFIG', 'SET', 'lfu-log-factor', 0)
         self.addCleanup(self.client.call, 'CONFIG', 'SET', 'lfu-log-factor', 10)
-        decay = self.client.call('CONFIG', 'GET', 'lfu-decay-time')[1]
-        self.assertEqual(self.client.call('CONFIG', 'SET', 'lfu-decay-time', 0), 'OK')
-        self.addCleanup(self.client.call, 'CONFIG', 'SET', 'lfu-decay-time', decay)
         self.client.call('SET', 'k', 'v')
         self.assertEqual(self.client.call('OBJECT', 'FREQ', 'k'), 5)
         self.client.call('CONFIG', 'SET', 'rdb-key-save-delay', 1000000)
@@ -318,97 +290,6 @@ class ServerParity(unittest.TestCase):
         self.client.call('SCRIPT', 'LOAD', 'return 1000')
         report = self.client.call('MEMORY', 'DOCTOR').decode()
         self.assertIn(MANY_SCRIPTS + "I'm here to keep you safe, Sam. I want to help you.\n", report)
-
-    def figures_of(self, reply):
-        return {(reply[i].decode() if isinstance(reply[i], bytes) else str(reply[i])): reply[i + 1] for i in range(0, len(reply) - 1, 2)}
-
-    def test_memory_usage_counts_the_slot_the_stored_key_and_the_value(self):
-        self.owned()
-        self.client.call('SET', 'k6abcd', '1')
-        self.client.call('SET', 'k:000000001', 'v' * 32)
-        self.client.call('SET', 'k:000000002', 'v' * 32, 'EX', 100000)
-        self.assertEqual(self.client.call('MEMORY', 'USAGE', 'k6abcd'), 19)
-        self.assertEqual(self.client.call('MEMORY', 'USAGE', 'k:000000001'), 19 + 16 + 32)
-        self.assertEqual(self.client.call('MEMORY', 'USAGE', 'k:000000002'), 19 + 24 + 32)
-
-    def test_used_memory_counts_the_allocator_blocks_of_heap_keys_and_values(self):
-        self.owned()
-        self.client.call('SET', 'k:000000000', '1')
-
-        def counted():
-            figures = info(self.client, 'memory')
-            return int(figures['used_memory']) - int(figures['mem_clients_normal'])
-
-        for key, value in (('k:000000001', 'v' * 5000), ('k' * 5000, '1')):
-            before = counted()
-            self.client.call('SET', key, value)
-            self.assertEqual(counted() - before, self.client.call('MEMORY', 'USAGE', key) - 19)
-        before = counted()
-        self.client.call('JSON.SET', 'k:000000002', '$', '{"name":"user0000001","tags":["alpha","bravo"],"at":{"zip":"00001"}}')
-        self.assertGreater(counted() - before, self.client.call('MEMORY', 'USAGE', 'k:000000002') - 19)
-
-    def test_keys_bytes_per_key_is_the_net_memory_per_key(self):
-        self.owned()
-        self.client.pipeline([('SET', '%06x' % i, '1') for i in range(2000)])
-        stats = self.figures_of(self.client.call('MEMORY', 'STATS'))
-        self.assertEqual(stats['keys.count'], 2000)
-        self.assertGreater(stats['keys.bytes-per-key'], 0)
-        self.assertEqual(stats['keys.bytes-per-key'], (stats['total.allocated'] - stats['startup.allocated']) // 2000)
-
-    def test_json_debug_memory_reports_the_documents_own_bytes(self):
-        self.owned()
-        table_slot_of_an_inline_key = 19
-        document_header = 40
-        tree_chunk_header = 16
-        user = '{"name":"user0000001","age":19,"tags":["alpha","bravo"],"at":{"zip":"00001"}}'
-
-        def own_bytes(key, fixed_part):
-            whole = self.client.call('JSON.DEBUG', 'MEMORY', key)
-            self.assertEqual(whole, self.client.call('MEMORY', 'USAGE', key) - table_slot_of_an_inline_key - fixed_part)
-            return whole
-
-        self.client.call('JSON.SET', 'doc', '$', user)
-        whole = own_bytes('doc', document_header)
-        self.assertEqual(self.client.call('JSON.DEBUG', 'MEMORY', 'doc', '$'), [whole])
-        part = self.client.call('JSON.DEBUG', 'MEMORY', 'doc', '$.tags')[0]
-        self.assertGreater(part, 0)
-        self.assertLess(part, whole)
-        self.client.call('JSON.SET', 'nested', '$', '{"name":"user0000001","rows":[{"n":1},{"n":2}]}')
-        own_bytes('nested', document_header + tree_chunk_header)
-        self.client.call('JSON.SET', 'edited', '$', user)
-        self.assertEqual(own_bytes('edited', document_header), whole)
-        self.assertEqual(self.client.call('JSON.NUMINCRBY', 'edited', '$.age', 1), b'[20]')
-        self.assertGreater(own_bytes('edited', document_header + tree_chunk_header), whole)
-
-    def test_ft_info_sizes_describe_the_index_bytes(self):
-        self.owned()
-        self.client.pipeline([('HSET', 'd:%d' % i, 'body', ' '.join('w%d' % ((i * 7 + j) % 300) for j in range(30)), 'tag', 't%d' % (i % 5))
-                              for i in range(500)])
-        self.assertEqual(self.client.call('FT.CREATE', 'idx', 'ON', 'HASH', 'PREFIX', 1, 'd:', 'SCHEMA', 'body', 'TEXT', 'tag', 'TAG'), 'OK')
-        figures = wait_for(lambda: (lambda f: f if int(f['num_docs']) == 500 and int(f['indexing']) == 0 else None)(
-            self.figures_of(self.client.call('FT.INFO', 'idx'))), timeout=60, label='index built')
-        sizes = [float(figures[name]) for name in ('inverted_sz_mb', 'offset_vectors_sz_mb', 'doc_table_size_mb', 'key_table_size_mb',
-                                                    'tag_overhead_sz_mb', 'text_overhead_sz_mb', 'vector_index_sz_mb')]
-        self.assertGreater(float(figures['inverted_sz_mb']), 0)
-        self.assertGreater(float(figures['doc_table_size_mb']), 0)
-        self.assertLessEqual(sum(sizes), float(figures['total_index_memory_sz_mb']))
-        self.assertAlmostEqual(float(figures['bytes_per_record_avg']) * int(figures['num_records']),
-                               float(figures['inverted_sz_mb']) * 1024 * 1024, delta=64)
-
-    def test_idle_reply_buffer_is_released_before_the_idle_query_buffer(self):
-        self.owned()
-        probe = self.connection()
-        probe.call('CLIENT', 'SETNAME', 'idle-probe')
-
-        def row():
-            for line in self.client.call('CLIENT', 'LIST').splitlines():
-                fields = fields_of(line)
-                if fields.get('name') == 'idle-probe':
-                    return fields
-            raise AssertionError('the probe connection is not listed')
-
-        released = wait_for(lambda: (lambda f: f if f['qbuf-free'] == '0' else None)(row()), timeout=60, label='idle query buffer released')
-        self.assertEqual((released['rbs'], released['rbp']), ('1024', '0'))
 
     def test_human_nodename_character_set(self):
         rejected = set(range(0, 45)) | set(range(58, 65)) | set(range(91, 95)) | set(range(123, 128))
@@ -566,19 +447,17 @@ class ServerParity(unittest.TestCase):
 
 
 def main():
-    global BINARY, REFERENCE_PORT, KEYSPACE_THREADS, COMPUTE_THREADS
+    global BINARY, REFERENCE_PORT, KEYSPACE_THREADS
     parser = argparse.ArgumentParser(description='Server, connection and key space replies that follow the reference.')
     parser.add_argument('--server', type=Path, default=BINARY)
     parser.add_argument('--reference-port', type=int, help='explicitly isolated localhost reference fixture')
     parser.add_argument('--keyspace-threads', type=int, default=0)
-    parser.add_argument('--compute-threads', type=int, default=0)
     parser.add_argument('--case', default='*')
     parser.add_argument('--timeout', type=int, default=300)
     args = parser.parse_args()
     BINARY = args.server.resolve()
     REFERENCE_PORT = args.reference_port
     KEYSPACE_THREADS = args.keyspace_threads
-    COMPUTE_THREADS = args.compute_threads
     if args.timeout <= 0 or (REFERENCE_PORT is None and not BINARY.is_file()):
         parser.error('existing binary and positive timeout required')
     names = [name for name in unittest.defaultTestLoader.getTestCaseNames(ServerParity)

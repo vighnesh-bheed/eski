@@ -10,7 +10,6 @@ import lt "listtype"
 import rx "rax"
 import st "settype"
 import sm "streamtype"
-import vt "vsettype"
 import zt "zsettype"
 
 LAZYFREE_THRESHOLD :: 64
@@ -116,10 +115,6 @@ object_acct_of :: proc "contextless" (type: Obj_Type, obj: rawptr) -> int {
 		return stream_object_acct(obj)
 	case .Hash:
 		return ht.Hash(obj).acct
-	case .Vectorset:
-		return vset_object_acct(obj)
-	case .Json:
-		return (cast(^Json_Object)obj).bytes
 	}
 	return 0
 }
@@ -176,10 +171,6 @@ lazyfree_effort :: proc(type: Obj_Type, obj: rawptr) -> int {
 			effort += groups * (1 + pel)
 		}
 		return effort
-	case .Vectorset:
-		return max(vset_object_card(obj), 1)
-	case .Json:
-		return json_object_content_memory(cast(^Json_Object)obj) / 8
 	}
 	return 1
 }
@@ -196,11 +187,7 @@ lazyfree_run :: proc "contextless" (job: ^Lazy_Job) {
 			table_release_values(t)
 		}
 		intrinsics.atomic_sub_explicit(&storage_table_bytes, t.size, .Relaxed)
-		if t.warm_at == TABLE_HEAP_WARM {
-			runtime.heap_free(t.region)
-		} else {
-			storage_unmap(t.region, t.size, .Table)
-		}
+		storage_unmap(t.region, t.size, .Table)
 	}
 	if job.slab_base != nil && job.slab_size > 0 {
 		storage_unmap(job.slab_base, job.slab_size, .Slab)
@@ -300,9 +287,6 @@ lazyfree_object :: #force_no_inline proc "contextless" (type: Obj_Type, obj: raw
 		return 0, false
 	}
 	n = object_acct_of(type, obj)
-	if type == .Vectorset {
-		vset_quiesce(cast(vt.Vset)obj)
-	}
 	if type == .Hash {
 		ht.registry_remove(ht.Hash(obj))
 		ht.maintenance_cancel(ht.Hash(obj))

@@ -15,8 +15,6 @@ sys.path.insert(0, str(ROOT / 'test/threading'))
 from support import Client, ServerError, wait_for
 
 BINARY = ROOT / 'bin/eski'
-KEYSPACE_THREADS = 0
-COMPUTE_THREADS = 0
 
 
 def free_port(family=socket.AF_INET):
@@ -48,7 +46,7 @@ class TransportServer:
     def start(self):
         arguments = [str(BINARY), '--bind', '::1' if self.ipv6 else '127.0.0.1',
                      '--port', str(self.port), '--dir', str(self.directory), '--save', '',
-                     '--appendonly', 'no', '--compute-threads', str(COMPUTE_THREADS), '--keyspace-threads', str(KEYSPACE_THREADS),
+                     '--appendonly', 'no', '--compute-threads', '0', '--keyspace-threads', '0',
                      '--enable-debug-command', 'local', '--enable-protected-configs', 'local']
         if self.unix:
             arguments += ['--unixsocket', str(self.socket_path), '--unixsocketperm', '700']
@@ -383,16 +381,13 @@ class Transport(unittest.TestCase):
 
 
 def main():
-    global BINARY, KEYSPACE_THREADS, COMPUTE_THREADS
+    global BINARY
     parser = argparse.ArgumentParser(description='Original owned IPv6, Unix and OpenSSL TLS transport regressions.')
     parser.add_argument('--server', type=Path, default=BINARY)
     parser.add_argument('--timeout', type=int, default=120)
     parser.add_argument('--case', default='*')
-    parser.add_argument('--keyspace-threads', type=int, default=0)
-    parser.add_argument('--compute-threads', type=int, default=0)
     args = parser.parse_args()
     BINARY = args.server.resolve()
-    KEYSPACE_THREADS, COMPUTE_THREADS = args.keyspace_threads, args.compute_threads
     import fnmatch
     names = [name for name in unittest.defaultTestLoader.getTestCaseNames(Transport) if fnmatch.fnmatchcase(name, args.case)]
     if not names or not BINARY.is_file() or args.timeout <= 0:

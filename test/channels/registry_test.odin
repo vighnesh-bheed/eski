@@ -6,18 +6,18 @@ import j "../../src"
 registry_shared_memory :: proc() -> int {
 	n := 0
 	for m in j.ps_maps {
-		for _, e in m { n += size_of(j.Ps_Entry) + cap(e.subs) * size_of(^j.Conn) + len(e.subs) * len(e.name) }
+		for _, e in m { n += size_of(j.Ps_Entry) + len(e.name) + cap(e.subs) * size_of(^j.Conn) }
 	}
 	return n
 }
 
-expect_shared_accounting :: proc(t: ^testing.T, shared_base: int, clients: ..^j.Conn) {
-	held, owned := 0, 0
+expect_shared_accounting :: proc(t: ^testing.T, clients: ..^j.Conn) {
+	shared, owned := 0, 0
 	for c in clients {
-		if c.pubsub != nil { held += c.pubsub.metadata_held }
+		if c.pubsub != nil { shared += c.pubsub.metadata_shared }
 		owned += j.client_metadata_memory(c)
 	}
-	testing.expect_value(t, held + j.client_shared_entries - shared_base, registry_shared_memory())
+	testing.expect_value(t, shared, registry_shared_memory())
 	testing.expect_value(t, j.client_metadata_total, owned)
 }
 
@@ -108,35 +108,32 @@ registry_memory_accounting :: proc(t: ^testing.T) {
 	context.allocator = suite_allocator()
 	session(t)
 	a, c := fake(), fake()
-	base := j.client_shared_entries
 	defer fake_free(a)
 	defer fake_free(c)
 	j.ps_subscribe(a, .Channel, u8s("alpha"))
-	expect_shared_accounting(t, base, a, c)
+	expect_shared_accounting(t, a, c)
 	shared := registry_shared_memory()
 	j.ps_subscribe(a, .Channel, u8s("alpha"))
 	testing.expect_value(t, registry_shared_memory(), shared)
-	expect_shared_accounting(t, base, a, c)
+	expect_shared_accounting(t, a, c)
 	j.ps_subscribe(c, .Channel, u8s("alpha"))
-	expect_shared_accounting(t, base, a, c)
+	expect_shared_accounting(t, a, c)
 	j.ps_subscribe(a, .Pattern, u8s("al*"))
 	j.ps_subscribe(a, .Shard, u8s("alpha"))
 	j.ps_subscribe(c, .Shard, u8s(""))
-	expect_shared_accounting(t, base, a, c)
+	expect_shared_accounting(t, a, c)
 	entry := j.ps_maps[.Channel]["alpha"]
-	holder_cost := size_of(^j.Conn) + len(entry.name)
-	other_before := c.pubsub.metadata_held
-	own_before := a.pubsub.metadata_held
+	channel_cost := size_of(j.Ps_Entry) + len(entry.name) + cap(entry.subs) * size_of(^j.Conn)
+	other_before := c.pubsub.metadata_shared
 	j.ps_unsubscribe(a, .Channel, u8s("alpha"))
-	testing.expect_value(t, c.pubsub.metadata_held, other_before)
-	testing.expect_value(t, a.pubsub.metadata_held, own_before - holder_cost)
-	expect_shared_accounting(t, base, a, c)
+	testing.expect_value(t, c.pubsub.metadata_shared, other_before + channel_cost)
+	expect_shared_accounting(t, a, c)
 	j.ps_unsubscribe(c, .Channel, u8s("alpha"))
-	expect_shared_accounting(t, base, a, c)
+	expect_shared_accounting(t, a, c)
 	testing.expect(t, j.ps_maps[.Channel]["alpha"] == nil, "empty channel entries are forgotten")
 	j.pubsub_reset(a)
 	j.pubsub_reset(c)
-	expect_shared_accounting(t, base, a, c)
+	expect_shared_accounting(t, a, c)
 	testing.expect_value(t, registry_shared_memory(), 0)
 	testing.expect(t, j.client_metadata_total > 0, "retained per-client state remains accounted until close")
 	testing.expect_value(t, len(j.ps_maps[.Shard]), 0)

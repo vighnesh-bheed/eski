@@ -151,7 +151,7 @@ def main():
     parser.add_argument("--host", default="127.0.0.1", help="host of the servers this script starts and probes")
     parser.add_argument("--port", type=int, default=6610, help="port for the reference container; the Eski instance uses the next port")
     parser.add_argument("--file-port", type=int, default=6612, help="base port for the snapshot-file half; two consecutive ports are used")
-    parser.add_argument("--image", default="docker.io/library/redis:7.4.11@sha256:44960b3100c48159a66d28c18b0588c193492e25f7551d60e51dd464fc3eca5b", help="reference server image")
+    parser.add_argument("--image", default="docker.io/library/redis:7", help="reference server image")
     parser.add_argument("--binary", default="bin/eski", help="Eski executable")
     parser.add_argument("--work", default=None, help="scratch directory; a temporary one by default")
     args = parser.parse_args()

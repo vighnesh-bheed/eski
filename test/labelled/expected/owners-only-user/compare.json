@@ -1,6 +1,0 @@
-{
- "runner": "compare",
- "mode": "owners-only-user",
- "description": "Steps of the vector set reply comparison that fail in owners-only-user mode; labels-off has none.",
- "categories": []
-}

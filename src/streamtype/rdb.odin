@@ -254,7 +254,7 @@ walk_done :: #force_inline proc(w: ^Node_Walk) -> bool {
 }
 
 @(private)
-node_check :: proc(node: [^]u8, size: u64) -> bool {
+node_check :: proc(node: [^]u8, size: u64, deep: bool) -> bool {
 	if size < HDR + 1 || size > NODE_SIZE_CEILING + 1024 {
 		return false
 	}
@@ -308,16 +308,19 @@ node_check :: proc(node: [^]u8, size: u64) -> bool {
 		}
 		entries += 1
 	}
+	if !deep {
+		return true
+	}
 	walked := i64(entries)
 	return walked > 0 && deleted <= walked && count == walked - deleted
 }
 
 validate_node :: proc(node: [^]u8, size: u64) -> bool {
-	return node_check(node, size)
+	return node_check(node, size, true)
 }
 
 @(private)
-load_node :: proc(r: ^rdb.Reader, s: Stream) -> (ok: bool, reason: string) {
+load_node :: proc(r: ^rdb.Reader, s: Stream, deep: bool) -> (ok: bool, reason: string) {
 	key, kgood := rdb.get_string(r, 0)
 	if !kgood || !rdb.ok(r) {
 		return false, "Stream node key entry is not the size of a stream ID"
@@ -340,7 +343,7 @@ load_node :: proc(r: ^rdb.Reader, s: Stream) -> (ok: bool, reason: string) {
 	}
 	node := lp_alloc(s, size)
 	intrinsics.mem_copy_non_overlapping(node, raw_data(blob), size)
-	if !node_check(node, u64(size)) {
+	if !node_check(node, u64(size), deep) {
 		lp_release(s, node)
 		return false, "Stream listpack integrity check failed"
 	}
@@ -348,7 +351,6 @@ load_node :: proc(r: ^rdb.Reader, s: Stream) -> (ok: bool, reason: string) {
 		lp_release(s, node)
 		return false, "Listpack re-added with existing key"
 	}
-	content_moved(s, lp.content_block(lp_total(node)))
 	return true, ""
 }
 
@@ -359,7 +361,7 @@ rdb_load :: proc(r: ^rdb.Reader, rdbtype: int, deep: bool) -> Stream {
 		return rdb_fail(r, s, "Stream node count loading failed")
 	}
 	for _ in 0 ..< nodes {
-		good, reason := load_node(r, s)
+		good, reason := load_node(r, s, deep)
 		if !good {
 			return rdb_fail(r, s, reason)
 		}
@@ -454,7 +456,6 @@ rdb_load :: proc(r: ^rdb.Reader, rdbtype: int, deep: bool) -> Stream {
 				group_release(s, pe)
 				return rdb_fail(r, s, "Duplicated global PEL entry loading stream consumer group")
 			}
-			content_moved(s, pending_charge())
 		}
 		consumers: u64
 		if !rdb_len(r, &consumers) {
@@ -506,7 +507,6 @@ rdb_load :: proc(r: ^rdb.Reader, rdbtype: int, deep: bool) -> Stream {
 				if !rx.try_insert(member.owned, idkey[:], pe) {
 					return rdb_fail(r, s, "Duplicated consumer PEL entry loading a stream consumer group")
 				}
-				content_moved(s, STREAM_ID_ALLOWANCE)
 			}
 		}
 		{

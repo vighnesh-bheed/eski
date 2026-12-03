@@ -6,7 +6,6 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import dataset
 import rdbcmp
 import resp
-import saves
 import snapshot
 
 ORDER_FREE = (b"hashtable",)
@@ -68,22 +67,9 @@ def main():
     if proto == "3":
         j.check("HELLO", "3")
         r.check("HELLO", "3")
-    held = []
-    try:
-        for c in (j, r):
-            held.append((c, saves.hold(c)))
-        exact, crossed = compare(j, r, proto)
-    finally:
-        for c, points in held:
-            saves.release(c, points)
-    j.check("FLUSHALL")
-    r.check("FLUSHALL")
-    print("SUMMARY\t%d keys with identical payload bytes, %d hashtable or grouped stream keys checked by cross restore" % (exact, crossed))
-
-
-def compare(j, r, pj):
     dataset.build(j)
     dataset.build(r)
+    pj = proto
     report(norm(j.call("DUMP", "no:such:key")) == norm(r.call("DUMP", "no:such:key")), "RESP%s DUMP of a missing key" % pj)
     exact = 0
     crossed = 0
@@ -214,7 +200,9 @@ def compare(j, r, pj):
     report(a == b, "RESP%s FREQ restored under allkeys-lfu" % pj, b, a)
     for c in (j, r):
         c.check("CONFIG", "SET", "maxmemory-policy", "noeviction")
-    return exact, crossed
+    j.check("FLUSHALL")
+    r.check("FLUSHALL")
+    print("SUMMARY\t%d keys with identical payload bytes, %d hashtable or grouped stream keys checked by cross restore" % (exact, crossed))
 
 
 if __name__ == "__main__":
