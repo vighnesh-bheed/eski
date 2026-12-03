@@ -86,7 +86,10 @@ Conn :: struct {
 	keyspace_token: u64,
 	keyspace_ready: bool,
 	keyspace_waiting: bool,
+	keyspace_inline_turn: u8,
+	input_hold: u8,
 	label:       ^Access_Conn_State,
+	search_profile: ^Search_Profile,
 }
 
 Server :: struct {
