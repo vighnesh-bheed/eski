@@ -92,6 +92,21 @@ owner_reply_text :: proc(c: ^Conn, o: ow.Owner) {
 	}
 }
 
+owner_reply_pin :: proc(c: ^Conn, o: ow.Owner) {
+	switch {
+	case o == ow.SHARED:
+		reply_bulk_str(c, "SHARED")
+	case o == ow.EVERY:
+		reply_bulk_str(c, "EVERY")
+	case:
+		b := make([dynamic]u8, context.temp_allocator)
+		sb_str(&b, "OWNER ")
+		text, _ := owner_text(o)
+		sb_str(&b, text)
+		reply_bulk(c, b[:])
+	}
+}
+
 @(private = "file")
 owners_valid_id :: proc(c: ^Conn, id: []u8) -> bool {
 	if !ow.text_valid(id) {

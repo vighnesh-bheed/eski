@@ -217,6 +217,12 @@ cmd_debug :: proc(c: ^Conn, argv: [][]u8) {
 
 @(private = "file")
 debug_serialized_length :: proc(e: ^Entry, key: []u8) -> int {
+	if vs := entry_object(e, .Vectorset); vs != nil {
+		if labels_on {
+			return vset_view_serialized(vs)
+		}
+		return vset_serialized_length(vs)
+	}
 	w: rdb.Writer
 	rdb.writer_init_mem(&w, pst.compression, false)
 	persist_write_value(&w, key, persist_slot_value(e.db, e.kp, e.vp), false)

@@ -2,6 +2,7 @@ package main
 
 import "base:intrinsics"
 import "base:runtime"
+import "core:slice"
 import "core:strconv"
 import "core:sync"
 import "core:sys/linux"
@@ -996,6 +997,10 @@ aof_bio_before_fork :: proc() {
 		ts := linux.Time_Spec{time_nsec = 100_000}
 		linux.nanosleep(&ts, nil)
 	}
+}
+
+aof_drain_jobs :: proc() {
+	aof_bio_before_fork()
 }
 
 aof_bio_after_fork :: proc() {
@@ -2041,9 +2046,6 @@ aof_snap_cmd: ^Command
 aof_tx_conn: ^Conn
 
 @(private = "file")
-aof_expired_before: i64
-
-@(private = "file")
 aof_precheck_keys :: proc(c: ^Conn, cmd: ^Command, argv: [][]u8) {
 	db := aof_db_of(c)
 	if db == nil || db.expires <= 0 {
@@ -2075,22 +2077,6 @@ aof_precheck_keys :: proc(c: ^Conn, cmd: ^Command, argv: [][]u8) {
 			aof_emit_del(db, key)
 		}
 	}
-}
-
-@(private = "file")
-aof_precheck_field :: proc(c: ^Conn, argv: [][]u8) {
-	if len(argv) < 3 {
-		return
-	}
-	db := aof_db_of(c)
-	if db == nil {
-		return
-	}
-	exists, _, v := aof_key_state(db, argv[1])
-	if !exists || v.obj == nil || v.type != .Hash {
-		return
-	}
-	_, _ = ht.get(cast(ht.Hash)v.obj, argv[2], hash_now())
 }
 
 Aof_Xrg :: struct {
@@ -2219,9 +2205,9 @@ aof_tx_precheck_queue :: proc(c: ^Conn) {
 		}
 		mode := -1
 		sp := txs.spans[q.first]
-		if sp[0] >= 0 && sp[1] >= 0 && sp[0] + sp[1] <= len(txs.bytes) && eq_nocase(txs.bytes[sp[0]:sp[0] + sp[1]], q.cmd.name) {
+		if sp[0] >= 0 && sp[1] >= 0 && sp[0] + sp[1] <= len(txs.bytes) && eq_fold(txs.bytes[sp[0]:sp[0] + sp[1]], transmute([]u8)q.cmd.name) {
 			mode = 0
-		} else if sp[0] >= 0 && sp[1] >= sp[0] && sp[1] <= len(txs.bytes) && eq_nocase(txs.bytes[sp[0]:sp[1]], q.cmd.name) {
+		} else if sp[0] >= 0 && sp[1] >= sp[0] && sp[1] <= len(txs.bytes) && eq_fold(txs.bytes[sp[0]:sp[1]], transmute([]u8)q.cmd.name) {
 			mode = 1
 		}
 		if mode < 0 {
@@ -2266,17 +2252,12 @@ aof_cmd_prepare :: proc(c: ^Conn, cmd: ^Command, argv: [][]u8) {
 	aof_snap_cmd = cmd
 	aof_precheck_keys(c, cmd, argv)
 	#partial switch kind {
-	case .Hincrby, .Hsetnx:
-		aof_precheck_field(c, argv)
 	case .Xreadgroup:
 		aof_xrg_snapshot(c, argv)
 	case .Xclaim:
 		aof_claim_snapshot(c, argv, true)
 	case .Xautoclaim:
 		aof_claim_snapshot(c, argv, false)
-	case .Scan, .Randomkey:
-		aof_expired_before = srv.stat_expired
-		aof_snap.valid = true
 	}
 }
 
@@ -3261,28 +3242,70 @@ aof_any_code_one :: proc(reply: []u8) -> bool {
 }
 
 @(private = "file")
-aof_scan_expired :: proc(c: ^Conn) {
-	if !aof_snap.valid || aof_snap_cmd == nil || srv.stat_expired <= aof_expired_before {
+aof_tr_hpersist :: proc(c: ^Conn, argv: [][]u8, reply: []u8) {
+	db := aof_db_of(c)
+	nf: i64 = -1
+	if len(argv) >= 4 && eq_nocase(argv[2], "fields") {
+		nf, _ = parse_i64(argv[3])
+	}
+	p := Aof_Rp {
+		b = reply,
+	}
+	n, null, ok := aof_rp_agg(&p)
+	if !ok || null || nf <= 0 || i64(n) != nf || 4 + n != len(argv) {
+		if aof_any_code_one(reply) {
+			aof_write_argv(db.id, argv)
+		}
+		return
+	}
+	clear(&aof_flags_scratch)
+	defer clear(&aof_flags_scratch)
+	set := 0
+	for _ in 0 ..< n {
+		code, cok := aof_rp_int(&p)
+		if !cok {
+			aof_write_argv(db.id, argv)
+			return
+		}
+		append(&aof_flags_scratch, code)
+		if code == 1 {
+			set += 1
+		}
+	}
+	if set == n {
+		aof_write_argv(db.id, argv)
+	} else if set > 0 {
+		b := aof_sink(db.id, 4 + set)
+		aof_put_str(b, "HPERSIST")
+		aof_put_arg(b, argv[1])
+		aof_put_str(b, "FIELDS")
+		aof_put_int(b, i64(set))
+		for f, k in argv[4:] {
+			if aof_flags_scratch[k] == 1 {
+				aof_put_arg(b, f)
+			}
+		}
+	}
+}
+
+aof_sort_effect :: proc(c: ^Conn, key: []u8, values: [][]u8) {
+	if !aof.feed {
 		return
 	}
 	db := aof_db_of(c)
 	if db == nil {
 		return
 	}
-	start := 0
-	for end in scan_expired_ends {
-		if end < start || end > len(scan_expired) {
-			break
-		}
-		key := scan_expired[start:end]
-		start = end
-		if len(key) == 0 {
-			continue
-		}
-		exists, expired := db_key_state(db, key)
-		if !exists || expired {
-			aof_emit_del(db, key)
-		}
+	aof_explicit = true
+	b := aof_sink(db.id, 2)
+	aof_put_str(b, "DEL")
+	aof_put_arg(b, key)
+	for at := 0; at < len(values); at += AOF_ITEMS_PER_EMITTED_COMMAND {
+		batch := values[at:min(at + AOF_ITEMS_PER_EMITTED_COMMAND, len(values))]
+		b = aof_sink(db.id, 2 + len(batch))
+		aof_put_str(b, "RPUSH")
+		aof_put_arg(b, key)
+		aof_put_argv(b, batch)
 	}
 }
 
@@ -3360,9 +3383,7 @@ aof_translate :: proc(c: ^Conn, cmd: ^Command, argv: [][]u8, reply: []u8) {
 	case .Hpexpireat:
 		aof_tr_hexpire(c, "hpexpireat", argv, reply)
 	case .Hpersist:
-		if aof_any_code_one(reply) {
-			aof_write_argv(db.id, argv)
-		}
+		aof_tr_hpersist(c, argv, reply)
 	case .Sort:
 		if aof_has_token(argv, 2, "store") {
 			aof_write_argv(db.id, argv)
@@ -3436,7 +3457,6 @@ aof_after_inner :: proc(c: ^Conn, cmd: ^Command, kind: Aof_Kind, flags: Persist_
 	}
 	reply := aof_reply_view(c, pending)
 	if kind == .Scan || kind == .Randomkey {
-		aof_scan_expired(c)
 		return
 	}
 	if .Write not_in flags || aof_explicit || aof_reply_failed(reply) {
@@ -3601,13 +3621,13 @@ aof_format_score :: proc(dst: ^[64]u8, v: f64) -> []u8 {
 }
 
 @(private = "file")
-aof_rewrite_hash :: proc(w: ^rdb.Writer, key: []u8, h: ht.Hash, now: u64) {
-	live := ht.length_live(h, now)
-	if live <= 0 {
+aof_rewrite_hash :: proc(w: ^rdb.Writer, key: []u8, h: ht.Hash) {
+	stored := ht.length(h)
+	if stored <= 0 {
 		return
 	}
 	has_ttl := false
-	probe := ht.iterator_live(h, now)
+	probe := ht.iterator(h)
 	for ht.next(&probe) {
 		e := ht.current_expire(&probe)
 		if e != 0 && e != ht.DEADLINE_UNSET {
@@ -3616,9 +3636,9 @@ aof_rewrite_hash :: proc(w: ^rdb.Writer, key: []u8, h: ht.Hash, now: u64) {
 		}
 	}
 	fbuf, vbuf: [24]u8
-	it := ht.iterator_live(h, now)
+	it := ht.iterator(h)
 	if !has_ttl {
-		remaining := live
+		remaining := stored
 		for remaining > 0 {
 			batch := min(remaining, AOF_ITEMS_PER_EMITTED_COMMAND)
 			aof_w_header(w, 2 + 2 * batch)
@@ -3657,11 +3677,89 @@ aof_rewrite_hash :: proc(w: ^rdb.Writer, key: []u8, h: ht.Hash, now: u64) {
 	}
 }
 
+@(private = "file")
+aof_stream_ghosts :: proc(s: sm.Stream, out: ^[dynamic]sm.ID) {
+	if s.groups == nil {
+		return
+	}
+	gi: rx.Iterator
+	rx.start(&gi, s.groups)
+	rx.seek(&gi, "^")
+	for rx.next(&gi) {
+		cg := (^sm.Group)(gi.data)
+		if cg.pending == nil {
+			continue
+		}
+		pi: rx.Iterator
+		rx.start(&pi, cg.pending)
+		rx.seek(&pi, "^")
+		for rx.next(&pi) {
+			nack := (^sm.Delivery)(pi.data)
+			if nack == nil || nack.owner == nil {
+				continue
+			}
+			id := sm.decode_id(rx.key(&pi))
+			lo, hi := id, id
+			probe: sm.Cursor
+			sm.cursor_open(&probe, s, &lo, &hi, false)
+			_, _, found := sm.cursor_next(&probe)
+			sm.cursor_close(&probe)
+			if !found {
+				append(out, id)
+			}
+		}
+		rx.stop(&pi)
+	}
+	rx.stop(&gi)
+	slice.sort_by(out[:], proc(a, b: sm.ID) -> bool {
+		return sm.compare_id(a, b) < 0
+	})
+	kept := 0
+	for id in out {
+		if kept > 0 && sm.compare_id(id, out[kept - 1]) == 0 {
+			continue
+		}
+		out[kept] = id
+		kept += 1
+	}
+	resize(out, kept)
+}
+
+@(private = "file")
+aof_stream_ghost_add :: proc(w: ^rdb.Writer, key: []u8, id: sm.ID) {
+	aof_w_header(w, 5)
+	aof_w_str(w, "XADD")
+	aof_w_arg(w, key)
+	aof_w_id(w, id)
+	aof_w_str(w, "x")
+	aof_w_str(w, "y")
+}
+
+@(private = "file")
+aof_stream_setid :: proc(w: ^rdb.Writer, key: []u8, s: sm.Stream) {
+	aof_w_header(w, 7)
+	aof_w_str(w, "XSETID")
+	aof_w_arg(w, key)
+	aof_w_id(w, s.top)
+	aof_w_str(w, "ENTRIESADDED")
+	aof_w_int(w, i64(s.added))
+	aof_w_str(w, "MAXDELETEDID")
+	aof_w_id(w, s.tomb)
+}
+
 aof_rewrite_stream :: proc(w: ^rdb.Writer, key: []u8, s: sm.Stream) {
+	ghosts: [dynamic]sm.ID
+	defer delete(ghosts)
+	aof_stream_ghosts(s, &ghosts)
+	next_ghost := 0
 	if s.live > 0 {
 		si: sm.Cursor
 		sm.cursor_open(&si, s, nil, nil, false)
 		for id, numfields in sm.cursor_next(&si) {
+			for next_ghost < len(ghosts) && sm.compare_id(ghosts[next_ghost], id) < 0 {
+				aof_stream_ghost_add(w, key, ghosts[next_ghost])
+				next_ghost += 1
+			}
 			aof_w_header(w, 3 + 2 * int(numfields))
 			aof_w_str(w, "XADD")
 			aof_w_arg(w, key)
@@ -3673,7 +3771,7 @@ aof_rewrite_stream :: proc(w: ^rdb.Writer, key: []u8, s: sm.Stream) {
 			}
 		}
 		sm.cursor_close(&si)
-	} else {
+	} else if len(ghosts) == 0 {
 		first := s.top
 		if first.ms == 0 && first.seq == 0 {
 			first.seq = 1
@@ -3687,14 +3785,11 @@ aof_rewrite_stream :: proc(w: ^rdb.Writer, key: []u8, s: sm.Stream) {
 		aof_w_str(w, "x")
 		aof_w_str(w, "y")
 	}
-	aof_w_header(w, 7)
-	aof_w_str(w, "XSETID")
-	aof_w_arg(w, key)
-	aof_w_id(w, s.top)
-	aof_w_str(w, "ENTRIESADDED")
-	aof_w_int(w, i64(s.added))
-	aof_w_str(w, "MAXDELETEDID")
-	aof_w_id(w, s.tomb)
+	for next_ghost < len(ghosts) {
+		aof_stream_ghost_add(w, key, ghosts[next_ghost])
+		next_ghost += 1
+	}
+	aof_stream_setid(w, key, s)
 	if s.groups == nil {
 		return
 	}
@@ -3757,6 +3852,19 @@ aof_rewrite_stream :: proc(w: ^rdb.Writer, key: []u8, s: sm.Stream) {
 		}
 	}
 	rx.stop(&gi)
+	for done := 0; done < len(ghosts); {
+		batch := min(len(ghosts) - done, AOF_ITEMS_PER_EMITTED_COMMAND)
+		aof_w_header(w, 2 + batch)
+		aof_w_str(w, "XDEL")
+		aof_w_arg(w, key)
+		for id in ghosts[done:done + batch] {
+			aof_w_id(w, id)
+		}
+		done += batch
+	}
+	if len(ghosts) > 0 {
+		aof_stream_setid(w, key, s)
+	}
 }
 
 aof_rewrite_value :: proc(w: ^rdb.Writer, key: []u8, v: Slot_Value) {
@@ -3831,7 +3939,7 @@ aof_rewrite_value :: proc(w: ^rdb.Writer, key: []u8, v: Slot_Value) {
 			remaining -= batch
 		}
 	case .Hash:
-		aof_rewrite_hash(w, key, cast(ht.Hash)v.obj, u64(max(aof_now_ms(), 0)))
+		aof_rewrite_hash(w, key, cast(ht.Hash)v.obj)
 	case .Stream:
 		aof_rewrite_stream(w, key, cast(sm.Stream)v.obj)
 	case .Vectorset, .Json:
@@ -3967,10 +4075,12 @@ aof_switch_fd :: proc(fd: linux.Fd) {
 	aof.selected_db = -1
 	aof.last_ts = 0
 	aof_incr_bytes = 0
+	fresh := false
 	if fd >= 0 {
 		sb: linux.Stat
 		if linux.fstat(fd, &sb) == .NONE {
 			aof_incr_bytes = i64(sb.size)
+			fresh = sb.size == 0
 		}
 	}
 	if old >= 0 && old != fd {
@@ -4083,6 +4193,10 @@ aof_rewrite_background :: proc() -> bool {
 	}
 	aof.rewrite_preamble = aof.preamble
 	aof.rewrite_state = aof.state
+	aof.forget_at_start = access_forget_seq
+	if labels_on {
+		access_prepare_save()
+	}
 	persist_progress_prepare()
 	keyspace_before_fork()
 	compute_before_fork()
@@ -4809,7 +4923,7 @@ aof_r_fill :: proc(r: ^Aof_Reader, need: int) -> bool {
 			r.keep = 0
 		}
 		old := len(r.buf)
-		want := max(AOF_READ_CHUNK, need - (old - r.pos))
+		want := max(AOF_READ_CHUNK, min(need - (old - r.pos), old))
 		non_zero_resize(&r.buf, old + want)
 		got := 0
 		for {
@@ -4937,6 +5051,17 @@ aof_fake_conn :: proc() -> ^Conn {
 }
 
 @(private = "file")
+aof_rec_offset: i64
+
+@(private = "file")
+aof_reject :: proc(name: string, reason: string) -> bool {
+	tmp: [24]u8
+	n := format_i64(&tmp[0], aof_rec_offset)
+	plog(LOG_WARNING, "Bad file format reading the append only file ", name, ": ", reason, " (the record at byte offset ", string(tmp[:n]), ")")
+	return false
+}
+
+@(private = "file")
 aof_exec_one :: proc(c: ^Conn, argv: [][]u8, name: string) -> bool {
 	if eq_nocase(argv[0], "select") {
 		if len(argv) != 2 {
@@ -4961,6 +5086,13 @@ aof_exec_one :: proc(c: ^Conn, argv: [][]u8, name: string) -> bool {
 		return false
 	}
 	db_cur = c.db
+	return aof_run_handler(c, cmd, argv, name)
+}
+
+AOF_REJECT_LABELLED_FILE :: "the file was written by a server with a label scheme or owner mode, and this server has neither"
+
+@(private = "file")
+aof_run_handler :: proc(c: ^Conn, cmd: ^Command, argv: [][]u8, name: string) -> bool {
 	c.wlen = 0
 	c.wpos = 0
 	cmd.handler(c, argv)
@@ -5101,8 +5233,11 @@ aof_load_commands :: proc(r: ^Aof_Reader, name: string, is_last: bool, done_befo
 			inside_transaction = true
 			aof_q_reset()
 		case eq_nocase(argv[0], "exec"):
-			if inside_transaction && !aof_q_run(c, name) {
-				return .Aborted
+			if inside_transaction {
+				aof_rec_offset = before_multi
+				if !aof_q_run(c, name) {
+					return .Aborted
+				}
 			}
 			inside_transaction = false
 			aof_q_reset()
@@ -5171,7 +5306,12 @@ aof_load_one :: proc(f: ^Aof_File, is_last: bool, done_before: i64) -> Aof_Load_
 		rr.progress = persist_loading_progress
 		rr.tick_every = cfg.loading_events_interval_bytes if cfg.loading_events_interval_bytes > 0 else AOF_LOAD_EVENTS_BYTES
 		rr.next_tick = rr.tick_every
+		where_: [dynamic]u8
+		defer delete(where_)
+		aof_path(&where_, name)
+		persist_refuse_name = string(where_[:])
 		res := persist_load_stream(&rr, false)
+		persist_refuse_name = ""
 		rest := rdb.reader_offset(&rr)
 		rdb.reader_destroy(&rr)
 		if res != .Ok {
@@ -5313,6 +5453,11 @@ aof_load_manifest :: proc(m: ^Aof_Manifest, at_startup: bool) -> Aof_Load_Outcom
 aof_debug_loadaof :: proc(c: ^Conn) {
 	if aof.state == .Enabled {
 		aof_flush(true)
+	}
+	if aof.state != .Disabled && (aof.write_err || (aof.state == .Enabled && len(aof.buf) > 0)) {
+		plog(LOG_WARNING, "DEBUG LOADAOF refused: a write or sync of the append-only file failed and is not resolved yet, and loading would cut back the file the server still writes")
+		reply_error(c, ERR_AOF_LOAD_WRITE_PENDING)
+		return
 	}
 	if aof.state == .Disabled {
 		m: Aof_Manifest

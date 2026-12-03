@@ -630,6 +630,99 @@ label_reply_text :: proc(c: ^Conn, l: lb.Label, marking_only: bool) {
 }
 
 @(private = "file")
+label_whoami :: proc(c: ^Conn) {
+	ceiling := access_ceiling(c.user)
+	rules := &c.user.labels if c.user != nil else nil
+	reply_map(c, 15 if owners_on else 10)
+	reply_bulk_str(c, "login")
+	if c.user != nil {
+		reply_bulk(c, c.user.username)
+	} else {
+		reply_null(c)
+	}
+	reply_bulk_str(c, "label")
+	label_reply_text(c, access.label, false)
+	reply_bulk_str(c, "marking")
+	label_reply_text(c, access.label, true)
+	reply_bulk_str(c, "trust")
+	reply_bulk_str(c, access_trust_name(access.label))
+	reply_bulk_str(c, "clearance")
+	label_reply_text(c, ceiling, true)
+	reply_bulk_str(c, "trust-clearance")
+	reply_bulk_str(c, access_trust_name(ceiling))
+	reply_bulk_str(c, "session")
+	reply_int(c, 1 if c.label != nil && c.label.explicit else 0)
+	reply_bulk_str(c, "per-command")
+	reply_int(c, 1 if rules != nil && rules.per_command else 0)
+	reply_bulk_str(c, "require-token")
+	reply_int(c, 1 if rules != nil && rules.require_token else 0)
+	reply_bulk_str(c, "top")
+	reply_int(c, 1 if access.top else 0)
+	if !owners_on {
+		return
+	}
+	reply_bulk_str(c, "owner")
+	owner_reply_text(c, access.owner)
+	reply_bulk_str(c, "owners")
+	kind := rules.owners if rules != nil else Owner_Kind.None
+	switch kind {
+	case .Any:
+		reply_bulk_str(c, "any")
+	case .Fixed:
+		reply_bulk_str(c, "fixed")
+	case .None:
+		reply_bulk_str(c, "none")
+	}
+	reply_bulk_str(c, "owner-shared")
+	reply_int(c, 1 if rules != nil && rules.owner_shared else 0)
+	reply_bulk_str(c, "owner-operator")
+	reply_int(c, 1 if access_is_operator(rules) else 0)
+	reply_bulk_str(c, "pinned-owner")
+	if c.label == nil || !c.label.owner_pinned {
+		reply_null(c)
+	} else {
+		owner_reply_pin(c, c.label.pin_owner)
+	}
+}
+
+@(private = "file")
+label_session :: proc(c: ^Conn, argv: [][]u8) {
+	rules := &c.user.labels if c.user != nil else nil
+	if rules != nil && (rules.per_command || rules.require_token) {
+		reply_error(c, ERR_LABEL_SESSION_DENIED)
+		return
+	}
+	trust: []u8
+	has_trust := false
+	switch len(argv) {
+	case 3:
+	case 5:
+		if !eq_nocase(argv[3], "trust") {
+			reply_error(c, ERR_SYNTAX)
+			return
+		}
+		trust = argv[4]
+		has_trust = true
+	case:
+		reply_error(c, ERR_SYNTAX)
+		return
+	}
+	l, ok := label_parse_with_trust(argv[2], trust, has_trust)
+	if !ok || !lb.ceiling_admits(access_ceiling(c.user), l) {
+		reply_error(c, ERR_LABEL_INVALID)
+		return
+	}
+	if _, interned := access_intern(l); !interned {
+		reply_error(c, ERR_LABEL_INVALID)
+		return
+	}
+	a := access_conn(c)
+	a.session = l
+	a.explicit = true
+	reply_ok(c)
+}
+
+@(private = "file")
 context_create :: proc(c: ^Conn, argv: [][]u8) {
 	l := access.label
 	marking, trust, owner_text: []u8

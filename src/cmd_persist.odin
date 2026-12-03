@@ -1242,6 +1242,11 @@ persist_load_stream :: proc(r: ^rdb.Reader, merge: bool, preserve_libraries: boo
 				plog(LOG_WARNING, "FATAL: Data file was created with a server configured to handle more than ", string(tmp[:n]), " databases. Exiting")
 				linux.exit_group(1)
 			}
+			if access_ld.active {
+				if msg := access_load_select(int(id)); msg != "" {
+					persist_fail_with(r, msg)
+				}
+			}
 			db = &dbs[id]
 			continue
 		case rdb.OPCODE_RESIZEDB:
@@ -1300,10 +1305,16 @@ persist_load_stream :: proc(r: ^rdb.Reader, merge: bool, preserve_libraries: boo
 			old := lua_library_find(library.name)
 			if old != nil && !merge {
 				lua_library_free(library)
+				if access_ld.active {
+					persist_fail_with(r, "the file holds one function library twice")
+				}
 				return .Failed
 			}
 			if lua_library_collision(library, old) != nil {
 				lua_library_free(library)
+				if access_ld.active {
+					persist_fail_with(r, "the file holds function libraries that collide")
+				}
 				return .Failed
 			}
 			if old != nil {
@@ -1394,6 +1405,46 @@ persist_load_stream :: proc(r: ^rdb.Reader, merge: bool, preserve_libraries: boo
 		}
 	}
 	return .Ok
+}
+
+@(private = "file")
+persist_fail_key :: proc "contextless" (r: ^rdb.Reader, head: string, key: []u8, tail: string) -> ! {
+	l: Log_Line
+	persist_fail_begin(&l, r)
+	ll_str(&l, head)
+	persist_ll_key(&l, key)
+	ll_str(&l, tail)
+	persist_fail_end(&l)
+}
+
+@(private = "file")
+persist_fail_duplicate :: proc "contextless" (r: ^rdb.Reader, key: []u8, dbi: int) -> ! {
+	l: Log_Line
+	persist_fail_begin(&l, r)
+	ll_str(&l, "duplicated key ")
+	persist_ll_key(&l, key)
+	ll_str(&l, " in database ")
+	ll_int(&l, i64(dbi))
+	persist_fail_end(&l)
+}
+
+persist_refuse_name: string
+
+@(private = "file")
+persist_refuse :: proc(msg: string) -> Load_Result {
+	name := persist_refuse_name if persist_refuse_name != "" else persist_filename()
+	cwd: [PERSIST_PATH_MAX]u8
+	if access_ld.startup {
+		plog(LOG_WARNING, "Refusing to start: the data file ", name, " in ", persist_cwd(cwd[:]), " ", msg)
+		linux.exit_group(1)
+	}
+	plog(LOG_WARNING, "Refusing to load the data file ", name, ": it ", msg)
+	if persist_past_aux {
+		plog(LOG_WARNING, "Part of the data file was already loaded when it was refused, so the server stops")
+		linux.exit_group(1)
+	}
+	access_load_free()
+	return .Failed
 }
 
 @(private = "file")
@@ -1638,7 +1689,10 @@ persist_startup :: proc() {
 persist_flushed :: proc(all: bool, removed: i64) {
 	pst.dirty += removed
 	pst.dirty_explicit = true
-	if !all {
+	if !all || !access_flush_everything_ran() {
+		return
+	}
+	if labels_on && aof.loading {
 		return
 	}
 	if pst.child_pid > 0 && !pst.child_aof {
@@ -1694,6 +1748,10 @@ cmd_bgsave :: proc(c: ^Conn, argv: [][]u8) {
 }
 
 cmd_lastsave :: proc(c: ^Conn, argv: [][]u8) {
+	if labels_on && !access.top {
+		reply_int(c, srv.start_ms / 1000)
+		return
+	}
 	reply_int(c, pst.lastsave)
 }
 
@@ -1767,7 +1825,7 @@ persist_info :: proc(b: ^[dynamic]u8) {
 	info_line_int(b, "rdb_changes_since_last_save", pst.dirty)
 	info_line_int(b, "rdb_bgsave_in_progress", 1 if child else 0)
 	info_line_int(b, "rdb_last_save_time", pst.lastsave)
-	info_line_str(b, "rdb_last_bgsave_status", "err" if pst.lastbgsave_err else "ok")
+	info_line_str(b, "rdb_last_bgsave_status", "err" if pst.lastbgsave_err && persist_info_open() else "ok")
 	info_line_int(b, "rdb_last_bgsave_time_sec", pst.save_time_last)
 	current: i64 = -1
 	if child && pst.save_time_start >= 0 {
@@ -1781,6 +1839,40 @@ persist_info :: proc(b: ^[dynamic]u8) {
 	aof_info(b)
 	if pst.loading {
 		persist_info_loading(b)
+	}
+}
+
+@(private = "file")
+persist_info_open :: #force_inline proc "contextless" () -> bool {
+	return !labels_on || access.top
+}
+
+@(private = "file")
+persist_info_fixed :: proc(b: ^[dynamic]u8, mark: int) {
+	tail := make([]u8, len(b) - mark, context.temp_allocator)
+	copy(tail, b[mark:])
+	resize(b, mark)
+	start := 0
+	for start < len(tail) {
+		stop := start
+		for stop < len(tail) && tail[stop] != '\n' {
+			stop += 1
+		}
+		line := tail[start:min(stop + 1, len(tail))]
+		start = stop + 1
+		colon := -1
+		for ch, i in line {
+			if ch == ':' {
+				colon = i
+				break
+			}
+		}
+		name := string(line[:colon]) if colon > 0 else ""
+		if len(name) > len("_status") && name[len(name) - len("_status"):] == "_status" {
+			info_line_str(b, name, "ok")
+			continue
+		}
+		sb_bytes(b, line)
 	}
 }
 
@@ -1947,6 +2039,58 @@ digest_stream :: proc(h: ^blake2b.Context, s: sm.Stream) {
 }
 
 @(private = "file")
+digest_vset :: proc(h: ^blake2b.Context, s: vt.Vset) {
+	p := vt.params_of(s)
+	digest_word(h, u64(p.quant))
+	digest_word(h, u64(p.dim))
+	digest_word(h, u64(p.input_dim))
+	digest_word(h, u64(p.m))
+	total: Digest
+	if labels_on {
+		a := label_vt_access()
+		if digest_owner_db != nil {
+			a = owner_scope_access(digest_owner_db)
+		}
+		v, err := vt.view_open(s, &a, vset_scratch_get())
+		if err == .None {
+			for j in 0 ..< vt.view_size(&v) {
+				r := vt.view_ref_at(&v, j)
+				text, has := vt.ref_attribute(s, r)
+				digest_accumulate(&total, digest_vset_element(vt.ref_name(s, r), vt.ref_raw_embedding(s, r), text, has))
+			}
+		}
+	} else {
+		it := vt.element_iterator(s)
+		for {
+			slot, more := vt.next_element(&it)
+			if !more {
+				break
+			}
+			text, has := vt.element_attribute(s, slot)
+			digest_accumulate(&total, digest_vset_element(vt.element_name(s, slot), vt.raw_embedding(s, slot), text, has))
+		}
+	}
+	blake2b.update(h, total[:])
+}
+
+@(private = "file")
+digest_vset_element :: proc(name: []u8, raw: vt.Raw_Embedding, text: string, has: bool) -> Digest {
+	eh: blake2b.Context
+	digest_begin(&eh, .Vectorset)
+	digest_text(&eh, name)
+	digest_text(&eh, raw.data)
+	digest_word(&eh, u64(transmute(u32)raw.norm))
+	digest_word(&eh, u64(transmute(u32)raw.range) if raw.has_range else 0)
+	if has {
+		digest_word(&eh, 1)
+		digest_text(&eh, transmute([]u8)text)
+	} else {
+		digest_word(&eh, 0)
+	}
+	return digest_close(&eh)
+}
+
+@(private = "file")
 digest_of_value :: proc(v: Slot_Value) -> Digest {
 	h: blake2b.Context
 	if v.type == .String || v.obj == nil {
@@ -2032,14 +2176,22 @@ digest_owner_db: ^Db
 
 persist_dataset_digest :: proc(final: ^[20]u8) {
 	total: Digest
-	for &db in dbs {
-		if db_size_of(&db) == 0 {
-			continue
+	if labels_on {
+		for p in db_parts {
+			digest_db(&total, p)
 		}
-		for &t in db.t[:persist_table_count(&db)] {
-			if persist_table_ok(&t) {
-				digest_table(&total, &db, &t)
+		for od in owner_dbs {
+			for sp in od.spaces {
+				for k in 0 ..< int(sp.nparts) {
+					digest_owner_db = owner_db(owner_space_at(sp, k))
+					digest_db(&total, digest_owner_db)
+				}
 			}
+		}
+		digest_owner_db = nil
+	} else {
+		for &db in dbs {
+			digest_db(&total, &db)
 		}
 	}
 	final^ = total
@@ -2075,7 +2227,11 @@ persist_debug_reload :: proc(c: ^Conn, argv: [][]u8) {
 		}
 	}
 	if !noflush {
-		db_flush_all()
+		if labels_on {
+			access_flush_everything()
+		} else {
+			db_flush_all()
+		}
 	}
 	if persist_rdb_load(merge, false, noflush) != .Ok {
 		reply_error(c, "ERR Error trying to load the RDB dump, check server logs.")

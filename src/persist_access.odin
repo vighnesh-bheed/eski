@@ -1,5 +1,6 @@
 package main
 
+import "core:slice"
 import "core:sys/linux"
 import lb "label"
 import ow "owner"
@@ -73,6 +74,30 @@ Access_Dead_Names :: map[string]^Access_Dead
 
 Access_Names :: map[string]bool
 
+Access_Load :: struct {
+	active:     bool,
+	startup:    bool,
+	served:     bool,
+	mode:       Access_Mode,
+	header:     Access_Header,
+	labels:     [dynamic]lb.Id,
+	owners:     [dynamic]^Owner_Entry,
+	created:    [dynamic]bool,
+	parts:      map[Access_Load_Part]bool,
+	dbs:        map[int]bool,
+	db:         int,
+	in_part:    bool,
+	part_label: u64,
+	part_owner: u64,
+	part:       ^Db,
+	db_keys:    u64,
+	ordered:    bool,
+	orders:     [dynamic]Access_Order,
+	dead:       map[u64]^Access_Dead_Names,
+	vctx:       vt.Load_Context,
+	vsets:      [dynamic]Access_Vset,
+}
+
 Access_Save_Part :: struct {
 	db:    ^Db,
 	owner: u64,
@@ -82,6 +107,10 @@ Access_Save_Order :: struct {
 	owner: u64,
 	name:  []u8,
 	cp:    ^Label_Copies,
+}
+
+access_ld := Access_Load {
+	db = -1,
 }
 
 access_load_startup: bool
@@ -98,6 +127,9 @@ access_forget_aof_due_ms: i64
 access_snapshot_used: bool
 owners_forget_snapshot_delay: i64 = ACCESS_FORGET_DELAY_DEFAULT
 owners_forget_aof_delay: i64 = ACCESS_FORGET_DELAY_DEFAULT
+
+@(private = "file")
+access_save_owners: [dynamic]^Owner_Entry
 
 @(private = "file")
 access_vsave: vt.Save_Context
@@ -334,6 +366,123 @@ access_record_close :: proc(w: ^rdb.Writer) {
 	rdb.put_len(w, rdb.MODULE_OPCODE_EOF)
 }
 
+@(private = "file")
+access_collect_parts :: proc(dbi: int, out: ^[dynamic]Access_Save_Part) -> (keys: int, expires: int) {
+	clear(out)
+	if dbi < len(label_dbs) {
+		for p in label_dbs[dbi].by_id {
+			if p != nil && db_size_of(p) > 0 {
+				append(out, Access_Save_Part{p, 0})
+			}
+		}
+		slice.sort_by(out[:], proc(a, b: Access_Save_Part) -> bool {
+			return label_less(a.db.label, b.db.label)
+		})
+	}
+	for e, k in access_save_owners {
+		s := owner_space_of(e, dbi)
+		if s == nil {
+			continue
+		}
+		start := len(out)
+		for j in 0 ..< int(s.nparts) {
+			d := owner_db(owner_space_at(s, j))
+			if db_size_of(d) > 0 {
+				append(out, Access_Save_Part{d, u64(k + 1)})
+			}
+		}
+		slice.sort_by(out[start:], proc(a, b: Access_Save_Part) -> bool {
+			return label_less(a.db.label, b.db.label)
+		})
+	}
+	for p in out {
+		keys += db_size_of(p.db)
+		expires += max(p.db.expires, 0)
+	}
+	return
+}
+
+@(private = "file")
+access_write_order :: proc(w: ^rdb.Writer, dbi: int) {
+	entries := make([dynamic]Access_Save_Order, context.temp_allocator)
+	if dbi < len(label_dbs) {
+		for _, cp in label_dbs[dbi].copies {
+			if len(cp.copies) >= 2 {
+				append(&entries, Access_Save_Order{0, cp.name, cp})
+			}
+		}
+	}
+	for e, k in access_save_owners {
+		s := owner_space_of(e, dbi)
+		if s == nil || s.copies == nil {
+			continue
+		}
+		for _, cp in s.copies {
+			if len(cp.copies) >= 2 {
+				append(&entries, Access_Save_Order{u64(k + 1), cp.name, cp})
+			}
+		}
+	}
+	if len(entries) == 0 {
+		return
+	}
+	slice.sort_by(entries[:], proc(a, b: Access_Save_Order) -> bool {
+		if a.owner != b.owner {
+			return a.owner < b.owner
+		}
+		return string(a.name) < string(b.name)
+	})
+	ages := make([dynamic]Label_Copy, context.temp_allocator)
+	access_record_open(w, ACCESS_RECORD_ORDER)
+	access_put_uint(w, u64(len(entries)))
+	for x in entries {
+		access_put_uint(w, x.owner)
+		access_put_text(w, x.name)
+		clear(&ages)
+		append(&ages, ..x.cp.copies[:])
+		slice.sort_by(ages[:], proc(a, b: Label_Copy) -> bool {
+			return a.seq < b.seq
+		})
+		access_put_uint(w, u64(len(ages)))
+		for c in ages {
+			access_put_uint(w, u64(c.label))
+		}
+	}
+	access_record_close(w)
+}
+
+access_write_dbs :: proc(w: ^rdb.Writer, lru: bool, lfu: bool) -> bool {
+	access_vsave_release()
+	defer access_vsave_release()
+	parts := make([dynamic]Access_Save_Part, context.temp_allocator)
+	processed: i64 = 0
+	for dbi in 0 ..< len(dbs) {
+		keys, expires := access_collect_parts(dbi, &parts)
+		if keys == 0 {
+			continue
+		}
+		rdb.put_u8(w, rdb.OPCODE_SELECTDB)
+		rdb.put_len(w, u64(dbi))
+		rdb.put_u8(w, rdb.OPCODE_RESIZEDB)
+		rdb.put_len(w, u64(keys))
+		rdb.put_len(w, u64(expires))
+		for p in parts {
+			access_record_open(w, ACCESS_RECORD_PARTITION)
+			access_put_uint(w, u64(p.db.label))
+			access_put_uint(w, p.owner)
+			access_record_close(w)
+			if !persist_write_table(w, p.db, lru, lfu, &processed, true) {
+				return false
+			}
+		}
+		access_write_order(w, dbi)
+	}
+	if !access_vsets_complete() {
+		return false
+	}
+	return !w.failed
+}
+
 access_len :: proc(r: ^rdb.Reader) -> (u64, bool) {
 	v, encoded, got := rdb.get_len_enc(r)
 	if !got || encoded {
@@ -521,6 +670,44 @@ access_read_header :: proc(r: ^rdb.Reader, h: ^Access_Header) -> string {
 	return ""
 }
 
+access_load_free :: proc() {
+	ld := &access_ld
+	access_header_destroy(&ld.header)
+	delete(ld.labels)
+	delete(ld.owners)
+	delete(ld.created)
+	delete(ld.parts)
+	delete(ld.dbs)
+	access_load_clear_db()
+	delete(ld.orders)
+	delete(ld.dead)
+	vset_load_context_destroy(&ld.vctx)
+	delete(ld.vsets)
+	ld^ = Access_Load {
+		db = -1,
+	}
+}
+
+@(private = "file")
+access_load_clear_db :: proc() {
+	ld := &access_ld
+	for o in ld.orders {
+		delete(o.name)
+		delete(o.labels)
+	}
+	clear(&ld.orders)
+	for _, names in ld.dead {
+		for _, d in names {
+			delete(d.labels)
+			delete(d.name)
+			free(d)
+		}
+		delete(names^)
+		free(names)
+	}
+	clear(&ld.dead)
+}
+
 @(private = "file")
 access_bit_put :: #force_inline proc "contextless" (bits: []u8, i: int, on: bool) {
 	if on {
@@ -552,12 +739,280 @@ access_name_has :: proc(sets: ^map[u64]^Access_Names, owner: u64, name: []u8) ->
 	return found && string(name) in set^
 }
 
+@(private = "file")
+access_dead_find :: proc(owner: u64, name: []u8) -> ^Access_Dead {
+	names, found := access_ld.dead[owner]
+	if !found {
+		return nil
+	}
+	d, has := names^[string(name)]
+	if !has {
+		return nil
+	}
+	return d
+}
+
+access_load_select :: proc(dbi: int) -> string {
+	ld := &access_ld
+	if msg := access_load_db_end(); msg != "" {
+		return msg
+	}
+	if dbi in ld.dbs {
+		return access_text("the file selects database ", access_num(u64(dbi)), " twice")
+	}
+	ld.dbs[dbi] = true
+	ld.db = dbi
+	return ""
+}
+
+access_load_in_part :: #force_inline proc "contextless" () -> bool {
+	return access_ld.in_part
+}
+
 access_load_presence :: proc(part: ^Db, key: []u8, due: i64, s: vt.Vset) -> (e: ^Entry, created: bool) {
 	if e, created = db_upsert_timed_in(part, key, due); !created {
 		return
 	}
 	entry_object_attach(e, s, .Vectorset, .Raw, 0)
 	return
+}
+
+@(private = "file")
+access_load_vset_charges :: proc(dbi: int) {
+	ld := &access_ld
+	if len(ld.vsets) == 0 {
+		return
+	}
+	done := make(map[[2]u64]bool, context.temp_allocator)
+	sets := make(map[vt.Vset]bool, context.temp_allocator)
+	for x in ld.vsets {
+		pair := [2]u64{u64(uintptr(rawptr(x.set))), u64(x.owner)}
+		if pair in done {
+			continue
+		}
+		done[pair] = true
+		if x.set not_in sets {
+			sets[x.set] = true
+			label_vset_settle(dbi, Vset_Snap{owner = ow.SHARED, shared = true}, x.set)
+		}
+		if x.owner != vt.SHARED {
+			label_vset_settle(dbi, Vset_Snap{owner = ow.Owner(x.owner), shared = false, mem = vt.memory_usage(x.set)}, x.set)
+		}
+	}
+	clear(&ld.vsets)
+}
+
+@(private = "file")
+access_load_live :: proc(dbi: int, e: ^Owner_Entry, name: []u8, out: ^[dynamic]lb.Id) {
+	clear(out)
+	l := lookup_make(name)
+	if e == nil {
+		ld := &label_dbs[dbi]
+		if len(ld.copies) > 0 {
+			if cp, found := ld.copies[string(name)]; found {
+				for c in cp.copies {
+					append(out, c.label)
+				}
+				return
+			}
+		}
+		for p in ld.by_id {
+			if p != nil && db_size_of(p) > 0 {
+				if _, i := db_locate_slot(p, &l); i >= 0 {
+					append(out, p.label)
+				}
+			}
+		}
+		return
+	}
+	s := owner_space_of(e, dbi)
+	if s == nil {
+		return
+	}
+	if s.copies != nil && len(s.copies) > 0 {
+		if cp, found := s.copies[string(name)]; found {
+			for c in cp.copies {
+				append(out, c.label)
+			}
+			return
+		}
+	}
+	for k in 0 ..< int(s.nparts) {
+		q := owner_db(owner_space_at(s, k))
+		if _, i := db_locate_slot(q, &l); i >= 0 {
+			append(out, q.label)
+		}
+	}
+}
+
+@(private = "file")
+access_load_registry :: proc(dbi: int, e: ^Owner_Entry, name: []u8) -> ^Label_Copies {
+	if e == nil {
+		ld := &label_dbs[dbi]
+		if cp, found := ld.copies[string(name)]; found {
+			return cp
+		}
+		return nil
+	}
+	s := owner_space_of(e, dbi)
+	if s == nil || s.copies == nil {
+		return nil
+	}
+	if cp, found := s.copies[string(name)]; found {
+		return cp
+	}
+	return nil
+}
+
+@(private = "file")
+access_load_unordered :: proc(name: []u8) -> string {
+	return access_text("the file holds key ", access_key_text(name), " in two or more partitions of database ", access_num(u64(access_ld.db)), " without their copy order")
+}
+
+access_load_db_end :: proc() -> string {
+	ld := &access_ld
+	if !ld.active || ld.db < 0 {
+		return ""
+	}
+	access_load_vset_charges(ld.db)
+	if owners_on {
+		owner_settle()
+	}
+	dbi := ld.db
+	covered := make(map[u64]^Access_Names, context.temp_allocator)
+	live := make([dynamic]lb.Id, context.temp_allocator)
+	pruned := make([dynamic]lb.Id, context.temp_allocator)
+	server_n := lb.table_count(&label_table)
+	listed := make([]u8, (server_n + 7) / 8, context.temp_allocator)
+	alive := make([]u8, (server_n + 7) / 8, context.temp_allocator)
+	rank := make([]u32, server_n, context.temp_allocator)
+	for o in ld.orders {
+		e := ld.owners[o.owner] if o.owner > 0 else nil
+		access_load_live(dbi, e, o.name, &live)
+		d := access_dead_find(o.owner, o.name)
+		dead_n := len(d.labels) if d != nil else 0
+		if len(live) + dead_n != len(o.labels) {
+			return access_text("the file has a copy order for key ", access_key_text(o.name), " that does not match the partitions holding it")
+		}
+		for y in o.labels {
+			access_bit_put(listed, int(ld.labels[y]), true)
+		}
+		whole := true
+		for id in live {
+			whole = whole && access_bit_has(listed, int(id)) && !access_bit_has(alive, int(id))
+			access_bit_put(alive, int(id), true)
+		}
+		if d != nil {
+			for x in d.labels {
+				id := int(ld.labels[x])
+				whole = whole && access_bit_has(listed, id) && !access_bit_has(alive, id)
+			}
+		}
+		clear(&pruned)
+		for y in o.labels {
+			if id := ld.labels[y]; access_bit_has(alive, int(id)) {
+				append(&pruned, id)
+			}
+			access_bit_put(listed, int(ld.labels[y]), false)
+		}
+		for id in live {
+			access_bit_put(alive, int(id), false)
+		}
+		if !whole {
+			return access_text("the file has a copy order for key ", access_key_text(o.name), " that leaves out one of its copies")
+		}
+		access_name_add(&covered, o.owner, o.name)
+		if len(pruned) < 2 {
+			continue
+		}
+		cp := access_load_registry(dbi, e, o.name)
+		if cp == nil || len(cp.copies) != len(pruned) {
+			return access_text("the file has a copy order for key ", access_key_text(o.name), " that does not match the partitions holding it")
+		}
+		for id, i in pruned {
+			rank[id] = u32(i + 1)
+		}
+		base := label_copy_seq
+		matched := true
+		for &c in cp.copies {
+			if r := rank[c.label]; r != 0 {
+				c.seq = base + u64(r)
+			} else {
+				matched = false
+			}
+		}
+		for id in pruned {
+			rank[id] = 0
+		}
+		label_copy_seq += u64(len(pruned))
+		if !matched {
+			return access_text("the file has a copy order for key ", access_key_text(o.name), " that does not match the partitions holding it")
+		}
+	}
+	if dbi < len(label_dbs) {
+		for name in label_dbs[dbi].copies {
+			if !access_name_has(&covered, 0, transmute([]u8)name) {
+				return access_load_unordered(transmute([]u8)name)
+			}
+		}
+	}
+	for k in 1 ..< len(ld.owners) {
+		s := owner_space_of(ld.owners[k], dbi)
+		if s == nil || s.copies == nil {
+			continue
+		}
+		for name in s.copies {
+			if !access_name_has(&covered, u64(k), transmute([]u8)name) {
+				return access_load_unordered(transmute([]u8)name)
+			}
+		}
+	}
+	for _, names in ld.dead {
+		for _, d in names^ {
+			if access_name_has(&covered, d.owner, d.name) {
+				continue
+			}
+			e := ld.owners[d.owner] if d.owner > 0 else nil
+			access_load_live(dbi, e, d.name, &live)
+			if len(live) + len(d.labels) >= 2 {
+				return access_load_unordered(d.name)
+			}
+		}
+	}
+	access_load_clear_db()
+	ld.db = -1
+	ld.db_keys = 0
+	ld.in_part = false
+	ld.part = nil
+	ld.ordered = false
+	return ""
+}
+
+access_flush_everything :: proc() {
+	if owners_on {
+		doomed := make([dynamic]^Owner_Part, context.temp_allocator)
+		for dbi in 0 ..< len(owner_dbs) {
+			for sp in owner_dbs[dbi].spaces {
+				for k in 0 ..< int(sp.nparts) {
+					append(&doomed, owner_space_at(sp, k))
+				}
+			}
+		}
+		for q in doomed {
+			owner_part_flush(q, false, false)
+		}
+	}
+	db_flush_all()
+}
+
+access_flush_everything_ran :: proc() -> bool {
+	if !labels_on {
+		return true
+	}
+	if !access.top {
+		return false
+	}
+	return !owners_on || (!owner_user() && !access.owner_named)
 }
 
 access_save_scheme :: proc() -> bool {
