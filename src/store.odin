@@ -1123,8 +1123,81 @@ db_rehash_finish :: proc "contextless" (db: ^Db) {
 
 @(private = "file")
 db_rehash_start :: proc "contextless" (db: ^Db, cap: int) {
-	db.t[1] = table_alloc(cap)
+	db.t[1] = table_alloc_for(db, cap)
 	db_rehash_begin(db)
+}
+
+table_alloc_for :: proc "contextless" (db: ^Db, cap: int) -> Table {
+	if db.role & DB_ROLE_HEAP != 0 {
+		return table_alloc_owner(db, cap)
+	}
+	return table_alloc(cap)
+}
+
+@(cold)
+table_alloc_owner :: #force_no_inline proc "contextless" (db: ^Db, cap: int) -> Table {
+	if cap == TABLE_MIN_CAP && owner_compact {
+		lanes := TABLE_SHORT_FIRST
+		if db.t[0].region != nil {
+			lanes = table_lanes(&db.t[0]) * 2
+		}
+		if lanes < TABLE_SHORT_FULL {
+			return table_alloc_short(lanes)
+		}
+	}
+	if cap <= TABLE_HEAP_MAX_CAP {
+		return table_alloc_heap(cap)
+	}
+	t := table_alloc(cap)
+	t.warm_at = TABLE_COLD_WARM
+	return t
+}
+
+table_lanes :: #force_inline proc "contextless" (t: ^Table) -> int {
+	return len(t.slots)
+}
+
+table_alloc_short :: proc "contextless" (lanes: int) -> (t: Table) {
+	size := GROUP_SLOTS + lanes * SLOT_BYTES
+	base := ([^]u8)(runtime.heap_alloc(size, true))
+	if base == nil {
+		store_fatal("cannot allocate the key table")
+	}
+	intrinsics.atomic_add_explicit(&storage_table_bytes, size, .Relaxed)
+	keys := ([^]Key_Handle)(&base[GROUP_SLOTS])[:lanes]
+	vals := ([^]Val_Handle)(&base[GROUP_SLOTS + lanes * size_of(Key_Handle)])[:lanes]
+	metas := ([^]Slot_Meta)(&base[GROUP_SLOTS + lanes * (size_of(Key_Handle) + size_of(Val_Handle))])[:lanes]
+	t.region = base
+	t.size = size
+	t.ctrl = base
+	t.slots = soa_zip(meta = metas, key = keys, val = vals)
+	t.groups = 1
+	t.pmask = 0
+	t.cap = TABLE_MIN_CAP
+	t.growth = lanes
+	t.warm_at = TABLE_HEAP_WARM
+	return
+}
+
+@(cold)
+db_table_compact :: #force_no_inline proc "contextless" (db: ^Db) {
+	t := &db.t[0]
+	if !owner_compact || db.role & DB_ROLE_HEAP == 0 || db.rehash_idx >= 0 || t.region == nil || t.cap != TABLE_MIN_CAP || table_lanes(t) != TABLE_MIN_CAP || t.tombs != 0 {
+		return
+	}
+	full := group_full(group_load(t.ctrl, 0))
+	if full == 0 || full >= u32(1) << TABLE_SHORT_KEEP {
+		return
+	}
+	short := table_alloc_short(TABLE_SHORT_SHRINK)
+	for i in 0 ..< TABLE_SHORT_KEEP {
+		short.ctrl[i] = t.ctrl[i]
+		short.slots[i] = t.slots[i]
+	}
+	short.live = t.live
+	short.growth = TABLE_SHORT_SHRINK - t.live
+	table_detach(t)
+	t^ = short
 }
 
 @(private = "file")
@@ -1189,7 +1262,7 @@ db_warm :: proc "contextless" (db: ^Db, deadline: i64) {
 @(cold)
 db_make_room :: #force_no_inline proc "contextless" (db: ^Db) -> ^Table {
 	if db.t[0].region == nil && db.rehash_idx < 0 {
-		db.t[0] = table_alloc(TABLE_MIN_CAP)
+		db.t[0] = table_alloc_for(db, TABLE_MIN_CAP)
 		return &db.t[0]
 	}
 	db_rehash_finish(db)

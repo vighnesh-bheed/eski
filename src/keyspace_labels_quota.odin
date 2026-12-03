@@ -11,6 +11,33 @@ label_quota_active :: #force_inline proc "contextless" () -> bool {
 	return len(label_quotas) > 0
 }
 
+label_partition_bytes :: proc "contextless" (p: ^Db) -> int {
+	return key_table_charge(p) + p.slab.live + p.heap_bytes
+}
+
+key_table_charge :: proc "contextless" (p: ^Db) -> int {
+	live := db_size_of(p)
+	if live == 0 {
+		return 0
+	}
+	heap := p.role & DB_ROLE_HEAP != 0
+	if heap && owner_compact && live <= TABLE_SHORT_FULL / 2 {
+		lanes := TABLE_SHORT_FIRST
+		for lanes < live {
+			lanes *= 2
+		}
+		return GROUP_SLOTS + lanes * SLOT_BYTES
+	}
+	cap := TABLE_MIN_CAP
+	for live > cap - cap / 8 {
+		cap *= 2
+	}
+	if heap && cap <= TABLE_HEAP_MAX_CAP {
+		return table_heap_size(cap)
+	}
+	return table_alloc_size(cap)
+}
+
 object_charged :: #force_inline proc "contextless" (db: ^Db, real, charge: int) {
 	db.heap_bytes += charge
 	db_used_memory += real

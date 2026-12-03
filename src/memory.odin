@@ -253,6 +253,7 @@ mem_overhead :: proc() -> (mh: Mem_Overhead) {
 			mh.rehash_count += 1
 		}
 	}
+	mh.keys += owner_keys_total
 	mh.overhead = total
 	mh.dataset = used - total
 	mh.peak_perc = f32(used) * 100 / f32(max(mh.peak, 1))
