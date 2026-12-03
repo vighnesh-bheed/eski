@@ -205,7 +205,7 @@ The inventory below is generated from the running server's `COMMAND DOCS` metada
 
 <!-- BEGIN GENERATED COMMANDS -->
 
-The running executable registers **237 top-level commands** and **333 commands including subcommands**. Compatibility stubs remain subject to the exclusions above. [Arguments and metadata summaries](docs/commands.md) come from `COMMAND DOCS`; every name below is cross-checked against `COMMAND LIST`.
+The running executable registers **296 top-level commands** and **420 commands including subcommands**. Compatibility stubs remain subject to the exclusions above. [Arguments and metadata summaries](docs/commands.md) come from `COMMAND DOCS`; every name below is cross-checked against `COMMAND LIST`.
 
 | Group | Registered commands and subcommands |
 | --- | --- |
