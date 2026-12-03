@@ -392,6 +392,15 @@ multis_recorded :: proc(s: Vset, object: u32, o: Owner, set: ^Name_Set, ranks: [
 	return true
 }
 
+load_drop :: proc(ctx: ^Load_Context, s: Vset) {
+	for &o in ctx.objects {
+		if o.set == s {
+			o.set = nil
+		}
+	}
+	destroy(s)
+}
+
 load_finish :: proc(ctx: ^Load_Context) -> Decode_Error {
 	for &o in ctx.objects {
 		if o.set != nil {

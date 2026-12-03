@@ -626,6 +626,90 @@ remove_owner :: proc(s: Vset, o: Owner, labels: ^[dynamic]lbl.Id = nil) -> (remo
 	return
 }
 
+owner_part_move :: proc(src: Vset, dst: Vset, p: ^Part_Head, dscope: ^Owner_Scope) -> Error {
+	sidx := src.lab.owners
+	didx := dst.lab.owners
+	if !scope_reserve(dscope, u32(dscope.part_len) + 1) {
+		return .Out_Of_Memory
+	}
+	id, ok := owner_id_take(didx)
+	if !ok {
+		return .Out_Of_Memory
+	}
+	sscope := owner_scope(src, p.owner)
+	sni := scope_index(sscope)
+	dni := scope_index(dscope)
+	for i in 0 ..< p.count {
+		slot := p.order[i]
+		name := part_element_name(p, slot)
+		index_remove(src, &sni, name, Ref{slot = slot, part = p.id})
+		index_add(dst, &dni, name, Ref{slot = slot, part = id})
+	}
+	scope_remove(sscope, p)
+	owner_id_give(sidx, p.id)
+	c := part_charge(src, p)
+	moved := usable_size(p) + c.bytes
+	sidx.ledger.bytes -= moved
+	didx.ledger.bytes += moved
+	c.root = &didx.ledger
+	p.id = id
+	didx.parts[id - OWNER_PART_BASE] = p
+	scope_insert(dscope, p)
+	src.lab.total -= p.count
+	dst.lab.total += p.count
+	src.version += 1
+	dst.version += 1
+	if sscope.part_len == 0 {
+		owner_scope_drop(src, sscope)
+	}
+	return .None
+}
+
+owners_clash :: proc "contextless" (dst: Vset, src: Vset) -> bool {
+	idx := src.lab.owners
+	for i in 0 ..< idx.slot_cap {
+		sl := idx.slots[i]
+		if sl.owner == SHARED {
+			continue
+		}
+		for j in 0 ..< sl.scope.part_len {
+			if part_at_scope(dst, sl.scope.parts[j].label, sl.owner) != nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+owners_absorb :: proc(dst: Vset, src: Vset) -> Error {
+	write_fence(dst)
+	write_fence(src)
+	didx, err := owners_attach(dst)
+	if err != .None {
+		return err
+	}
+	for src.lab.owners != nil {
+		idx := src.lab.owners
+		scope: ^Owner_Scope
+		for i in 0 ..< idx.slot_cap {
+			if idx.slots[i].owner != SHARED {
+				scope = idx.slots[i].scope
+				break
+			}
+		}
+		dscope := owner_scope(dst, scope.owner)
+		if dscope == nil {
+			if dscope, err = owner_scope_make(dst, didx, scope.owner); err != .None {
+				return err
+			}
+		}
+		if err = owner_part_move(src, dst, scope.parts[scope.part_len - 1], dscope); err != .None {
+			return err
+		}
+	}
+	return .None
+}
+
 owners_destroy :: proc(s: Vset) {
 	idx := s.lab.owners
 	for i in 0 ..< idx.slot_cap {

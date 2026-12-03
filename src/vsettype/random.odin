@@ -82,6 +82,13 @@ rand_below :: proc "contextless" (n: u64) -> u64 {
 	}
 }
 
+random_member :: proc "contextless" (s: Vset) -> (slot: u32, ok: bool) {
+	if s == nil || s.count == 0 {
+		return NIL_SLOT, false
+	}
+	return s.order[rand_below(u64(s.count))], true
+}
+
 repeat_total :: #force_inline proc "contextless" (count: i64) -> u64 {
 	if count >= 0 {
 		return 0
