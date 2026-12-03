@@ -743,6 +743,41 @@ watch_db_replaced :: proc(emptied: ^Db, replaced: ^Db) {
 	}
 }
 
+watch_sees :: #force_inline proc(entry: ^Watched_Key, db: ^Db) -> bool {
+	return access_dominates(entry.label, db.label) && (!owners_on || ow.sees(entry.owner, db.owner))
+}
+
+watch_flush_views :: proc(dbi: int) {
+	if watch_total == 0 {
+		return
+	}
+	for id in 0 ..< len(watch_dbs) {
+		if dbi >= 0 && id != dbi {
+			continue
+		}
+		for _, wk in watch_dbs[id] {
+			key := transmute([]u8)wk.key
+			for w in wk.watchers {
+				if .Dirty_Cas in w.c.txf {
+					continue
+				}
+				entry := &w.c.tx.watched[w.idx]
+				exists, expired := label_key_state(id, key, entry.label, entry.owner)
+				if !exists {
+					continue
+				}
+				if !expired || !entry.expired {
+					watch_mark(w.c)
+				} else {
+					entry.expired = false
+					entry.present = false
+				}
+			}
+		}
+	}
+	watch_dirty_victims()
+}
+
 watch_flush :: proc(db: ^Db) {
 	if watch_total == 0 {
 		return

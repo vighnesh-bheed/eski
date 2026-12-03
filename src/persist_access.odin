@@ -326,6 +326,30 @@ access_aof_failed :: proc() {
 	}
 }
 
+access_forget_aof_cron :: proc() {
+	if !owners_on || access_forget_aof_due_ms == 0 {
+		return
+	}
+	if aof.state == .Disabled && owners_forget_aof_delay > 0 && srv.now_ms < access_forget_aof_due_ms {
+		return
+	}
+	if aof.state == .Disabled && owners_forget_aof_delay > 0 {
+		access_forget_warn_aof()
+	}
+	if aof.state == .Disabled || owners_forget_aof_delay <= 0 || access_forget_seq <= access_forget_in_aof {
+		access_forget_aof_due_ms = 0
+		return
+	}
+	if srv.now_ms < access_forget_aof_due_ms || pst.child_pid > 0 || pst.loading || aof.loading || aof.state != .Enabled {
+		return
+	}
+	access_forget_aof_due_ms = 0
+	plog(LOG_NOTICE, "Rewriting the append-only file after OWNERS FORGET")
+	if !aof_rewrite_background() {
+		access_aof_failed()
+	}
+}
+
 access_forget_in_snapshot_value :: proc() -> u64 {
 	if !access_snapshots_on() && !access_snapshot_file_present() {
 		return access_forget_seq
@@ -369,6 +393,12 @@ access_forget_cron :: proc() {
 	if !persist_bgsave() {
 		access_snapshot_failed()
 	}
+}
+
+access_info_forget :: proc(b: ^[dynamic]u8) {
+	info_line_int(b, "owners_forget_sequence", i64(access_forget_seq))
+	info_line_int(b, "owners_forget_in_snapshot", i64(access_forget_in_snapshot_value()))
+	info_line_int(b, "owners_forget_in_aof", i64(access_forget_in_aof_value()))
 }
 
 access_put_uint :: proc(w: ^rdb.Writer, v: u64) {

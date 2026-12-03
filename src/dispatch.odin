@@ -226,7 +226,15 @@ execute :: #force_inline proc(c: ^Conn, argv: [][]u8) {
 	execute_slot(c, argv, lookup_entry(argv[0]))
 }
 
-execute_slot :: proc(c: ^Conn, argv: [][]u8, slot: ^Cmd_Slot) {
+execute_slot :: proc(c: ^Conn, argv_in: [][]u8, slot_in: ^Cmd_Slot) {
+	argv, slot := argv_in, slot_in
+	if labels_on {
+		ok: bool
+		argv, slot, ok = access_enter(c, argv, slot)
+		if !ok {
+			return
+		}
+	}
 	resolved := slot.cmd if slot != nil else nil
 	diagnostics_command_begin(resolved.name if resolved != nil else "unknown", argv)
 	defer diagnostics_command_end()
@@ -304,6 +312,9 @@ execute_gate :: #force_no_inline proc(c: ^Conn, cmd: ^Command, st: ^Cmd_Hot, arg
 
 @(cold)
 execute_hooked :: #force_no_inline proc(c: ^Conn, slot: ^Cmd_Slot, argv: [][]u8) {
+	if labels_on && !access_admit(c, slot, argv) {
+		return
+	}
 	cmd := slot.cmd
 	st := slot.stats
 	stat_cur = nil
@@ -366,6 +377,19 @@ execute_hooked :: #force_no_inline proc(c: ^Conn, slot: ^Cmd_Slot, argv: [][]u8)
 		return
 	}
 	db_cur = c.db
+	if labels_on {
+		if refusal := keyspace_label_enter(c, cmd, argv); refusal != "" {
+			keyspace_label_leave()
+			stat_cur = nil
+			reply_error(c, refusal)
+			tx_flag(c)
+			stat_reject(st, argv)
+			if ps_exec != nil {
+				pubsub_after(c, nil, nil)
+			}
+			return
+		}
+	}
 	store_no_touch = .No_Touch in c.flags && cmd.handler != cmd_touch
 	pending := c.wlen - c.wpos
 	dirty := pst.dirty

@@ -1246,6 +1246,78 @@ owner_part_flush :: proc(p: ^Owner_Part, lazy: bool, watch: bool) -> int {
 	return n
 }
 
+owner_flush :: proc(home: ^Db, all: bool, lazy: bool) -> i64 {
+	removed: i64 = 0
+	user := owner_user()
+	everything := access.top && !user && !access.owner_named
+	if everything {
+		watch_flush_views(-1 if all else home.id)
+	}
+	if !user || everything {
+		n := len(db_parts)
+		for k in 0 ..< n {
+			p := db_parts[k]
+			if !all && p.id != home.id {
+				continue
+			}
+			if !everything && !access.label_top && p.label != access.id {
+				continue
+			}
+			removed += i64(db_size_of(p))
+			if !everything {
+				watch_flush(p)
+			}
+			db_flush_in(p, lazy)
+			if !everything {
+				label_tracking_flush(p.label)
+			}
+		}
+	}
+	doomed := make([dynamic]^Owner_Part, context.temp_allocator)
+	if everything {
+		for dbi in 0 ..< len(owner_dbs) {
+			if !all && dbi != home.id {
+				continue
+			}
+			for sp in owner_dbs[dbi].spaces {
+				for k in 0 ..< int(sp.nparts) {
+					append(&doomed, owner_space_at(sp, k))
+				}
+			}
+		}
+		for q in doomed {
+			removed += i64(owner_part_flush(q, lazy, false))
+		}
+		tracking_flush()
+		return removed
+	}
+	if !user || access.owner_entry == nil {
+		return removed
+	}
+	e := access.owner_entry
+	for dbi in 0 ..< len(owner_dbs) {
+		if !all && dbi != home.id {
+			continue
+		}
+		sp := owner_space_of(e, dbi)
+		if sp == nil {
+			continue
+		}
+		for k in 0 ..< int(sp.nparts) {
+			q := owner_space_at(sp, k)
+			if access.label_top || q.db.label == access.id {
+				append(&doomed, q)
+			}
+		}
+	}
+	for q in doomed {
+		label := q.db.label
+		removed += i64(owner_part_flush(q, lazy, true))
+		label_tracking_flush(label, e.number)
+	}
+	return removed
+}
+
 owner_swap :: proc(a, b: int) {
 	if owner_dbs == nil {
 		return
@@ -1290,6 +1362,31 @@ owner_active_expire :: proc(deadline: i64) -> bool {
 		}
 	}
 	return false
+}
+
+owner_field_tick :: proc(deadline: i64, now: u64) {
+	list := &owner_active[.Field]
+	budget := len(list)
+	next := &owner_active_next[.Field]
+	for budget > 0 && len(list) > 0 && now_ns() < deadline {
+		budget -= 1
+		if next^ >= len(list) {
+			next^ = 0
+		}
+		p := list[next^]
+		d := owner_db(p)
+		if ht.registry_len(d.hreg) == 0 {
+			owner_active_drop(p, .Field)
+			continue
+		}
+		next^ += 1
+		if ht.registry_next_expire(d.hreg) > now {
+			continue
+		}
+		owner_touch(d)
+		hash_expire_partition(d, now)
+		owner_settle()
+	}
 }
 
 owner_resize_tick :: proc(k: Owner_Active, deadline: i64) {

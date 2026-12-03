@@ -9,6 +9,40 @@ JSON_MODULE_VERSION :: 81000
 @(private = "file")
 json_workspace: jsondoc.Workspace
 
+@(private = "file")
+json_commands := [?]Command {
+	{"json.arrappend", cmd_json, -3},
+	{"json.arrindex", cmd_json, -4},
+	{"json.arrinsert", cmd_json, -5},
+	{"json.arrlen", cmd_json, -2},
+	{"json.arrpop", cmd_json, -2},
+	{"json.arrtrim", cmd_json, 5},
+	{"json.clear", cmd_json, -2},
+	{"json.debug", cmd_json, -2},
+	{"json.del", cmd_json, -2},
+	{"json.forget", cmd_json, -2},
+	{"json.get", cmd_json, -2},
+	{"json.merge", cmd_json, -4},
+	{"json.mget", cmd_json, -3},
+	{"json.mset", cmd_json, -4},
+	{"json.numincrby", cmd_json, 4},
+	{"json.nummultby", cmd_json, 4},
+	{"json.numpowby", cmd_json, 4},
+	{"json.objkeys", cmd_json, -2},
+	{"json.objlen", cmd_json, -2},
+	{"json.resp", cmd_json, -2},
+	{"json.set", cmd_json, -4},
+	{"json.strappend", cmd_json, -3},
+	{"json.strlen", cmd_json, -2},
+	{"json.toggle", cmd_json, 3},
+	{"json.type", cmd_json, -2},
+}
+
+@(init)
+register_json_commands :: proc "contextless" () {
+	register_commands(json_commands[:])
+}
+
 json_write :: proc "contextless" (op: jsondoc.Operation) -> bool {
 	switch op {
 	case .Set, .Merge, .Mset, .Arr_Append, .Arr_Insert, .Arr_Pop, .Arr_Trim, .Clear, .Del,

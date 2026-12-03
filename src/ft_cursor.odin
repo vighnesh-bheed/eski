@@ -101,6 +101,14 @@ ft_cursor_free_cells :: proc(cells: []FT_Cell) {
 	}
 }
 
+ft_cursor_refresh :: proc(cursor: ^FT_Cursor) {
+	cursor.deadline = mono_posix_ns() + u64(cursor.idle_ms) * 1_000_000
+}
+
+ft_cursor_expired :: proc(cursor: ^FT_Cursor, now: u64) -> bool {
+	return now >= cursor.deadline
+}
+
 ft_cursor_delete :: proc(cursor: ^FT_Cursor) {
 	a := vt.ledger_allocator(&search_memory)
 	if ft_cursor_reap_next == cursor {
@@ -194,4 +202,30 @@ ft_cursor_remove_user :: proc(user: ^Acl_User) {
 		}
 		cursor = next
 	}
+}
+
+ft_cursor_count_for_index :: proc(index: ^Search_Index) -> int {
+	total := 0
+	for _, bucket in index.cursors {
+		total += len(bucket.items)
+	}
+	return total
+}
+
+ft_cursor_collect :: proc(index: ^Search_Index, owner: FT_Cursor_Owner) -> int {
+	bucket := index.cursors[owner]
+	if bucket == nil {
+		return 0
+	}
+	expired := make([dynamic]^FT_Cursor, context.temp_allocator)
+	now := mono_posix_ns()
+	for _, cursor in bucket.items {
+		if ft_cursor_expired(cursor, now) {
+			append(&expired, cursor)
+		}
+	}
+	for cursor in expired {
+		ft_cursor_delete(cursor)
+	}
+	return len(expired)
 }

@@ -137,6 +137,18 @@ search_alias_owner_present :: proc(owner: ow.Owner) -> bool {
 	return false
 }
 
+search_alias_flush :: proc(scope: ow.Scope, all_scopes: bool) -> i64 {
+	n: i64
+	for alias in search_aliases_ordered() {
+		if all_scopes || (alias.scope.owner == scope.owner &&
+		   (alias.scope.label == scope.label || (owners_on && access.label_top))) {
+			search_alias_drop(alias)
+			n += 1
+		}
+	}
+	return n
+}
+
 cmd_ft_aliasadd :: proc(c: ^Conn, argv: [][]u8) {
 	search_alias_change(c, argv, false)
 }

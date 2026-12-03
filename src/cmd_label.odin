@@ -960,6 +960,16 @@ cmd_context :: proc(c: ^Conn, argv: [][]u8) {
 	}
 }
 
+label_script_denied :: proc(cmd: ^Command, argv: [][]u8) -> bool {
+	if cmd.handler == cmd_label {
+		return len(argv) < 2 || !(eq_nocase(argv[1], "whoami") || eq_nocase(argv[1], "help"))
+	}
+	if cmd.handler == cmd_context {
+		return len(argv) < 2 || !eq_nocase(argv[1], "help")
+	}
+	return false
+}
+
 @(private = "file")
 label_commands := [?]Command{{"label", cmd_label, -2}, {"context", cmd_context, -2}}
 
