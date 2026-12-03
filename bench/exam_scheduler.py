@@ -908,7 +908,8 @@ class Scheduler:
                                 BENCH_DRAGONFLY_THREADS=str(self.model['identity']['config']['dragonfly_threads']),
                                 BENCH_MEMTIER_IMAGE=images['memtier'], BENCH_RUN_ID=run_id,
                                 BENCH_SPEC_CACHE=str(directory / 'probe-cache'),
-                                BENCH_OUTPUT_DIR=str(directory / 'run'), BENCH_OWNER_EVENTS=str(directory / 'owners.jsonl')).items():
+                                BENCH_OUTPUT_DIR=str(directory / 'run'), BENCH_OWNER_EVENTS=str(directory / 'owners.jsonl'),
+                                BENCH_REPETITION=str(row['repetition'])).items():
             env[name] = value
         for role, name in (('valkey', 'BENCH_VALKEY_IMAGE'), ('dragonfly', 'BENCH_DRAGONFLY_IMAGE'), ('eski-docker', 'BENCH_ESKI_IMAGE')):
             if role in images:

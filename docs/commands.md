@@ -278,6 +278,12 @@ Regenerate with `python3 -I test/readme_tables.py`; verify with `python3 -I test
 | `MEMORY STATS` | — | Returns details about memory usage. |
 | `MEMORY USAGE` | `<key> [SAMPLES <count>]` | Estimates the memory usage of a key. |
 | `MONITOR` | — | Listens for all requests received by the server in real-time. |
+| `OWNERS` | — | A container for commands that manage the owners of private data. |
+| `OWNERS FORGET` | `<id>` | Removes every key, element, context, cached token and slow log entry of an owner, closes its connections and drops its id. |
+| `OWNERS HELP` | — | Returns helpful text about the different subcommands. |
+| `OWNERS INFO` | `<id>` | Returns the keys, elements, bytes, partitions, labels and quota of an owner. |
+| `OWNERS LIST` | `<cursor> [COUNT <count>]` | Iterates over the ids of the owners holding data. |
+| `OWNERS QUOTA` | `<id> [LIMIT <bytes>]` | Returns or sets the memory quota of an owner. |
 | `SAVE` | — | Synchronously saves the database(s) to disk. |
 | `SHUTDOWN` | `[(NOSAVE \| SAVE)] [NOW] [FORCE] [ABORT]` | Synchronously saves the database(s) to disk and shuts down the server. |
 | `SLOWLOG` | — | A container for slow log commands. |

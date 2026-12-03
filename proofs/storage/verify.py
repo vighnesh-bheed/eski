@@ -105,8 +105,15 @@ def corpus():
              'non_power_of_two_tables': 0, 'partial_batches': 0, 'zero_budget_batches': 0, 'queries': 0,
              'deletions': 0, 'timed_insertions': 0, 'deadline_set': 0, 'deadline_cleared': 0,
              'deadline_rewritten': 0, 'same_home_and_tag_keys': 0, 'rollback_record_seed_failures': 0,
-             'rejected_free_ownership_checks': 0}
-    src, dst, cursor, logical = [], [], -1, {}
+             'rejected_free_ownership_checks': 0, 'heap_role_operations': 0, 'heap_key_insertions': 0,
+             'twelve_byte_insertions': 0, 'untimed_slab_key_insertions': 0, 'heap_tables': 0,
+             'mapped_tables_under_heap_role': 0, 'crossings_to_mapped': 0, 'crossings_to_heap': 0,
+             'production_begins': 0, 'production_make_rooms': 0, 'synchronous_migrations': 0,
+             'short_timed_heap_hits': 0, 'short_tables': 0, 'ladder_steps': 0, 'insert_make_rooms': 0,
+             'compactions': 0, 'compactions_refused': 0, 'short_erasures': 0, 'short_claims_after_erase': 0,
+             'short_rows': 0}
+    src, dst, cursor, logical, role = [], [], -1, {}, 0
+    shape = {'src': 0, 'dst': 0, 'compact': False}
     tokens, limit, initialized = {}, 0, False
     scan = {'cursor': None, 'returned': set(), 'stable': None}
 
@@ -482,6 +489,26 @@ def procedure(text, name):
             depth -= 1
         i += 1
     return text[start:i] + '\n'
+
+
+CONSTANTS = ('DB_ROLE_HEAP', 'DB_ROLE_OWNER', 'REHASH_SYNC_CAP', 'ENTRY_RING', 'BIG_STR_BYTES', 'STRING_DOUBLING_LIMIT',
+             'TABLE_SHORT_FIRST', 'TABLE_SHORT_FULL', 'TABLE_SHORT_KEEP', 'TABLE_SHORT_SHRINK')
+PROCEDURES = ('Entry', 'mem_alloc', 'mem_free', 'key_store', 'key_store_heap', 'key_store_timed', 'key_store_timed_heap',
+              'key_release', 'key_restore', 'key_set_deadline', 'db_locate', 'db_erase', 'db_rehash_swap',
+              'db_rehash_groups', 'db_rehash_finish', 'db_rehash_start', 'table_alloc_for', 'db_rehash_begin',
+              'db_drop_next', 'db_make_room', 'scan_take_home', 'scan_round', 'big_new', 'big_attach', 'val_release',
+              'entry_load', 'entry_view', 'entry_store', 'entry_store_heap', 'entry_append', 'entry_append_heap',
+              'entry_heap_open', 'entry_heap_close', 'string_grown_capacity', 'entry_setrange', 'db_move_heap',
+              'table_alloc_owner', 'table_lanes', 'table_alloc_short', 'db_table_compact')
+SLAB_CONSTANTS = ('SLAB_UNIT', 'SLAB_MAX', 'SLAB_CLASSES')
+SLAB_DECLARATIONS = (('slab_class_size', ':='), ('slab_class', '::'), ('slab_size_of', '::'))
+
+
+def constant(text, name):
+    found = re.findall(rf'^{name} :: [^\n]*$', text, re.M)
+    if len(found) != 1:
+        raise AssertionError(f'expected one declaration of {name}')
+    return found[0] + '\n'
 
 
 def overlay(output):
