@@ -99,6 +99,7 @@ conn_reset :: proc(c: ^Conn) {
 	c.reply -= {.Off, .Skip_Next}
 	c.flags = {}
 	acl_conn_reset(c)
+	access_user_changed(c)
 }
 
 cmd_reset :: proc(c: ^Conn, argv: [][]u8) {

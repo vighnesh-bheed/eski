@@ -1071,3 +1071,179 @@ tracking_release_idle :: proc() {
 	delete(trk_bcast_lens_count); trk_bcast_lens_count = nil
 	delete(trk_parsed); trk_parsed = nil
 }
+
+@(private = "file")
+trk_remember_labelled :: proc(bs: ^Trk_Prefix, key: []u8, by_id: i64, label: lb.Id, owner: ow.Owner) {
+	clear(&trk_seen_key)
+	append(&trk_seen_key, ..key)
+	append(&trk_seen_key, u8(u16(label) >> 8), u8(u16(label) & 0xFF))
+	if owners_on {
+		o := u32(owner)
+		append(&trk_seen_key, u8(o >> 24), u8(o >> 16), u8(o >> 8), u8(o))
+	}
+	if at, seen := bs.seen[string(trk_seen_key[:])]; seen {
+		bs.batch[at].by = by_id
+		return
+	}
+	trk_metadata_adjust(bs, -1)
+	composite := string(trk_clone(trk_seen_key[:]))
+	k := string(trk_clone(key))
+	bs.seen[composite] = len(bs.batch)
+	bs.labelled_seen = true
+	append(&bs.batch, Trk_Batch_Key{k, by_id, label, owner})
+	bs.batch_bytes += len(k) + len(composite)
+	trk_metadata_adjust(bs, 1)
+	trk_bcast_dirty = true
+}
+
+@(private = "file")
+trk_scope_sees :: proc(c: ^Conn, l: lb.Label, owner: ow.Owner) -> bool {
+	if !lb.dominates(access_conn_session(c), l) {
+		return false
+	}
+	if !owners_on {
+		return true
+	}
+	if !ow.sees(access_conn_owner(c), owner) {
+		return false
+	}
+	if c.pubsub != nil && c.pubsub.trk_redirect != 0 {
+		if t := trk_conn_lookup(c.pubsub.trk_redirect); t != nil {
+			return lb.dominates(access_conn_session(t), l) && ow.sees(access_conn_owner(t), owner)
+		}
+	}
+	return true
+}
+
+@(private = "file")
+trk_batch_payload_labelled :: proc(b: ^[dynamic]u8, bs: ^Trk_Prefix, c: ^Conn) -> int {
+	skip: i64 = c.id if .Noloop in c.pubsub.trk else 0
+	count := 0
+	last := ""
+	have_last := false
+	for k in bs.batch {
+		if skip != 0 && k.by == skip {
+			continue
+		}
+		l, ok := access_label_of(k.label)
+		if !ok || !trk_scope_sees(c, l, k.owner) {
+			continue
+		}
+		if have_last && last == k.key {
+			continue
+		}
+		last = k.key
+		have_last = true
+		count += 1
+	}
+	clear(b)
+	append(b, '*')
+	trk_put_int(b, i64(count))
+	append(b, "\r\n")
+	have_last = false
+	for k in bs.batch {
+		if skip != 0 && k.by == skip {
+			continue
+		}
+		l, ok := access_label_of(k.label)
+		if !ok || !trk_scope_sees(c, l, k.owner) {
+			continue
+		}
+		if have_last && last == k.key {
+			continue
+		}
+		last = k.key
+		have_last = true
+		trk_put_bulk(b, transmute([]u8)k.key)
+	}
+	return count
+}
+
+@(private = "file")
+trk_invalidate_labelled :: proc(e: ^Trk_Entry, by: ^Conn, label: lb.Id, owner: ow.Owner) {
+	l, _ := access_label_of(label)
+	payload := trk_key_payload(&trk_payload, e.key)
+	kept := 0
+	for id in e.ids {
+		c, ok := trk_conns[id]
+		if !ok {
+			continue
+		}
+		if !trk_scope_sees(c, l, owner) {
+			e.ids[kept] = id
+			kept += 1
+			continue
+		}
+		st := c.pubsub
+		if .Bcast in st.trk {
+			continue
+		}
+		if c == by && .Noloop in st.trk {
+			continue
+		}
+		trk_deliver(c, st, payload, false)
+	}
+	if kept == 0 {
+		trk_unlink(e)
+		trk_free_entry(e)
+		return
+	}
+	trk_items -= len(e.ids) - kept
+	resize(&e.ids, kept)
+}
+
+label_tracking_flush :: proc(label: lb.Id, owner := ow.SHARED) {
+	if tracking_clients == 0 {
+		return
+	}
+	l, _ := access_label_of(label)
+	targets := &trk_targets
+	clear(targets)
+	for _, c in trk_conns {
+		if trk_scope_sees(c, l, owner) {
+			append(targets, c)
+		}
+	}
+	slice.sort_by(targets[:], proc(a, b: ^Conn) -> bool {
+		return a.id < b.id
+	})
+	for c in targets {
+		trk_deliver(c, c.pubsub, nil, true)
+	}
+	if len(targets) > 0 {
+		i := 0
+		for i < len(trk_dense) {
+			e := trk_dense[i]
+			kept := 0
+			for id in e.ids {
+				drop := false
+				for c in targets {
+					if c.id == id {
+						drop = true
+						break
+					}
+				}
+				if !drop {
+					e.ids[kept] = id
+					kept += 1
+				}
+			}
+			if kept == 0 {
+				trk_unlink(e)
+				trk_free_entry(e)
+				continue
+			}
+			trk_items -= len(e.ids) - kept
+			resize(&e.ids, kept)
+			i += 1
+		}
+	}
+	clear(targets)
+	mem_registry_changed()
+}
+
+tracking_bcast_settle :: proc() {
+	if trk_bcast_dirty {
+		trk_flush_bcast()
+	}
+}

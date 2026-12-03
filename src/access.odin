@@ -30,6 +30,19 @@ ERR_OWNER_WATCH_EXEC :: "EXECABORT Transaction discarded because of: the command
 ERR_OWNER_OPERATOR :: "ERR this command needs a login with the owner-operator right"
 ERR_OWNER_MIGRATE :: "ERR MIGRATE is off while owner mode is on; move keys with DUMP and RESTORE"
 
+Access :: struct {
+	label:       lb.Label,
+	id:          lb.Id,
+	vis:         ^lb.Visibility,
+	top:         bool,
+	label_top:   bool,
+	operator:    bool,
+	owner_named: bool,
+	ctx:         ^Label_Context,
+	owner:       ow.Owner,
+	owner_entry: ^Owner_Entry,
+}
+
 Access_Conn :: struct {
 	session:        lb.Label,
 	explicit:       bool,
@@ -54,6 +67,13 @@ Access_Conn :: struct {
 
 Access_Conn_State :: struct {
 	using base: Access_Conn,
+	memos:      Access_Conn_Memos,
+}
+
+Access_Conn_Memos :: struct {
+	label: Access_Set_Memo,
+	owner: ^Owner_Entry,
+	seed:  Owner_Stream_Memo,
 }
 
 Owner_Kind :: enum u8 {
@@ -105,6 +125,7 @@ labels_on: bool
 owners_on: bool
 label_scheme: lb.Config
 label_table: lb.Table
+access: Access
 access_arrival: Access_Arrival
 
 @(private = "file")
@@ -160,6 +181,10 @@ access_label_of :: proc "contextless" (id: lb.Id) -> (lb.Label, bool) {
 	return lb.table_label(&label_table, id)
 }
 
+access_visible :: #force_inline proc "contextless" (id: lb.Id) -> bool {
+	return lb.visible(access.vis, id)
+}
+
 access_dominates :: proc "contextless" (reader, data: lb.Id) -> bool {
 	r, rok := lb.table_label(&label_table, reader)
 	d, dok := lb.table_label(&label_table, data)
@@ -181,6 +206,41 @@ scope_compare :: proc "contextless" (reader_owner: ow.Owner, a, b: ow.Scope) -> 
 		return r
 	}
 	return ow.rank(reader_owner, a.owner, b.owner)
+}
+
+scope_format :: proc(b: ^[dynamic]u8, scope: ow.Scope) {
+	if !owners_on {
+		return
+	}
+	if scope.owner == ow.SHARED {
+		sb_str(b, " SHARED")
+		return
+	}
+	text, _ := owner_text(scope.owner)
+	sb_str(b, " OWNER ")
+	sb_str(b, text)
+}
+
+access_scope :: #force_inline proc "contextless" () -> ow.Scope {
+	return ow.Scope{access.id, access.owner}
+}
+
+access_view_owner :: #force_inline proc "contextless" () -> ow.Owner {
+	return ow.EVERY if access.operator else access.owner
+}
+
+access_intern :: proc(l: lb.Label) -> (lb.Id, bool) {
+	if !lb.config_valid(&label_scheme, l) {
+		return lb.ID_NONE, false
+	}
+	id, e := lb.table_intern(&label_table, l)
+	if e != .None {
+		return lb.ID_NONE, false
+	}
+	if access.vis != nil {
+		lb.visibility_refresh(access.vis, &label_table)
+	}
+	return id, true
 }
 
 access_format_label :: proc(b: ^[dynamic]u8, l: lb.Label) -> bool {
@@ -210,11 +270,87 @@ access_trust_name :: proc(l: lb.Label) -> string {
 	return lb.config_trust_name(&label_scheme, int(l.trust))
 }
 
+access_visibility :: #force_inline proc(reader: lb.Id) -> ^lb.Visibility {
+	i := int(reader)
+	if i < len(access_vis_where) {
+		if k := access_vis_where[i]; k != 0 {
+			access_vis_clock += 1
+			s := &access_vis_slots[k - 1]
+			s.stamp = access_vis_clock
+			if s.vis.built < lb.table_count(&label_table) {
+				#force_inline lb.visibility_refresh(&s.vis, &label_table)
+			}
+			return &s.vis
+		}
+	}
+	return access_visibility_slow(reader)
+}
+
+@(private = "file")
+@(cold)
+access_visibility_slow :: #force_no_inline proc(reader: lb.Id) -> ^lb.Visibility {
+	i := int(reader)
+	if i >= len(access_vis_where) {
+		resize(&access_vis_where, max(i + 1, lb.table_count(&label_table)))
+	}
+	access_vis_clock += 1
+	if k := access_vis_where[i]; k != 0 {
+		s := &access_vis_slots[k - 1]
+		s.stamp = access_vis_clock
+		lb.visibility_refresh(&s.vis, &label_table)
+		return &s.vis
+	}
+	victim := -1
+	for &s, k in access_vis_slots {
+		if !s.live {
+			victim = k
+			break
+		}
+		if &s.vis == access.vis {
+			continue
+		}
+		if victim < 0 || s.stamp < access_vis_slots[victim].stamp {
+			victim = k
+		}
+	}
+	s := &access_vis_slots[victim]
+	if s.live {
+		access_vis_where[s.reader] = 0
+		lb.visibility_destroy(&s.vis)
+	}
+	reader_label, _ := lb.table_label(&label_table, reader)
+	lb.visibility_build(&s.vis, &label_table, reader_label)
+	s.reader = reader
+	s.stamp = access_vis_clock
+	s.live = true
+	access_vis_where[i] = u8(victim + 1)
+	return &s.vis
+}
+
+access_conn :: proc(c: ^Conn) -> ^Access_Conn_State {
+	if c.label == nil {
+		c.label = new(Access_Conn_State)
+		client_metadata_sync(c)
+	}
+	return c.label
+}
+
 access_conn_closed :: proc(c: ^Conn) {
 	if c.label != nil {
 		client_metadata_total -= c.label.accounted
 		free(c.label)
 		c.label = nil
+	}
+}
+
+access_user_changed :: proc(c: ^Conn) {
+	if c.label != nil {
+		c.label.memos = {}
+		c.label.explicit = false
+		c.label.session = {}
+		c.label.ran = false
+		c.label.owner_pinned = false
+		c.label.pin_owner = ow.SHARED
 	}
 }
 
@@ -248,6 +384,102 @@ access_may_act_text :: proc(r: ^Acl_Label_Rules, text: []u8) -> bool {
 	return false
 }
 
+access_may_act :: proc(r: ^Acl_Label_Rules, o: ow.Owner) -> bool {
+	switch {
+	case o == ow.EVERY:
+		return false
+	case o == ow.SHARED:
+		return r == nil || r.owners == .None || r.owner_shared
+	}
+	text, known := owner_text(o)
+	return known && access_may_act_text(r, transmute([]u8)text)
+}
+
+access_may_pin :: proc(r: ^Acl_Label_Rules, o: ow.Owner) -> bool {
+	if o == ow.EVERY {
+		return r != nil && r.owner_operator && r.owners == .Any
+	}
+	return access_may_act(r, o)
+}
+
+access_implicit_pin :: proc(r: ^Acl_Label_Rules) -> (ow.Owner, bool) {
+	if r == nil || r.owners == .None {
+		return ow.SHARED, true
+	}
+	if r.owners == .Fixed {
+		e, err := owner_intern(access_fixed_id(r))
+		if err != .None {
+			return ow.SHARED, false
+		}
+		return e.number, true
+	}
+	if r.owner_operator {
+		return ow.EVERY, true
+	}
+	return ow.SHARED, false
+}
+
+access_user_settled :: proc(c: ^Conn) {
+	if !labels_on || !access_holds_push(c) {
+		return
+	}
+	rules := access_rules(c)
+	if rules != nil && (rules.per_command || rules.require_token) {
+		c.close_after = true
+		return
+	}
+	l := lb.ceiling_session(access_ceiling(c.user))
+	if _, interned := access_intern(l); !interned {
+		c.close_after = true
+		return
+	}
+	pin := ow.SHARED
+	if owners_on {
+		o, ok := access_implicit_pin(rules)
+		if !ok {
+			c.close_after = true
+			return
+		}
+		pin = o
+	}
+	a := access_conn(c)
+	a.session = l
+	a.explicit = true
+	if owners_on {
+		a.owner_pinned = true
+		a.pin_owner = pin
+	}
+}
+
+access_pin_bound :: proc(c: ^Conn) {
+	a := access_conn(c)
+	if !a.explicit {
+		a.session = a.bound
+		a.explicit = true
+	}
+	if owners_on && !a.owner_pinned {
+		a.owner_pinned = true
+		a.pin_owner = a.owner
+	}
+}
+
+access_watch_note_label :: proc(c: ^Conn, l: lb.Label, o: ow.Owner = ow.SHARED) {
+	a := access_conn(c)
+	if !a.watching {
+		a.watched = l
+		a.watched_owner = o
+		a.watching = true
+	} else if a.watched != l {
+		a.watch_mixed = true
+	} else if a.watched_owner != o {
+		a.watch_owner_mixed = true
+	}
+}
+
+access_watch_note :: proc(c: ^Conn) {
+	access_watch_note_label(c, access.label, access.owner)
+}
+
 access_watch_differs :: proc(c: ^Conn) -> bool {
 	a := c.label
 	return a != nil && a.watching && (a.watch_mixed || a.watch_owner_mixed || a.watched != a.bound || a.watched_owner != a.owner)
@@ -266,6 +498,14 @@ access_watch_clear :: proc(c: ^Conn) {
 		a.watching = false
 		a.watch_mixed = false
 		a.watch_owner_mixed = false
+	}
+}
+
+access_watch_adopt :: proc() {
+	for c in srv.conns {
+		if c != nil && c.tx != nil && (len(c.tx.watched) > 0 || .Dirty_Cas in c.txf) {
+			access_watch_note_label(c, lb.BOTTOM)
+		}
 	}
 }
 
@@ -309,6 +549,95 @@ access_conn_session :: proc(c: ^Conn) -> lb.Label {
 	return lb.ceiling_session(access_ceiling(c.user))
 }
 
+access_conn_owner :: proc(c: ^Conn) -> ow.Owner {
+	if !owners_on {
+		return ow.SHARED
+	}
+	if c.label != nil && c.label.owner_pinned {
+		return c.label.pin_owner
+	}
+	r := access_rules(c)
+	if r == nil || r.owners == .None {
+		return ow.SHARED
+	}
+	if r.owners == .Fixed {
+		if e := owner_lookup(access_fixed_id(r)); e != nil {
+			return e.number
+		}
+	}
+	return ow.EVERY
+}
+
+access_conn_scope :: proc(c: ^Conn) -> (lb.Label, ow.Owner) {
+	return access_conn_session(c), access_conn_owner(c)
+}
+
+access_sees_conn :: proc(other: ^Conn) -> bool {
+	if !labels_on || access.top {
+		return true
+	}
+	if !lb.dominates(access.label, access_conn_session(other)) {
+		return false
+	}
+	return !owners_on || ow.sees(access_view_owner(), access_conn_owner(other))
+}
+
+access_acl_changed :: proc(self: ^Conn) {
+	if !labels_on {
+		return
+	}
+	label_token_cache_clear()
+	label_contexts_prune()
+	for c in srv.conns {
+		if c == nil || c.label == nil {
+			continue
+		}
+		ceiling := access_ceiling(c.user)
+		a := c.label
+		stale := false
+		if a.explicit {
+			stale = !lb.ceiling_admits(ceiling, a.session)
+		} else if a.ran {
+			stale = !lb.ceiling_admits(ceiling, a.implicit)
+		}
+		if .Multi in c.txf && !lb.ceiling_admits(ceiling, a.bound) {
+			stale = true
+		}
+		if .Monitor in c.flags && !lb.ceiling_admits(ceiling, a.monitor) {
+			stale = true
+		}
+		if owners_on && !stale {
+			stale = access_owner_stale(c)
+		}
+		if stale {
+			acl_evict_conn(c, self)
+		}
+	}
+}
+
+@(private = "file")
+access_owner_stale :: proc(c: ^Conn) -> bool {
+	a := c.label
+	r := access_rules(c)
+	if a.owner_pinned && !access_may_pin(r, a.pin_owner) {
+		return true
+	}
+	if .Multi in c.txf && !access_may_act(r, a.owner) {
+		return true
+	}
+	if a.watching && !access_may_act(r, a.watched_owner) {
+		return true
+	}
+	if c.tx != nil {
+		for w in c.tx.watched {
+			if !access_may_act(r, w.owner) {
+				return true
+			}
+		}
+	}
+	return .Monitor in c.flags && !access_is_operator(r)
+}
+
 @(private = "file")
 access_word :: proc(argv: [][]u8, i: int, word: string) -> bool {
 	return i < len(argv) && eq_nocase(argv[i], word)
@@ -334,6 +663,10 @@ access_persistence_text :: proc "contextless" () -> string {
 		return ERR_OWNER_MIGRATE
 	}
 	return ERR_LABEL_MIGRATE
+}
+
+access_top_refusal :: proc "contextless" () -> string {
+	return ERR_OWNER_OPERATOR if access.label_top else ERR_LABEL_TOP
 }
 
 @(private = "file")
@@ -393,9 +726,188 @@ access_set_resolve :: proc(l: lb.Label, levels, trusts, compartments: u16, memo:
 }
 
 @(private = "file")
+access_set :: #force_inline proc(l: lb.Label, ctx: ^Label_Context, operator: bool, memo: ^Access_Set_Memo = nil) -> bool {
+	levels := u16(len(label_scheme.levels))
+	trusts := u16(lb.config_trust_count(&label_scheme))
+	compartments := u16(len(label_scheme.compartments))
+	id: lb.Id
+	top: bool
+	if memo != nil && access_label_same(memo.label, l) && memo.levels == levels && memo.trusts == trusts && memo.compartments == compartments {
+		id, top = memo.id, memo.top
+	} else {
+		ok: bool
+		id, top, ok = access_set_resolve(l, levels, trusts, compartments, memo)
+		if !ok {
+			return false
+		}
+	}
+	access.label = l
+	access.id = id
+	access.vis = access_visibility(id)
+	access.label_top = top
+	access.operator = operator
+	access.top = access.label_top && (operator || !owners_on)
+	access.ctx = ctx
+	access.owner = ow.SHARED
+	access.owner_named = false
+	access.owner_entry = nil
+	return true
+}
+
+access_reset_to_bottom :: proc() {
+	access_set({}, nil, false)
+}
+
+access_resume :: proc(s: ow.Scope) {
+	l, known := lb.table_label(&label_table, s.label)
+	if !known || !access_set(l, nil, false) {
+		access_reset_to_bottom()
+		return
+	}
+	access.owner = s.owner
+	access.owner_entry = owner_entry(s.owner)
+}
+
+@(private = "file")
 access_text_same :: #force_inline proc "contextless" (a: string, b: []u8) -> bool {
 	if len(a) != len(b) {
 		return false
 	}
 	return #force_inline runtime.memory_equal(raw_data(a), raw_data(b), len(a))
+}
+
+@(private = "file")
+access_owner_quick :: #force_inline proc(c: ^Conn, s: ^Cmd_Slot, args: [][]u8) -> bool {
+	arr := &access_arrival
+	a := c.label
+	r := access_rules(c)
+	if arr.token || arr.pick != .None || access.ctx != nil || .Multi in c.txf || a == nil || r == nil || r.owners != .Fixed {
+		return false
+	}
+	e := a.memos.owner
+	if e == nil || !access_text_same(e.text, access_fixed_id(r)) {
+		return false
+	}
+	access.owner = e.number
+	access.owner_named = false
+	access.owner_entry = e
+	a.owner = e.number
+	a.owner_named = false
+	arr.owner_pin = access_needs_session(s.cmd, args) && !a.owner_pinned
+	return true
+}
+
+@(private = "file")
+access_token_owner :: proc(c: ^Conn, r: ^Acl_Label_Rules) -> (o: ow.Owner, held: ^Owner_Entry, named: bool, msg: string) {
+	arr := &access_arrival
+	switch arr.token_pick {
+	case .None:
+		if r != nil && r.owners == .Any {
+			return ow.SHARED, nil, false, ERR_LABEL_TOKEN
+		}
+		return ow.SHARED, nil, false, ""
+	case .Shared:
+		if !access_may_act(r, ow.SHARED) {
+			return ow.SHARED, nil, false, ERR_LABEL_TOKEN
+		}
+		return ow.SHARED, nil, true, ""
+	case .Text:
+		text := arr.token_buf[:arr.token_len]
+		if !ow.text_valid(text) || !access_may_act_text(r, text) {
+			return ow.SHARED, nil, false, ERR_LABEL_TOKEN
+		}
+		e, err := owner_intern(text, c)
+		if err != .None {
+			return ow.SHARED, nil, false, ERR_OWNER_INVALID
+		}
+		return e.number, e, true, ""
+	}
+	return ow.SHARED, nil, false, ERR_LABEL_TOKEN
+}
+
+@(private = "file")
+access_explicit_owner :: proc(c: ^Conn, r: ^Acl_Label_Rules) -> (ow.Owner, ^Owner_Entry, string) {
+	arr := &access_arrival
+	if arr.pick == .Shared {
+		if !access_may_act(r, ow.SHARED) {
+			return ow.SHARED, nil, ERR_OWNER_INVALID
+		}
+		return ow.SHARED, nil, ""
+	}
+	if !ow.text_valid(arr.text) || !access_may_act_text(r, arr.text) {
+		return ow.SHARED, nil, ERR_OWNER_INVALID
+	}
+	e, err := owner_intern(arr.text, c)
+	if err != .None {
+		return ow.SHARED, nil, ERR_OWNER_INVALID
+	}
+	return e.number, e, ""
+}
+
+access_pin_ran :: #force_inline proc(c: ^Conn) {
+	if access_arrival.pin || access_arrival.owner_pin {
+		access_pin_ran_slow(c)
+	}
+}
+
+@(private = "file")
+access_pin_ran_slow :: proc(c: ^Conn) {
+	arr := &access_arrival
+	if !(arr.pin || arr.owner_pin) || !access_holds_push(c) {
+		return
+	}
+	a := access_conn(c)
+	if arr.pin && !a.explicit {
+		a.session = access.label
+		a.explicit = true
+	}
+	if arr.owner_pin && !a.owner_pinned {
+		a.owner_pinned = true
+		a.pin_owner = access.owner
+	}
+	arr.pin, arr.owner_pin = false, false
+}
+
+access_monitor_sees :: proc(m: ^Conn) -> bool {
+	if !labels_on {
+		return true
+	}
+	if m.label == nil {
+		return false
+	}
+	if owners_on && !access_is_operator(access_rules(m)) {
+		return false
+	}
+	return lb.dominates(m.label.monitor, access.label)
+}
+
+access_publish_scope :: proc() -> ow.Scope {
+	if !labels_on {
+		return ow.SHARED_BOTTOM
+	}
+	return access_scope()
+}
+
+access_subscriber_sees :: #force_inline proc(t: ^Conn, msg: lb.Label, owner: ow.Owner) -> bool {
+	return lb.dominates(access_conn_session(t), msg) && (!owners_on || ow.sees(access_conn_owner(t), owner))
+}
+
+access_counts_subscriber :: #force_inline proc(t: ^Conn) -> bool {
+	return lb.dominates(access.label, access_conn_session(t)) && (!owners_on || ow.sees(access_view_owner(), access_conn_owner(t)))
+}
+
+access_receiver_exact :: #force_inline proc(t: ^Conn) -> bool {
+	return access_conn_session(t) == access.label && (!owners_on || access_conn_owner(t) == access.owner)
+}
+
+access_busy_script: Access
+
+access_busy_sees_script :: proc() -> bool {
+	if !labels_on || access.top {
+		return true
+	}
+	if !lb.dominates(access.label, access_busy_script.label) {
+		return false
+	}
+	return !owners_on || access.operator || access.owner == access_busy_script.owner
 }

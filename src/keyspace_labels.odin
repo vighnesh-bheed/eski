@@ -1,5 +1,6 @@
 package main
 
+import "core:sys/linux"
 import ht "hashtype"
 import lb "label"
 import lp "listpack"
@@ -74,12 +75,70 @@ label_ids: [dynamic]lb.Id
 label_cmd_writes: bool
 label_own_names: [dynamic][]u8
 
+keyspace_labels_enable :: proc() {
+	if label_dbs != nil || len(dbs) == 0 {
+		return
+	}
+	keyspace_fence()
+	label_spec_init()
+	label_dbs = make([]Label_Db, len(dbs))
+	for &ld, i in label_dbs {
+		append(&ld.by_id, &dbs[i])
+		dbs[i].label = lb.BOTTOM_ID
+		ld.sentinel = label_db_new(i, lb.BOTTOM_ID)
+		ld.sentinel.role = LABEL_ROLE_SENTINEL
+		if db_size_of(&dbs[i]) > 0 {
+			label_order_insert(&ld, &dbs[i])
+		}
+	}
+	secret: [8]u8
+	linux.getrandom(secret[:], {})
+	label_stream_secret = (^u64)(&secret[0])^ ~ u64(srv.now_ms) * 0x9E37_79B9_7F4A_7C15
+	if label_stream_seed != 0 {
+		label_stream_secret = label_mix(u64(label_stream_seed))
+	}
+	label_stream_owner = -1
+	tracking_bcast_settle()
+	hooks_update()
+}
+
+label_db_new :: proc(id: int, label: lb.Id) -> ^Db {
+	d := new(Db)
+	d.hreg = new(ht.Registry)
+	d.hreg.owner = d
+	d.sctx = new(st.Context)
+	d.sctx.owner = d
+	d.zctx = new(zt.Context)
+	d.zctx.owner = d
+	db_part_init(d, id)
+	d.label = label
+	return d
+}
+
 label_part :: #force_inline proc "contextless" (dbi: int, id: lb.Id) -> ^Db {
 	ld := &label_dbs[dbi]
 	if int(id) < len(ld.by_id) {
 		return ld.by_id[id]
 	}
 	return nil
+}
+
+label_part_make :: proc(dbi: int, id: lb.Id) -> (^Db, bool) {
+	if p := label_part(dbi, id); p != nil {
+		return p, true
+	}
+	if i64(label_partitions) >= label_partitions_max {
+		return nil, false
+	}
+	ld := &label_dbs[dbi]
+	if int(id) >= len(ld.by_id) {
+		resize(&ld.by_id, int(id) + 1)
+	}
+	p := label_db_new(dbi, id)
+	ld.by_id[id] = p
+	append(&db_parts, p)
+	label_partitions += 1
+	return p, true
 }
 
 label_vt_order :: #force_inline proc "contextless" () -> vt.Access {
@@ -150,6 +209,59 @@ label_stream_put :: proc(s: ^Label_Stream) {
 	lp.random_state = s.list
 	st.set_random_state = s.set
 	zt.sl_rng = s.zset
+}
+
+label_stream_leave_cur :: proc() {
+	label_stream_save()
+	if owner_stream_cur == &owner_stream_pending {
+		owner_stream_commit()
+	}
+}
+
+label_stream_load :: proc(id: lb.Id) {
+	if owner_stream_cur == nil && label_stream_owner == int(id) {
+		return
+	}
+	label_stream_leave_cur()
+	s := label_stream_of(id)
+	label_stream_put(s)
+	label_stream_owner = int(id)
+	owner_stream_cur = nil
+	owner_stream_cur_entry = nil
+}
+
+owner_stream_load :: proc(e: ^Owner_Entry, id: lb.Id, memo: ^Owner_Stream_Memo = nil) {
+	if owner_stream_cur != nil && owner_stream_cur_entry == e && owner_stream_cur_label == id {
+		return
+	}
+	label_stream_leave_cur()
+	s := owner_stream_lazy(e, id, memo)
+	label_stream_put(s)
+	label_stream_owner = -2
+	owner_stream_cur = s
+	owner_stream_cur_entry = e
+	owner_stream_cur_label = id
+}
+
+label_stream_server :: proc() {
+	if label_stream_owner == -1 && owner_stream_cur == nil {
+		return
+	}
+	label_stream_leave_cur()
+	label_stream_put(&label_server_stream)
+	label_stream_owner = -1
+	owner_stream_cur = nil
+	owner_stream_cur_entry = nil
+}
+
+keyspace_label_leave :: #force_inline proc() {
+	label_active = false
+	if owners_on && len(owner_touched) > 0 {
+		owner_settle()
+	}
+	if label_stream_owner != -1 || owner_stream_cur != nil {
+		label_stream_server()
+	}
 }
 
 label_command_writes :: #force_inline proc(cmd: ^Command, spec: ^Cmd_Spec) -> bool {
