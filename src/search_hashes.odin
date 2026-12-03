@@ -46,6 +46,35 @@ search_scope_db :: proc (scope: ow.Scope) -> ^Db {
 	return nil
 }
 
+search_hash_exact :: proc(scope: ow.Scope, name: string) -> ht.Hash {
+	return ht.Hash(search_document_exact(scope, name, false))
+}
+
+search_document_exact :: proc(scope: ow.Scope, name: string, on_json: bool) -> rawptr {
+	value, _ := search_document_with_deadline(scope, name, on_json)
+	return value
+}
+
+search_document_with_deadline :: proc(scope: ow.Scope, name: string, on_json: bool) -> (rawptr, u64) {
+	db := search_scope_db(scope)
+	if db == nil {
+		return nil, 0
+	}
+	return search_document_in(db, name, on_json)
+}
+
+@(private = "file")
+search_document_in :: proc(db: ^Db, name: string, on_json: bool) -> (rawptr, u64) {
+	saved := store_no_touch
+	store_no_touch = true
+	defer store_no_touch = saved
+	search_live_note(.Lookups)
+	if entry := db_find_raw_in(db, transmute([]u8)name); entry != nil && !entry_expired(entry) {
+		return entry_object(entry, .Json if on_json else .Hash), u64(entry.expire_at)
+	}
+	return nil, 0
+}
+
 search_document_live :: proc(value: rawptr, on_json: bool, now: u64) -> bool {
 	if on_json {
 		return value != nil
