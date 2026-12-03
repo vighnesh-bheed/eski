@@ -80,7 +80,11 @@ debug_sleep :: proc(arg: []u8) {
 		return
 	}
 	sleep_microseconds(i64(micros))
-	update_clock()
+	if tx_exec_conn == nil {
+		update_clock()
+	} else {
+		tx_clock_owed = true
+	}
 }
 
 cmd_debug :: proc(c: ^Conn, argv: [][]u8) {
@@ -291,8 +295,13 @@ cmd_swapdb :: proc(c: ^Conn, argv: [][]u8) {
 	}
 	watch_swap(a, b)
 	db_swap(a, b)
-	block_scan_ready(&dbs[a])
-	block_scan_ready(&dbs[b])
+	if labels_on {
+		label_block_scan_db(a)
+		label_block_scan_db(b)
+	} else {
+		block_scan_ready(&dbs[a])
+		block_scan_ready(&dbs[b])
+	}
 	block_note_removed()
 	reply_ok(c)
 }

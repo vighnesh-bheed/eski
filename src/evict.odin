@@ -192,13 +192,13 @@ evict_pick_pool :: proc() -> (db: ^Db, found: bool) {
 	volatile := evict_volatile()
 	for !found {
 		total := 0
-		for &d in dbs {
-			keys := d.expires if volatile else db_size_of(&d)
+		for d in db_parts {
+			keys := d.expires if volatile else db_size_of(d)
 			if keys == 0 {
 				continue
 			}
 			total += keys
-			evict_pool_populate(&d, volatile)
+			evict_pool_populate(d, volatile)
 		}
 		if total == 0 {
 			return nil, false
@@ -223,11 +223,11 @@ evict_pick_pool :: proc() -> (db: ^Db, found: bool) {
 
 @(private = "file")
 evict_pick_random :: proc() -> (db: ^Db, found: bool) {
-	n := len(dbs)
+	n := len(db_parts)
 	volatile := evict_volatile()
 	for _ in 0 ..< n {
 		evict_next_db = (evict_next_db + 1) % n
-		d := &dbs[evict_next_db]
+		d := db_parts[evict_next_db]
 		key: []u8
 		ok: bool
 		if volatile {

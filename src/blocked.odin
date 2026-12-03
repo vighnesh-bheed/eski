@@ -233,14 +233,16 @@ block_db_index :: proc "contextless" (db: ^Db) -> int {
 	}
 	base := uintptr(raw_data(dbs))
 	p := uintptr(db)
-	if p < base {
-		return -1
+	if p >= base {
+		i := int((p - base) / size_of(Db))
+		if i < len(dbs) && &dbs[i] == db {
+			return i
+		}
 	}
-	i := int((p - base) / size_of(Db))
-	if i >= len(dbs) || &dbs[i] != db {
-		return -1
+	if labels_on && db.id >= 0 && db.id < len(dbs) {
+		return db.id
 	}
-	return i
+	return -1
 }
 
 @(private = "file")

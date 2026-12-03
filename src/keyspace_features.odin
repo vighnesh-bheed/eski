@@ -10,6 +10,24 @@ keyspace_features_blocked :: proc(db: int, key: []u8) -> bool {
 	return blocked != nil && len(blocked.waiters) > 0
 }
 
+keyspace_canonical_record :: proc "contextless" (task: ^Keyspace_Task) -> bool {
+	#partial switch task.op {
+	case .Append, .Setrange, .Lpush, .Rpush, .Lpushx, .Rpushx, .Lpop, .Rpop, .Lset, .Linsert, .Ltrim, .Lrem, .Lmove, .Rpoplpush, .Lmpop, .Sadd, .Srem, .Smove, .Setbit, .Bitop, .Bitfield, .Pfadd, .Pfmerge:
+		return true
+	case .Zset:
+		switch task.command_name {
+		case "zadd", "zincrby", "zrem", "zremrangebyrank", "zremrangebyscore", "zremrangebylex", "zpopmin", "zpopmax", "zmpop":
+			return true
+		}
+	case .Key:
+		switch task.command_name {
+		case "copy", "move", "rename", "renamenx":
+			return true
+		}
+	}
+	return false
+}
+
 keyspace_features_aof :: proc(task: ^Keyspace_Task) {
 	if !aof.feed || task.rolled_back {
 		return
@@ -39,6 +57,12 @@ keyspace_features_aof :: proc(task: ^Keyspace_Task) {
 	if task.op == .Set && len(task.argv) == 3 && task.ok {
 		args := [3][]u8{transmute([]u8)string("SET"), task.argv[1], task.argv[2]}
 		aof_feed_argv_direct(task.client.db.id, args[:])
+		return
+	}
+	if keyspace_canonical_record(task) {
+		if task.dirty > 0 {
+			aof_feed_argv_direct(task.client.db.id, task.argv)
+		}
 		return
 	}
 	for state in task.poststates {

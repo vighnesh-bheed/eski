@@ -13,6 +13,7 @@ FIELD_SWEEP_BATCH :: 1000
 hash_db_next: int
 
 hash_tick_due: i64
+hash_owners_first: bool
 
 stat_expired_subkeys: i64
 
@@ -128,8 +129,14 @@ hash_sort_field :: proc(key: []u8, e: ^Entry, field: []u8) -> (val: []u8, ok: bo
 	if h == nil {
 		return nil, false
 	}
-	v, read := ht.get(h, field, hash_now())
+	elsewhere := label_entry_foreign(e)
+	v, read := ht.get(h, field, hash_now(), !elsewhere)
 	if .Live not_in read {
+		if elsewhere {
+			if _, _, held := ht.get_raw(h, field); held {
+				sort_stepped_expired = true
+			}
+		}
 		hash_lazy(key, e, h, read)
 		return nil, false
 	}
@@ -194,7 +201,7 @@ hash_sync :: #force_inline proc "contextless" (db: ^Db, h: ht.Hash) {
 }
 
 @(private)
-hash_done :: #force_inline proc "contextless" (e: ^Entry, h: ht.Hash) {
+hash_done :: #force_inline proc "contextless" (e: ^Entry, h: ht.Hash, index_change: bool = true) {
 	entry_set_encoding(e, hash_obj_encoding(h))
 	hash_sync(e.db, h)
 }
@@ -310,10 +317,10 @@ hash_resize_tick :: proc "contextless" () {
 	scans, moves, grants := 4096, 256, 64
 	empty, visits := 0, 0
 	finished := false
-	for grants > 0 && empty < len(dbs) && visits < 128 && !finished {
+	for grants > 0 && empty < len(db_parts) && visits < 128 && !finished {
 		visits += 1
-		d := &dbs[hash_resize_db_next]
-		hash_resize_db_next = (hash_resize_db_next + 1) % len(dbs)
+		d := db_parts[hash_resize_db_next]
+		hash_resize_db_next = (hash_resize_db_next + 1) % len(db_parts)
 		if d.hreg.resize_head == nil {
 			empty += 1
 			continue

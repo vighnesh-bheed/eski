@@ -120,7 +120,7 @@ mem_storage :: proc "contextless" () -> (m: Storage_Memory) {
 	m.dead_payload = storage_dead_payload
 	m.lazy_payload = lazyfree_pending_bytes()
 	m.lazy_slab_live = lazyfree_pending_slab_bytes()
-	for &d in dbs {
+	for d in db_parts {
 		s := &d.slab
 		if s.base == nil {
 			continue
@@ -207,7 +207,7 @@ mem_sample :: proc() {
 	mem_sample_used = mem_used()
 	mi := mallinfo2()
 	slab_live := lazyfree_pending_slab_bytes()
-	for &d in dbs {
+	for d in db_parts {
 		slab_live += d.slab.live
 	}
 	mapped, retired, _ := ht.maintenance_memory()
@@ -246,8 +246,8 @@ mem_overhead :: proc() -> (mh: Mem_Overhead) {
 	mh.aof = mem_aof_buffer()
 	total := mem_startup + mh.clients + client_registry_memory() + mh.aof + mem_keyspace() + ht.maintenance_metadata() + st.maintenance_metadata() + zt.maintenance_metadata() + intrinsics.atomic_load_explicit(&storage_metadata_owned, .Relaxed) + compute_reserved + keyspace_memory_used() + lua_memory_used() + stat_error_memory() + diagnostics_memory_used()
 	mh.lut = mem_keyspace()
-	for &d in dbs {
-		mh.keys += db_size_of(&d)
+	for d in db_parts {
+		mh.keys += db_size_of(d)
 		if d.rehash_idx >= 0 {
 			mh.rehashing += d.t[0].size
 			mh.rehash_count += 1
