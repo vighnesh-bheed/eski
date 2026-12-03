@@ -23,6 +23,32 @@ foreign _ {
 	vpdpbusd_128 :: proc(acc: I32x4, a: I32x4, b: I32x4) -> I32x4 ---
 }
 
+vnni_kernels :: proc "contextless" (k: ^Kernel_Set) {
+	put(k, .Vector_Set, .Int8, .Cosine, distance_i8_vnni)
+	k[.Vector_Set].score[.Int8][.Cosine] = score_i8_vnni
+	for &f in k {
+		f.dot_i8 = dot_i8_vnni
+		f.dot_u8 = dot_u8_vnni
+	}
+	put(k, .Search, .Int8, .IP, qe_i8_ip_vnni)
+	put(k, .Search, .Int8, .Cosine, qe_i8_cosine_vnni)
+	put(k, .Search, .U8, .IP, qe_u8_ip_vnni)
+	put(k, .Search, .U8, .Cosine, qe_u8_cosine_vnni)
+}
+
+vnni_int8_kernels :: proc "contextless" (k: ^Kernel_Set) {
+	put(k, .Vector_Set, .Int8, .Cosine, distance_i8_vnni_int8)
+	k[.Vector_Set].score[.Int8][.Cosine] = score_i8_vnni_int8
+	for &f in k {
+		f.dot_i8 = dot_i8_vnni_int8
+		f.dot_u8 = dot_u8_vnni_int8
+	}
+	put(k, .Search, .Int8, .IP, qe_i8_ip_vnni_int8)
+	put(k, .Search, .Int8, .Cosine, qe_i8_cosine_vnni_int8)
+	put(k, .Search, .U8, .IP, qe_u8_ip_vnni_int8)
+	put(k, .Search, .U8, .Cosine, qe_u8_cosine_vnni_int8)
+}
+
 @(enable_target_feature = "avx2")
 ld32 :: #force_inline proc "contextless" (p: [^]u8, i: int) -> I32x8 {
 	return intrinsics.unaligned_load((^I32x8)(p[i:]))
@@ -215,8 +241,18 @@ qe_i8_ip_vnni :: proc "contextless" (a: [^]u8, _: f32, b: [^]u8, _: f32, dim: in
 }
 
 @(enable_target_feature = "avx2,avxvnni,-slow-unaligned-mem-32")
+qe_i8_cosine_vnni :: proc "contextless" (a: [^]u8, na: f32, b: [^]u8, nb: f32, dim: int) -> f32 {
+	return qe_int_cosine(dot_i8_vnni(([^]i8)(a), ([^]i8)(b), dim), na, nb)
+}
+
+@(enable_target_feature = "avx2,avxvnni,-slow-unaligned-mem-32")
 qe_u8_ip_vnni :: proc "contextless" (a: [^]u8, _: f32, b: [^]u8, _: f32, dim: int) -> f32 {
 	return f32(1 - dot_u8_vnni(a, b, dim))
+}
+
+@(enable_target_feature = "avx2,avxvnni,-slow-unaligned-mem-32")
+qe_u8_cosine_vnni :: proc "contextless" (a: [^]u8, na: f32, b: [^]u8, nb: f32, dim: int) -> f32 {
+	return qe_int_cosine(dot_u8_vnni(a, b, dim), na, nb)
 }
 
 @(enable_target_feature = "avx2,avxvnniint8,-slow-unaligned-mem-32")
@@ -225,6 +261,16 @@ qe_i8_ip_vnni_int8 :: proc "contextless" (a: [^]u8, _: f32, b: [^]u8, _: f32, di
 }
 
 @(enable_target_feature = "avx2,avxvnniint8,-slow-unaligned-mem-32")
+qe_i8_cosine_vnni_int8 :: proc "contextless" (a: [^]u8, na: f32, b: [^]u8, nb: f32, dim: int) -> f32 {
+	return qe_int_cosine(dot_i8_vnni_int8(([^]i8)(a), ([^]i8)(b), dim), na, nb)
+}
+
+@(enable_target_feature = "avx2,avxvnniint8,-slow-unaligned-mem-32")
 qe_u8_ip_vnni_int8 :: proc "contextless" (a: [^]u8, _: f32, b: [^]u8, _: f32, dim: int) -> f32 {
 	return f32(1 - dot_u8_vnni_int8(a, b, dim))
+}
+
+@(enable_target_feature = "avx2,avxvnniint8,-slow-unaligned-mem-32")
+qe_u8_cosine_vnni_int8 :: proc "contextless" (a: [^]u8, na: f32, b: [^]u8, nb: f32, dim: int) -> f32 {
+	return qe_int_cosine(dot_u8_vnni_int8(a, b, dim), na, nb)
 }

@@ -16,6 +16,21 @@ U16x16 :: #simd[16]u16
 U32x8 :: #simd[8]u32
 U64x4 :: #simd[4]u64
 
+base_kernels :: proc "contextless" (k: ^Kernel_Set) {
+	k[.Vector_Set].score[.F32][.Cosine] = score_f32_base
+	k[.Vector_Set].score[.Int8][.Cosine] = score_i8_base
+	k[.Vector_Set].score[.Bin][.Cosine] = score_bin_base
+	for &f in k {
+		f.dot_f32 = dot_f32_fast_base
+		f.dot_f32_exact = dot_f32_exact_base
+		f.dot_i8 = dot_i8_base
+		f.dot_u8 = dot_u8_base
+		f.hamming = hamming_base
+	}
+	search_base_kernels(k)
+	batch_kernels(k)
+}
+
 dot_f32_exact_base :: proc "contextless" (a: [^]f32, b: [^]f32, n: int) -> f32 #no_bounds_check {
 	if n < F32_WIDE_MIN {
 		return dot_f32_short(a, b, n)
