@@ -2,12 +2,14 @@ package main
 
 import "base:runtime"
 import "core:fmt"
+import "core:slice"
 import "core:strconv"
 import "core:strings"
 import fi "ftindex"
 import lb "label"
 import ow "owner"
 import "rdb"
+import "text"
 import "vmath"
 
 SEARCH_RDB_MODULE :: u64(0x12c9224ab721d401)
@@ -44,6 +46,26 @@ Search_Load :: struct {
 	ages:    map[u64]Search_Load_Name,
 	aliases: [dynamic]Search_Load_Alias,
 	last_alias: bool,
+}
+
+search_definitions_ordered :: proc() -> []^Search_Index {
+	indexes := make([dynamic]^Search_Index, context.temp_allocator)
+	for _, scopes in search_registry {
+		for _, bucket in scopes {
+			for _, index in bucket.indexes {
+				append(&indexes, index)
+			}
+		}
+	}
+	slice.sort_by(indexes[:], proc(a, b: ^Search_Index) -> bool { return a.age < b.age })
+	return indexes[:]
+}
+
+search_definitions_clear :: proc() {
+	for index in search_definitions_ordered() {
+		search_index_drop(index, false)
+	}
+	search_age = 0
 }
 
 @(private = "file")
@@ -136,6 +158,45 @@ search_field_args_saved :: proc(args: ^[dynamic]string, f: ^fi.Field, attr: Sear
 	if f.index_missing {
 		append(args, "INDEXMISSING")
 	}
+}
+
+search_create_args_saved :: proc(index: ^Search_Index) -> []string {
+	spec := &index.spec
+	def := &spec.definition
+	args := make([dynamic]string, context.temp_allocator)
+	append(&args, "FT.CREATE", index.name, "ON", "JSON" if spec.on_json else "HASH", "PREFIX", search_persist_int(len(spec.prefixes)))
+	append(&args, ..spec.prefixes)
+	if spec.explicit_language {
+		append(&args, "LANGUAGE", text.language_name(def.language))
+	}
+	if def.language_field != "" {
+		append(&args, "LANGUAGE_FIELD", def.language_field)
+	}
+	append(&args, "SCORE", search_persist_float(spec.default_score))
+	if def.score_field != "" {
+		append(&args, "SCORE_FIELD", def.score_field)
+	}
+	if def.payload_field != "" {
+		append(&args, "PAYLOAD_FIELD", def.payload_field)
+	}
+	if def.stop_mode != .Default {
+		append(&args, "STOPWORDS", search_persist_int(len(def.stop_words)))
+		append(&args, ..def.stop_words)
+	}
+	if spec.max_text_fields {
+		append(&args, "MAXTEXTFIELDS")
+	}
+	if spec.indexes_all {
+		append(&args, "INDEXALL", "ENABLE")
+	}
+	if spec.skip_initial_scan {
+		append(&args, "SKIPINITIALSCAN")
+	}
+	append(&args, "SCHEMA")
+	for &f, i in def.fields {
+		search_field_args_saved(&args, &f, spec.attributes[i], spec.on_json)
+	}
+	return args[:]
 }
 
 search_persist_scope :: proc(scope: ow.Scope, labelled: bool) -> (marking, owner: string, ok: bool) {

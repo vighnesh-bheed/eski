@@ -505,6 +505,9 @@ block_signal_key :: proc(db: ^Db, key: []u8, type: Obj_Type) {
 	if !found || bk.ready {
 		return
 	}
+	if labels_on && !block_label_wakes(bk, db.label, db.owner) {
+		return
+	}
 	block_queue_ready(dbi, k, bk)
 }
 
@@ -526,6 +529,16 @@ block_check_removed :: proc() {
 	for dbi in 0 ..< len(block_keys) {
 		for key, bk in block_keys[dbi] {
 			if bk.nokey == 0 || bk.ready {
+				continue
+			}
+			if labels_on {
+				for w in bk.waiters {
+					wt, wf := block_waiter_type(dbi, key, w)
+					if !wf || wt != .Stream {
+						block_queue_ready(dbi, key, bk)
+						break
+					}
+				}
 				continue
 			}
 			t, found := block_key_type(dbi, key)
@@ -570,7 +583,12 @@ block_scan_ready :: proc(db: ^Db) {
 		if bk.ready || len(bk.waiters) == 0 {
 			continue
 		}
-		_, found := block_key_type(dbi, key)
+		found: bool
+		if labels_on {
+			_, found = block_any_waiter_type(dbi, key, bk)
+		} else {
+			_, found = block_key_type(dbi, key)
+		}
 		if found || bk.nokey > 0 {
 			block_queue_ready(dbi, key, bk)
 		}
@@ -645,7 +663,13 @@ block_serve_key :: proc(dbi: int, key: string) {
 	i := 0
 	for i < len(bk.waiters) {
 		c := bk.waiters[i]
-		t, present := block_key_type(dbi, key)
+		t: Obj_Type
+		present: bool
+		if labels_on {
+			t, present = block_waiter_type(dbi, key, c)
+		} else {
+			t, present = block_key_type(dbi, key)
+		}
 		if !present && bk.nokey == 0 {
 			break
 		}
@@ -755,4 +779,57 @@ block_before_sleep :: proc() {
 	block_handle_timeouts()
 	block_serve_ready()
 	block_drain()
+}
+
+@(private = "file")
+block_label_wakes :: proc(bk: ^Block_Key, written: lb.Id, owner: ow.Owner) -> bool {
+	for w in bk.waiters {
+		bs := w.bstate
+		if bs == nil {
+			continue
+		}
+		if bs.exact {
+			if bs.label == written && bs.owner == owner {
+				return true
+			}
+		} else if access_dominates(bs.label, written) && (!owners_on || ow.sees(bs.owner, owner)) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
+block_waiter_type :: proc(dbi: int, key: string, c: ^Conn) -> (t: Obj_Type, found: bool) {
+	bs := c.bstate
+	if bs == nil {
+		return
+	}
+	k := transmute([]u8)key
+	if bs.exact {
+		p, _ := label_scope_part(dbi, bs.label, bs.owner)
+		if p == nil {
+			return
+		}
+		l := lookup_make(k)
+		tt, i := db_locate_slot(p, &l)
+		if i < 0 || !label_slot_live(p, tt, i) {
+			return
+		}
+		return entry_type(db_view_slot(p, tt, i)), true
+	}
+	p, tt, i := label_resolve(dbi, k, bs.label, access_visibility(bs.label), bs.owner)
+	if i < 0 {
+		return
+	}
+	return entry_type(db_view_slot(p, tt, i)), true
+}
+
+block_any_waiter_type :: proc(dbi: int, key: string, bk: ^Block_Key) -> (t: Obj_Type, found: bool) {
+	for w in bk.waiters {
+		if t, found = block_waiter_type(dbi, key, w); found {
+			return
+		}
+	}
+	return
 }

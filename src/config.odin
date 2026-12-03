@@ -635,7 +635,7 @@ config_cmd_set :: proc(c: ^Conn, argv: [][]u8) {
 			invalid = true
 			continue
 		}
-		if pst.loading && .Deny_Loading in cf.flags {
+		if pst.loading && .Deny_Loading in cf.flags && !(aof.loading && c == aof.fake && labels_on && aof_scheme_setting(name)) {
 			deny_loading = true
 			invalid = true
 			continue
@@ -667,12 +667,19 @@ config_cmd_set :: proc(c: ^Conn, argv: [][]u8) {
 		}
 		return
 	}
+	label_scheme_checkpoint()
+	defer label_scheme_abandon()
+	scheme_was_on := labels_on
 	for i in 0 ..< n {
 		old_values[i] = clone_string_temp(config_value_string(set_cfgs[i]))
 	}
+	scheme_changed := make([dynamic]^Config, context.temp_allocator)
 	for i in 0 ..< n {
 		cf := set_cfgs[i]
 		changed, e := config_set_value(cf, argv[3 + i * 2])
+		if changed && e == "" && aof_scheme_setting(transmute([]u8)cf.name) {
+			append(&scheme_changed, cf)
+		}
 		if e != "" {
 			msg := clone_string_temp(e)
 			config_restore(set_cfgs[:i + 1], old_values[:i + 1])
@@ -707,6 +714,12 @@ config_cmd_set :: proc(c: ^Conn, argv: [][]u8) {
 			return
 		}
 	}
+	if scheme_was_on {
+		for cf in scheme_changed {
+			aof_scheme_changed(c, cf.name, config_value_string(cf))
+		}
+	}
+	label_scheme_committed(c)
 	reply_ok(c)
 }
 

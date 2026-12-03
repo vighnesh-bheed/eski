@@ -643,12 +643,57 @@ access_word :: proc(argv: [][]u8, i: int, word: string) -> bool {
 	return i < len(argv) && eq_nocase(argv[i], word)
 }
 
+access_housekeeping :: proc(slot: ^Cmd_Slot, argv: [][]u8) -> bool {
+	if slot == nil {
+		return true
+	}
+	h := slot.cmd.handler
+	switch {
+	case h == cmd_auth, h == cmd_hello, h == cmd_ping, h == cmd_quit, h == cmd_reset, h == cmd_echo, h == cmd_select:
+		return true
+	case h == cmd_label:
+		return access_word(argv, 1, "whoami") || access_word(argv, 1, "help") || access_word(argv, 1, "session")
+	case h == cmd_context:
+		return access_word(argv, 1, "help")
+	case h == cmd_client:
+		return access_word(argv, 1, "setname") || access_word(argv, 1, "setinfo") || access_word(argv, 1, "id")
+	case h == cmd_owners:
+		return access_word(argv, 1, "help")
+	}
+	return false
+}
+
 access_needs_session :: #force_inline proc(cmd: ^Command, argv: [][]u8) -> bool {
 	h := cmd.handler
 	if h == cmd_subscribe || h == cmd_psubscribe || h == cmd_ssubscribe {
 		return true
 	}
 	return h == cmd_client && access_word(argv, 1, "tracking") && access_word(argv, 2, "on")
+}
+
+access_top_only :: proc(cmd: ^Command, argv: [][]u8) -> bool {
+	h := cmd.handler
+	switch {
+	case h == cmd_monitor, h == cmd_swapdb, h == cmd_debug, h == cmd_latency:
+		return true
+	case h == cmd_client:
+		return access_word(argv, 1, "pause") || access_word(argv, 1, "unpause")
+	case h == cmd_memory:
+		return access_word(argv, 1, "stats") || access_word(argv, 1, "doctor") || access_word(argv, 1, "malloc-stats") || access_word(argv, 1, "purge")
+	case h == cmd_slowlog:
+		return access_word(argv, 1, "reset")
+	case h == cmd_config:
+		return access_word(argv, 1, "set") || access_word(argv, 1, "rewrite") || access_word(argv, 1, "resetstat")
+	case h == cmd_save, h == cmd_bgsave, h == cmd_shutdown, h == cmd_bgrewriteaof:
+		return true
+	case h == cmd_owners:
+		return owners_on && !access_word(argv, 1, "help")
+	case h == cmd_function:
+		return access_word(argv, 1, "load") || access_word(argv, 1, "delete") || access_word(argv, 1, "flush") || access_word(argv, 1, "restore")
+	case h == cmd_script:
+		return access_word(argv, 1, "flush")
+	}
+	return false
 }
 
 access_persistence_refuses :: proc(cmd: ^Command, argv: [][]u8) -> bool {
@@ -667,6 +712,16 @@ access_persistence_text :: proc "contextless" () -> string {
 
 access_top_refusal :: proc "contextless" () -> string {
 	return ERR_OWNER_OPERATOR if access.label_top else ERR_LABEL_TOP
+}
+
+access_command_refusal :: #force_inline proc(cmd: ^Command, argv: [][]u8) -> string {
+	if access_persistence_refuses(cmd, argv) {
+		return access_persistence_text()
+	}
+	if !access.top && access_top_only(cmd, argv) {
+		return access_top_refusal()
+	}
+	return ""
 }
 
 @(private = "file")
@@ -768,6 +823,97 @@ access_resume :: proc(s: ow.Scope) {
 	access.owner_entry = owner_entry(s.owner)
 }
 
+@(cold)
+access_enter :: #force_no_inline proc(c: ^Conn, argv: [][]u8, slot: ^Cmd_Slot) -> ([][]u8, ^Cmd_Slot, bool) {
+	access_arrival.head = {}
+	if acl_auth_required(c) {
+		access_reset_to_bottom()
+		return argv, slot, true
+	}
+	a := access_conn(c)
+	args := argv
+	s := slot
+	l: lb.Label
+	ctx: ^Label_Context
+	prefixed := false
+	rules := access_rules(c)
+	if s != nil && s.cmd.handler == cmd_label && len(args) >= 2 && eq_nocase(args[1], "as") {
+		used, msg := label_as_parse(c, args, &l, &ctx)
+		if msg != "" {
+			access_refuse(c, s, args, msg)
+			return args, s, false
+		}
+		inner := args[used:]
+		next := lookup_entry(inner[0])
+		if next != nil && next.cmd.handler == cmd_label && len(inner) >= 2 && (eq_nocase(inner[1], "as") || eq_nocase(inner[1], "session")) {
+			access_refuse(c, s, args, ERR_LABEL_NESTED)
+			return args, s, false
+		}
+		args = inner
+		s = next
+		prefixed = !access_arrival.owner_only
+	}
+	if !prefixed {
+		if rules != nil && (rules.per_command || rules.require_token) && .Multi not_in c.txf && !access_housekeeping(s, args) {
+			access_refuse(c, s, args, ERR_LABEL_TOKEN_ONLY if rules.require_token else ERR_LABEL_PER_COMMAND)
+			return args, s, false
+		}
+		if a.explicit {
+			l = a.session
+		} else {
+			l = access_session_of(c.user)
+			a.implicit = l
+			a.ran = true
+		}
+	}
+	if .Multi in c.txf {
+		if prefixed && l != a.bound {
+			access_refuse(c, s, args, ERR_LABEL_TRANSACTION)
+			return args, s, false
+		}
+		l = a.bound
+	} else if s != nil && s.cmd.handler == cmd_multi {
+		a.bound = l
+		a.bound_prefixed = prefixed
+	}
+	needs_check := prefixed || a.explicit || .Multi in c.txf
+	if (needs_check && !lb.ceiling_admits(access_ceiling(c.user), l)) || !access_set(l, ctx, access_is_operator(rules), &a.memos.label) {
+		access_refuse(c, s, args, ERR_LABEL_INVALID)
+		return args, s, false
+	}
+	if s == nil {
+		return args, s, true
+	}
+	if access_needs_session(s.cmd, args) && !a.explicit {
+		if prefixed || (.Multi in c.txf && a.bound_prefixed) || (rules != nil && (rules.per_command || rules.require_token)) {
+			access_refuse(c, s, args, ERR_LABEL_SESSION_NEEDED)
+			return args, s, false
+		}
+		access_arrival.pin = .Multi not_in c.txf
+	}
+	return args, s, true
+}
+
+access_admit :: #force_inline proc(c: ^Conn, s: ^Cmd_Slot, args: [][]u8) -> bool {
+	if s == nil || acl_auth_required(c) {
+		return true
+	}
+	if msg := access_command_refusal(s.cmd, args); len(msg) != 0 {
+		access_refuse(c, s, args, msg)
+		return false
+	}
+	if owners_on && !access_owner_quick(c, s, args) {
+		if msg := access_owner_arrive(c, s, args); len(msg) != 0 {
+			access_refuse(c, s, args, msg)
+			return false
+		}
+	}
+	if s.cmd.handler == cmd_monitor {
+		access_conn(c).monitor = access.label
+	}
+	return true
+}
+
 @(private = "file")
 access_text_same :: #force_inline proc "contextless" (a: string, b: []u8) -> bool {
 	if len(a) != len(b) {
@@ -844,6 +990,100 @@ access_explicit_owner :: proc(c: ^Conn, r: ^Acl_Label_Rules) -> (ow.Owner, ^Owne
 	return e.number, e, ""
 }
 
+@(private = "file")
+access_owner_arrive :: proc(c: ^Conn, s: ^Cmd_Slot, args: [][]u8) -> string {
+	a := access_conn(c)
+	r := access_rules(c)
+	arr := &access_arrival
+	in_multi := .Multi in c.txf
+	ctx := access.ctx
+	o := ow.SHARED
+	held: ^Owner_Entry
+	named := false
+	switch {
+	case arr.token:
+		token_owner, token_held, token_named, msg := access_token_owner(c, r)
+		if msg != "" {
+			return msg
+		}
+		if ctx != nil {
+			effective := token_owner
+			if !token_named {
+				implicit, ok := access_implicit_pin(r)
+				if !ok || implicit == ow.EVERY {
+					return ERR_LABEL_TOKEN
+				}
+				effective = implicit
+			}
+			if ctx.owner != effective {
+				return ERR_LABEL_TOKEN
+			}
+		}
+		o, held, named = token_owner, token_held, token_named
+	case ctx != nil:
+		if !access_may_act(r, ctx.owner) {
+			return ERR_LABEL_CONTEXT
+		}
+		if arr.pick == .Shared && ctx.owner != ow.SHARED {
+			return ERR_OWNER_CONTEXT
+		}
+		if arr.pick == .Text {
+			e := owner_lookup(arr.text)
+			if e == nil || e.number != ctx.owner {
+				return ERR_OWNER_CONTEXT
+			}
+		}
+		o, named = ctx.owner, true
+	case arr.pick != .None:
+		explicit, explicit_held, msg := access_explicit_owner(c, r)
+		if msg != "" {
+			return msg
+		}
+		o, held, named = explicit, explicit_held, true
+	}
+	explicit := named
+	if !named {
+		switch {
+		case in_multi:
+			o = a.owner
+			explicit = a.owner_named
+		case r == nil || r.owners == .None:
+			o = ow.SHARED
+		case r.owners == .Fixed:
+			e, err := owner_intern(access_fixed_id(r), c)
+			if err != .None {
+				return ERR_OWNER_INVALID
+			}
+			o = e.number
+			held = e
+		case access_housekeeping(s, args):
+			o = ow.SHARED
+		case r.owner_operator && access_needs_session(s.cmd, args):
+			o = ow.EVERY
+		case:
+			return ERR_OWNER_REQUIRED
+		}
+	}
+	if named && a.owner_pinned && o != a.pin_owner {
+		return ERR_OWNER_BOUND
+	}
+	if named && in_multi && o != a.owner {
+		return ERR_OWNER_TRANSACTION
+	}
+	if named && in_multi {
+		a.owner_named = true
+	}
+	access.owner = o
+	access.owner_named = explicit
+	access.owner_entry = held if held != nil else owner_entry(o)
+	if !in_multi {
+		a.owner = o
+		a.owner_named = explicit
+		arr.owner_pin = access_needs_session(s.cmd, args) && !a.owner_pinned
+	}
+	return ""
+}
+
 access_pin_ran :: #force_inline proc(c: ^Conn) {
 	if access_arrival.pin || access_arrival.owner_pin {
 		access_pin_ran_slow(c)
@@ -901,6 +1141,22 @@ access_receiver_exact :: #force_inline proc(t: ^Conn) -> bool {
 }
 
 access_busy_script: Access
+
+access_busy_dispatch :: proc(c: ^Conn, argv: [][]u8) {
+	access_busy_script = access
+	saved_arrival := access_arrival
+	defer {
+		access = access_busy_script
+		access_arrival = saved_arrival
+	}
+	if len(argv) == 0 {
+		return
+	}
+	inner, _, ok := access_enter(c, argv, lookup_entry(argv[0]))
+	if ok {
+		lua_busy_dispatch_inner(c, inner)
+	}
+}
 
 access_busy_sees_script :: proc() -> bool {
 	if !labels_on || access.top {

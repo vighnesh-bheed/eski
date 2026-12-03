@@ -561,6 +561,17 @@ json_object_at :: #force_inline proc "contextless" (entry: ^Entry) -> ^Json_Obje
 	return cast(^Json_Object)entry_object(entry, .Json) if entry != nil else nil
 }
 
+json_object_attach :: proc "contextless" (entry: ^Entry, object: ^Json_Object, pack := true) {
+	if pack {
+		context = runtime.default_context()
+		json_record_pack(object)
+	}
+	entry_object_attach(entry, object, .Json, .Raw, object.bytes)
+	if search_active_in(entry.db) {
+		search_document_changed(entry.db, key_bytes(entry.kp, &entry.db.slab), object, true)
+	}
+}
+
 json_object_sync :: proc "contextless" (db: ^Db, object: ^Json_Object, previous_bytes, previous_charge: int) {
 	json_object_settle(object)
 	real := object.bytes - previous_bytes

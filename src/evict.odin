@@ -1,6 +1,9 @@
 package main
 
+import "base:intrinsics"
+import "core:bytes"
 import "core:math"
+import lb "label"
 
 Evict_Policy :: enum u8 {
 	Volatile_Lru,
@@ -486,4 +489,144 @@ evict_reset_stats :: proc() {
 	stat_evicted_clients = 0
 	stat_eviction_exceeded_us = 0
 	stat_eviction_exceeded_since = 0
+}
+
+@(private = "file")
+Quota_Evict_Sample :: struct {
+	rank:  u64,
+	score: u64,
+	key:   []u8,
+}
+
+@(private = "file")
+quota_sample_before :: proc(a, b: Quota_Evict_Sample) -> bool {
+	return a.rank < b.rank || (a.rank == b.rank && bytes.compare(a.key, b.key) < 0)
+}
+
+@(private = "file")
+quota_sample_db :: proc(db: ^Db, out: []Quota_Evict_Sample, seed: u64, volatile: bool, score: Evict_Score, random: bool) -> int #no_bounds_check {
+	n := 0
+	for k in 0 ..< 2 {
+		if k == 1 && db.rehash_idx < 0 {
+			break
+		}
+		t := &db.t[k]
+		for group in 0 ..< t.groups {
+			occupied := group_full(group_load(t.ctrl, group))
+			for occupied != 0 {
+				slot := int(group << GROUP_SHIFT) + int(intrinsics.count_trailing_zeros(occupied))
+				occupied &= occupied - 1
+				kh := &t.slots[slot].key
+				if volatile && !key_timed(kh^) {
+					continue
+				}
+				key := key_bytes(kh, &db.slab)
+				sample := Quota_Evict_Sample{rank = hash_bytes_seeded(key, seed), key = key}
+				at := n
+				if n == len(out) {
+					at -= 1
+					if !quota_sample_before(sample, out[at]) {
+						continue
+					}
+				} else {
+					n += 1
+				}
+				for at > 0 && quota_sample_before(sample, out[at - 1]) {
+					out[at] = out[at - 1]
+					at -= 1
+				}
+				if !random {
+					due := key_deadline(kh^, &db.slab) if score == .Ttl else 0
+					sample.score = slot_evict_rank(t.slots[slot].meta, t.slots[slot].val, due, score)
+				}
+				out[at] = sample
+			}
+		}
+	}
+	return n
+}
+
+@(private = "file")
+quota_sample_wins :: proc(sample, best: Quota_Evict_Sample, d, best_db: ^Db) -> bool {
+	if sample.score != best.score {
+		return sample.score > best.score
+	}
+	if sample.rank != best.rank {
+		return sample.rank < best.rank
+	}
+	if cmp := bytes.compare(sample.key, best.key); cmp != 0 {
+		return cmp < 0
+	}
+	return d.id < best_db.id || (d.id == best_db.id && label_less(d.label, best_db.label))
+}
+
+@(private = "file")
+evict_quota_pick :: proc(parts: []^Db) -> ^Db {
+	volatile := evict_volatile()
+	random := maxmemory_policy == .Allkeys_Random || maxmemory_policy == .Volatile_Random
+	limit := 1 if random else maxmemory_samples
+	score := evict_score()
+	samples: [64]Quota_Evict_Sample
+	best: Quota_Evict_Sample
+	best_db: ^Db
+	seed: u64
+	for d in parts {
+		if (d.expires if volatile else db_size_of(d)) == 0 {
+			continue
+		}
+		if best_db == nil {
+			seed = rng_next()
+		}
+		marking, _ := access_label_of(d.label)
+		part_seed := label_mix(seed ~ (u64(d.id)*WY_P1) ~ lb.label_hash(marking))
+		n := quota_sample_db(d, samples[:limit], part_seed, volatile, score, random)
+		for sample in samples[:n] {
+			if best_db == nil || quota_sample_wins(sample, best, d, best_db) {
+				best, best_db = sample, d
+			}
+		}
+	}
+	if best_db != nil {
+		clear(&evict_key)
+		append(&evict_key, ..best.key)
+	}
+	return best_db
+}
+
+evict_in_owner :: proc(e: ^Owner_Entry, quota, retained: i64) {
+	if aof.loading || pst.loading || maxmemory_policy == .Noeviction {
+		return
+	}
+	owned := make([dynamic]^Owner_Part, context.temp_allocator)
+	owner_parts_of(e, &owned)
+	parts := make([]^Db, len(owned), context.temp_allocator)
+	for p, i in owned {
+		parts[i] = owner_db(p)
+	}
+	for i64(owner_used_live(e)) - retained > quota {
+		db := evict_quota_pick(parts)
+		if db == nil {
+			return
+		}
+		evict_delete(db)
+	}
+}
+
+evict_in_label :: proc(label: lb.Id, quota: int) {
+	if aof.loading || pst.loading || maxmemory_policy == .Noeviction {
+		return
+	}
+	parts := make([dynamic]^Db, context.temp_allocator)
+	for i in 0 ..< len(label_dbs) {
+		if p := label_part(i, label); p != nil {
+			append(&parts, p)
+		}
+	}
+	for label_used(label) > quota {
+		db := evict_quota_pick(parts[:])
+		if db == nil {
+			return
+		}
+		evict_delete(db)
+	}
 }

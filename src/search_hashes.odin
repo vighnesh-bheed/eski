@@ -1,6 +1,8 @@
 package main
 
+import "base:intrinsics"
 import "base:runtime"
+import "core:fmt"
 import "core:strings"
 import dt "doctable"
 import fi "ftindex"
@@ -318,6 +320,27 @@ search_index_document :: proc(index: ^Search_Index, scope: ow.Scope, name: strin
 	search_part_sync(index, part)
 }
 
+search_json_deleted :: proc(db: ^Db, key: []u8) {
+	if !search_active_in(db) {
+		return
+	}
+	scope := search_db_scope(db)
+	name := string(key)
+	for index in search_visible(scope) {
+		if !index.spec.on_json || !search_prefix_matches(index, name) {
+			continue
+		}
+		part := search_index_partition(index, scope)
+		if part.error_order == nil {
+			part.error_order = make([]Search_Error_Order, len(part.data.slots) + 1, part.data.allocator)
+		}
+		fi.set_error(&part.data.errors, fmt.tprintf("SEARCH_QUERY_BAD Key does not exist: %s", name), name, part.data.allocator)
+		search_error_order += 1
+		part.error_order[0] = {search_error_order, part.data.errors.failures}
+		search_part_sync(index, part)
+	}
+}
+
 search_part_real :: proc(part: ^Search_Partition) -> int {
 	bytes := part.real.bytes + part.sorted.bytes + vt.usable_size(part)
 	for vector in part.vectors {
@@ -494,6 +517,64 @@ search_hash_value :: proc(h: ht.Hash, field: string, now: u64, values: ^[dynamic
 	}
 }
 
+search_scan :: proc(index: ^Search_Index) {
+	defer {
+		for _, part in index.partitions {
+			fi.trim(&part.data)
+		}
+	}
+	if !labels_on {
+		search_scan_db(index, &dbs[0])
+		return
+	}
+	for db in label_dbs[0].by_id {
+		if db != nil && scope_sees(search_db_scope(db), index.scope) {
+			search_scan_db(index, db)
+		}
+	}
+	if owners_on && len(owner_dbs) > 0 {
+		for space in owner_dbs[0].spaces {
+			for i in 0 ..< owner_space_count(space) {
+				db := owner_db(owner_space_at(space, i))
+				if scope_sees(search_db_scope(db), index.scope) {
+					search_scan_db(index, db)
+				}
+			}
+		}
+	}
+}
+
+@(private = "file")
+search_scan_db :: proc(index: ^Search_Index, db: ^Db) {
+	scope := search_db_scope(db)
+	now := hash_now()
+	for k in 0 ..< 2 {
+		if k == 1 && db.rehash_idx < 0 {
+			break
+		}
+		t := &db.t[k]
+		for g in 0 ..< t.groups {
+			full := group_full(group_load(t.ctrl, g))
+			for full != 0 {
+				i := int(g << GROUP_SHIFT) + int(intrinsics.count_trailing_zeros(full))
+				full &= full - 1
+				slot := &t.slots[i]
+				if slot.key.small.tag.val_form != FORM_OBJECT || slot.val.slab.info.type != (.Json if index.spec.on_json else Obj_Type.Hash) {
+					continue
+				}
+				key := string(key_bytes(&slot.key, &db.slab))
+				if due := slot_deadline(db, t, i); (due != 0 && due <= i64(now)) || !search_prefix_matches(index, key) {
+					continue
+				}
+				value := rawptr(slot.val.ref.addr)
+				if search_document_live(value, index.spec.on_json, now) {
+					search_index_document(index, scope, key, value, now)
+				}
+			}
+		}
+	}
+}
+
 search_hash_live :: proc(h: ht.Hash, now: u64) -> bool {
 	if h == nil || ht.length(h) == 0 {
 		return false
@@ -534,6 +615,62 @@ search_scope_parts_clear :: proc(scope: ow.Scope) {
 			search_part_free(part)
 		}
 	}
+}
+
+search_rebuild_schema :: proc(index: ^Search_Index, old_count: int, skip: bool) {
+	if !skip {
+		search_parts_clear(index)
+		search_scan(index)
+		return
+	}
+	ft_cursor_remove_index(index)
+	now := hash_now()
+	for scope, old in index.partitions {
+		part := search_part_make(index, scope)
+		search_part_copy_live(old, part, search_scope_db(scope), now, old_count)
+		fi.trim(&part.data)
+		part.id_base = search_part_max_id(old) - i64(dt.max_id(&part.data.docs))
+		part.activity = old.activity
+		allocator := part.data.allocator
+		search_restore_errors(&part.data.errors, old.data.errors, allocator)
+		for &slot, i in old.data.slots {
+			search_restore_errors(&part.data.slots[i].errors, slot.errors, allocator)
+		}
+		if old.error_order != nil {
+			part.error_order = make([]Search_Error_Order, len(part.data.slots) + 1, allocator)
+			copy(part.error_order, old.error_order)
+		}
+		index.partitions[scope] = part
+		search_part_free(old)
+		search_part_sync(index, part)
+	}
+}
+
+search_delete_documents :: proc(index: ^Search_Index) {
+	part := index.partitions[index.scope]
+	if part == nil {
+		return
+	}
+	db := search_scope_db(index.scope)
+	if db == nil {
+		return
+	}
+	if db.role & DB_ROLE_OWNER != 0 {
+		owner_touch(db)
+	}
+	for name in part.data.docs.keys {
+		value, _ := search_document_in(db, name, index.spec.on_json)
+		if !search_document_live(value, index.spec.on_json, hash_now()) {
+			continue
+		}
+		key := transmute([]u8)name
+		if found, expired := db_remove_in(db, key); found && !expired {
+			pst.dirty += 1
+			signal_key_in(key, db)
+			notify_in(.Generic, "del", key, db)
+		}
+	}
+	block_note_removed()
 }
 
 @(private = "file")

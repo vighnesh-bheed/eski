@@ -880,6 +880,7 @@ acl_user_clear :: proc(u: ^Acl_User) {
 
 @(private = "file")
 acl_user_free :: proc(u: ^Acl_User) {
+	ft_cursor_remove_user(u)
 	acl_user_clear(u)
 	acl_label_rules_free(&u.labels)
 	delete(u.password_hashes)
