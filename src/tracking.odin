@@ -2,6 +2,8 @@ package main
 
 import "core:slice"
 import "core:sys/linux"
+import lb "label"
+import ow "owner"
 
 Track_Flag :: enum u8 {
 	On,
@@ -131,12 +133,15 @@ Trk_Entry :: struct {
 
 @(private = "file")
 Trk_Batch_Key :: struct {
-	key: string,
-	by:  i64,
+	key:   string,
+	by:    i64,
+	label: lb.Id,
+	owner: ow.Owner,
 }
 
 @(private = "file")
 Trk_Prefix :: struct {
+	labelled_seen: bool,
 	batch_bytes: int,
 	prefix:  []u8,
 	clients: [dynamic]^Conn,
@@ -202,6 +207,9 @@ trk_parsed: [dynamic][]u8
 
 @(private = "file")
 trk_targets: [dynamic]^Conn
+
+@(private = "file")
+trk_seen_key: [dynamic]u8
 
 @(private = "file")
 trk_redirects: map[i64]^Conn
@@ -460,6 +468,12 @@ trk_batch_reset :: proc(bs: ^Trk_Prefix) {
 	for k in bs.batch {
 		delete(k.key)
 	}
+	if bs.labelled_seen {
+		for k in bs.seen {
+			delete(k)
+		}
+		bs.labelled_seen = false
+	}
 	clear(&bs.batch)
 	clear(&bs.seen)
 	bs.batch_bytes = 0
@@ -508,7 +522,7 @@ trk_enable_prefix :: proc(c: ^Conn, st: ^Ps_State, p: []u8) {
 }
 
 @(private = "file")
-trk_remember_broadcast :: proc(key: []u8, by: ^Conn) {
+trk_remember_broadcast :: proc(key: []u8, by: ^Conn, label: lb.Id, owner: ow.Owner) {
 	by_id: i64 = 0
 	if by != nil {
 		by_id = by.id
@@ -528,7 +542,7 @@ trk_remember_broadcast :: proc(key: []u8, by: ^Conn) {
 		trk_metadata_adjust(bs, -1)
 		k := string(trk_clone(key))
 		bs.seen[k] = len(bs.batch)
-		append(&bs.batch, Trk_Batch_Key{k, by_id})
+		append(&bs.batch, Trk_Batch_Key{k, by_id, lb.ID_NONE, ow.SHARED})
 		bs.batch_bytes += len(k)
 		trk_metadata_adjust(bs, 1)
 		trk_bcast_dirty = true
@@ -883,14 +897,14 @@ client_trackinginfo :: proc(c: ^Conn, argv: [][]u8) {
 	}
 }
 
-tracking_invalidate_key :: proc(key: []u8, attributed: bool, bcast := true) {
+tracking_invalidate_key :: proc(key: []u8, attributed: bool, bcast := true, label := lb.ID_NONE, owner := ow.SHARED) {
 	mem_registry_changed()
 	by: ^Conn = nil
 	if attributed {
 		by = ps_exec
 	}
 	if bcast && len(trk_prefixes) > 0 {
-		trk_remember_broadcast(key, by)
+		trk_remember_broadcast(key, by, label, owner)
 	}
 	if len(trk_table) == 0 {
 		return

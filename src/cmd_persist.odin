@@ -307,6 +307,7 @@ persist_type_byte :: proc "contextless" (v: Slot_Value) -> u8 {
 		return ht.rdb_type(cast(ht.Hash)v.obj)
 	case .Stream:
 		return sm.rdb_type(cast(sm.Stream)v.obj)
+	case .Vectorset, .Json:
 	}
 	return rdb.TYPE_STRING
 }
@@ -332,6 +333,7 @@ persist_write_value :: proc(w: ^rdb.Writer, key: []u8, v: Slot_Value, with_key: 
 		ht.rdb_save(w, cast(ht.Hash)v.obj)
 	case .Stream:
 		sm.rdb_save(w, cast(sm.Stream)v.obj)
+	case .Vectorset, .Json:
 	}
 	return !w.failed
 }
@@ -771,6 +773,7 @@ persist_attach :: proc(e: ^Entry, key: []u8, v: Loaded_Value) {
 		s := cast(sm.Stream)v.obj
 		s.acct = sm.memory_usage(s)
 		stream_copy_attach(e, v.obj)
+	case .Vectorset, .Json:
 	}
 }
 

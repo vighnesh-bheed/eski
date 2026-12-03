@@ -327,7 +327,7 @@ rename_relocate :: proc(c: ^Conn, src, dst: []u8, overwrite: bool) {
 	moved := db_find_notouch(dst)
 	if moved != nil {
 		entry_access_init(moved)
-		block_signal_key(c.db, dst, entry_type(moved))
+		block_signal_key(cur_db(), dst, entry_type(moved))
 	}
 }
 
@@ -520,7 +520,7 @@ scan_parse_cursor :: proc(arg: []u8) -> (cursor: u64, ok: bool) {
 obj_type_by_name :: proc(name: []u8) -> (t: Obj_Type, ok: bool) {
 	s := generic_cstr(name)
 	for candidate in Obj_Type {
-		if eq_nocase(s, type_name(candidate)) {
+		if eq_fold(s, transmute([]u8)type_name(candidate)) {
 			return candidate, true
 		}
 	}

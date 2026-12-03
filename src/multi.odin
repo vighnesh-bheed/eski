@@ -21,6 +21,8 @@ Watched_Key :: struct {
 	present: bool,
 }
 
+#assert(size_of(Watched_Key) == 32)
+
 Watcher :: struct {
 	c:   ^Conn,
 	idx: int,
@@ -32,7 +34,7 @@ Watch_Key :: struct {
 }
 
 Tx_State :: struct {
-	metadata_accounted, watch_shared: int,
+	metadata_accounted, watch_held: int,
 	cmds:    [dynamic]Tx_Cmd,
 	spans:   [dynamic][2]int,
 	bytes:   [dynamic]u8,
@@ -75,6 +77,8 @@ watch_dbs: []map[string]^Watch_Key
 deny_blocking: bool
 
 tx_exec_conn: ^Conn
+
+tx_clock_owed: bool
 
 tx_exec_argv_mem: int
 
@@ -463,6 +467,10 @@ tx_run :: proc(c: ^Conn, exec_argv: [][]u8) {
 	deny_blocking = outer_deny
 	tx_exec_conn = outer_conn
 	tx_exec_argv_mem = outer_mem
+	if tx_exec_conn == nil && tx_clock_owed {
+		tx_clock_owed = false
+		update_clock()
+	}
 	tx_reply_managed = true
 	tx_leave(c)
 }
@@ -488,22 +496,33 @@ cmd_discard :: proc(c: ^Conn, argv: [][]u8) {
 	reply_ok(c)
 }
 
-cmd_exec :: proc(c: ^Conn, argv: [][]u8) {
+tx_exec_gate :: proc(c: ^Conn) -> bool {
 	if .Multi not_in c.txf {
 		reply_error(c, ERR_EXEC_WITHOUT_MULTI)
-		return
+		return true
 	}
 	if .Dirty_Exec in c.txf {
 		reply_error(c, ERR_EXECABORT)
 		tx_discard(c)
-		return
+		return true
+	}
+	if labels_on && access_watch_differs(c) {
+		reply_error(c, access_watch_refusal(c))
+		tx_discard(c)
+		return true
 	}
 	if .Dirty_Cas in c.txf || watch_expired_since(c) {
 		reply_null_array(c)
 		tx_discard(c)
-		return
+		return true
 	}
-	tx_run(c, argv)
+	return false
+}
+
+cmd_exec :: proc(c: ^Conn, argv: [][]u8) {
+	if !tx_exec_gate(c) {
+		tx_run(c, argv)
+	}
 }
 
 cmd_watch :: proc(c: ^Conn, argv: [][]u8) {
@@ -578,6 +597,7 @@ watch_key :: proc(c: ^Conn, db: ^Db, key: []u8) {
 	append(&wk.watchers, Watcher{c, len(st.watched)})
 	append(&st.watched, Watched_Key{db.id, wk.key, exists && expired, exists && !expired})
 	watch_metadata_adjust(wk, 1)
+	watch_metadata_hold(st, wk, 1)
 	client_metadata_sync(c)
 	if len(st.watched) == 1 {
 		watch_clients += 1
@@ -601,6 +621,7 @@ watch_release :: proc(c: ^Conn) {
 			}
 		}
 		watch_metadata_adjust(wk, 1)
+		watch_metadata_hold(st, wk, -1)
 		if len(wk.watchers) == 0 {
 			delete_key(m, w.key)
 			delete(wk.watchers)

@@ -3823,6 +3823,7 @@ aof_rewrite_value :: proc(w: ^rdb.Writer, key: []u8, v: Slot_Value) {
 		aof_rewrite_hash(w, key, cast(ht.Hash)v.obj, u64(max(aof_now_ms(), 0)))
 	case .Stream:
 		aof_rewrite_stream(w, key, cast(sm.Stream)v.obj)
+	case .Vectorset, .Json:
 	}
 }
 

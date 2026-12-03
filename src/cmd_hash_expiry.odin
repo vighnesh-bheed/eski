@@ -16,7 +16,7 @@ hash_rename :: proc(key: []u8) {
 	}
 	hash_key_ref_free(h)
 	ht.set_key_ref(h, hash_key_ref_new(key, e.db.hreg))
-	hash_done(e, h)
+	hash_done(e, h, false)
 }
 
 hash_move_registry :: proc "contextless" (h: ht.Hash, from: ^Db, to: ^Db) {
@@ -145,7 +145,7 @@ hexpire_generic :: proc(c: ^Conn, argv: [][]u8, name: string, unit_seconds: bool
 	}
 	pst.dirty += i64(deleted + updated)
 	stat_expired_subkeys += i64(deleted)
-	hash_done(e, h)
+	hash_done(e, h, deleted > 0)
 	owned: []u8
 	defer delete(owned)
 	if empty {
@@ -240,7 +240,7 @@ cmd_hpersist :: proc(c: ^Conn, argv: [][]u8) {
 	clear(&hash_ints)
 	if ht.persist_fields(h, fields, hash_now(), &hash_ints) {
 		pst.dirty += 1
-		hash_done(e, h)
+		hash_done(e, h, false)
 		signal_key(argv[1])
 		notify(.Hash, "hpersist", argv[1])
 	}
@@ -268,17 +268,17 @@ hash_tick :: proc "contextless" () {
 		return
 	}
 	hash_tick_due = srv.now_ms + CRON_INTERVAL_MS
-	if !expiry_sweep_on || expiry_deletion_paused() || len(dbs) == 0 {
+	if !expiry_sweep_on || expiry_deletion_paused() || len(db_parts) == 0 {
 		return
 	}
 	effort := cfg.active_expire_effort - 1
 	deadline := now_ns() + EXPIRE_TICK_NS * (25 + 2 * effort) / 25
 	now := hash_now()
 	quiet := 0
-	for quiet < len(dbs) && now_ns() < deadline {
-		hash_db_next %= len(dbs)
-		db := &dbs[hash_db_next]
-		hash_db_next = (hash_db_next + 1) % len(dbs)
+	for quiet < len(db_parts) && now_ns() < deadline {
+		hash_db_next %= len(db_parts)
+		db := db_parts[hash_db_next]
+		hash_db_next = (hash_db_next + 1) % len(db_parts)
 		if ht.registry_len(db.hreg) == 0 || ht.registry_next_expire(db.hreg) > now {
 			quiet += 1
 			continue
