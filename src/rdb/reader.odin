@@ -273,7 +273,6 @@ take :: proc "contextless" (r: ^Reader, n: int) -> ([]u8, bool) {
 	return s, true
 }
 
-@(private)
 take_into :: proc "contextless" (r: ^Reader, dst: [^]u8, n: int) -> bool {
 	done := 0
 	for done < n {
