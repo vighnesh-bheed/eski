@@ -3,6 +3,12 @@ set -uo pipefail
 
 CONF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$CONF_DIR/../.." && pwd)"
+for ((arg = 1; arg < $#; arg++)); do
+	next=$((arg + 1))
+	if [ "${!arg}" = "--suite" ] && [ "${!next}" = "vectorset" ]; then
+		exec "$CONF_DIR/vectorset.sh" "${@:1:arg-1}" "${@:next+1}"
+	fi
+done
 REDIS_TAG="7.4.11"
 REDIS_SHA256="e973da69febfea096ab94690b44bf976482788a1b5e070df373b4f27697d57d4"
 REDIS_URL="https://github.com/redis/redis/archive/refs/tags/${REDIS_TAG}.tar.gz"
@@ -38,6 +44,8 @@ verbose=0
 tcl_choice="auto"
 unit_timeout=600
 stall_timeout=120
+keyspace_threads=""
+compute_threads=""
 
 SERVER_PID=""
 SERVER_LOG=""
@@ -59,7 +67,9 @@ a time, and writes a JSON summary to test/conformance/results/latest-SUITE.json,
 with a copy at results/latest.json. The redis suite is the one from Redis
 $REDIS_TAG, the release eski targets; the valkey suite is the one from Valkey
 $VALKEY_TAG. A server started by this script is restarted for every unit, so no
-state leaks between units; an --external server is shared by all units.
+state leaks between units. Each unit gets a fresh working and data directory
+under its log directory, which it can use for restarts within the unit. An
+--external server is shared by all units.
 
 By default every unit runs in the suite's external server mode, which ignores blocks
 tagged external:skip. Redis $REDIS_TAG tags every block of
@@ -84,7 +94,10 @@ per-file original hashes and the adapted support hash are recorded with results.
 The runner kills its fixture process group after every unit. Managed mode requires
 a native Tcl interpreter; --tls also generates real CA/server/client certificates.
 
-  --suite redis|valkey    which release's suite to run (default: redis)
+  --suite redis|valkey|vectorset
+                          which release's suite to run (default: redis); vectorset runs
+                          the vector set unit of Redis 8.10.3 through test/conformance/vectorset.sh,
+                          see ./test/conformance/vectorset.sh --help for its options
   --units a,b,c           units to run (default: the curated in-scope list of the suite)
   --tags "..."            suite tag filter; prefix a tag with - to exclude it
                           (default: "$DEFAULT_TAGS"; pass "" to run every tag)
@@ -96,6 +109,7 @@ a native Tcl interpreter; --tls also generates real CA/server/client certificate
   --client PATH          redis-cli compatible client for managed networking assertions
   --aof-checker PATH     optional test-only checker wrapper for managed AOF utility assertions
   --summary PATH          also write the JSON summary to PATH
+  --results-dir DIR       write logs and summary files to DIR
   --baseline PATH         compare with a recorded summary of the same suite; fail only on regressions
   --known-failures PATH   out of scope units and tests (default: test/conformance/known-failures.txt)
   --tcl auto|docker|PATH  how to run the suite (default: auto, native tclsh first)
@@ -144,6 +158,7 @@ while [ $# -gt 0 ]; do
 		--client) need_value "$@"; client_binary="$(abspath "$2")"; shift 2 ;;
 		--aof-checker) need_value "$@"; aof_checker="$(abspath "$2")"; shift 2 ;;
 		--summary) need_value "$@"; extra_summary="$(abspath "$2")"; shift 2 ;;
+		--results-dir) need_value "$@"; RESULTS_DIR="$(abspath "$2")"; shift 2 ;;
 		--baseline) need_value "$@"; baseline="$(abspath "$2")"; shift 2 ;;
 		--known-failures) need_value "$@"; known_file="$(abspath "$2")"; shift 2 ;;
 		--tcl) need_value "$@"; tcl_choice="$2"; shift 2 ;;
@@ -525,10 +540,16 @@ ping_server() (
 ) 2>/dev/null
 
 start_server() {
+	local unit_dir="$1"
 	if ping_server "$host" "$port"; then
 		die "something already answers PING on port $port"
 	fi
-	"$server" --port "$port" --bind 127.0.0.1 --enable-debug-command yes --enable-protected-configs yes >>"$SERVER_LOG" 2>&1 </dev/null &
+	mkdir -p "$unit_dir" || die "could not create $unit_dir"
+	(
+		cd "$unit_dir" || exit 2
+		exec "$server" --port "$port" --bind 127.0.0.1 --dir "$unit_dir" \
+			--enable-debug-command yes --enable-protected-configs yes "${server_threads[@]}"
+	) >>"$SERVER_LOG" 2>&1 </dev/null &
 	SERVER_PID=$!
 	for _ in $(seq 1 100); do
 		if ping_server "$host" "$port"; then
@@ -678,7 +699,7 @@ if [ "$managed" = 1 ]; then
 fi
 
 if [ "$managed" = 1 ]; then
-	server_desc="managed ${server#"$ROOT"/}, upstream owns isolated processes"
+	server_desc="managed ${server#"$ROOT"/}, upstream owns isolated processes$threads_desc"
 elif [ -n "$external" ]; then
 	ping_server "$host" "$target_port" || die "no server answers PING at $host:$target_port"
 	server_desc="external $host:$target_port"
@@ -692,7 +713,7 @@ else
 	fi
 	SERVER_LOG="$LOG_DIR/server.log"
 	: >"$SERVER_LOG"
-	server_desc="${server#"$ROOT"/} on $host:$port, restarted for every unit"
+	server_desc="${server#"$ROOT"/} on $host:$port, restarted for every unit$threads_desc"
 fi
 
 suite_baseport="$(pick_baseport)" || die "could not find a free port range for the suite's own test server"
@@ -752,7 +773,7 @@ for index in "${!run_canonical[@]}"; do
 	fi
 	if [ -z "$external" ] && [ "$managed" = 0 ]; then
 		printf '=== %s\n' "$display" >>"$SERVER_LOG"
-		start_server
+		start_server "$LOG_DIR/server-$index"
 	fi
 	started="$(date +%s)"
 	if [ "$TCL_MODE" = "docker" ]; then
