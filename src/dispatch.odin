@@ -317,7 +317,8 @@ execute_hooked :: #force_no_inline proc(c: ^Conn, slot: ^Cmd_Slot, argv: [][]u8)
 	}
 	memory_ok := true
 	if maxmemory_bytes != 0 {
-		memory_ok = perform_evictions() != .Fail
+		memory_ok = perform_evictions(request_bytes(argv)) != .Fail
+		memory_arrival_over = !memory_ok
 	}
 	if c.ps != {} && !pubsub_before(c, cmd, argv) {
 		stat_reject(st, argv)

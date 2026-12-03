@@ -93,7 +93,7 @@ rdb_load :: proc(r: ^rdb.Reader, rdbtype: int, deep: bool) -> List {
 				node := node_create_container(l.ql, true, blob)
 				insert_node(l.ql, l.ql.tail, node, true)
 			} else {
-				if !lp.lp_validate_integrity(raw_data(blob), u64(len(blob)), deep, nil, nil) {
+				if !lp.lp_validate_integrity(raw_data(blob), u64(len(blob)), true, nil, nil) {
 					return rdb_fail(r, l, "Listpack integrity check failed.")
 				}
 				append_listpack(l.ql, rdb.lp_copy(blob))

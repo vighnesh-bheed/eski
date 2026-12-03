@@ -66,6 +66,11 @@ ERR_WATCH_IN_MULTI :: "ERR WATCH inside MULTI is not allowed"
 @(private = "file")
 TX_ARG_SLOT :: 8
 
+@(private = "file")
+TX_QUEUED_ARGUMENT_EXTRA :: REQUEST_ARGUMENT_BYTES - TX_ARG_SLOT
+
+tx_queued_extra: int
+
 tx_multi_count: int
 
 watch_total: int
@@ -123,6 +128,7 @@ tx_shrink :: proc(a: ^[dynamic]$T) {
 tx_clear_queue :: proc(st: ^Tx_State) {
 	tx_mem_total -= st.mem
 	st.mem = 0
+	tx_queued_extra -= len(st.cmds) * QUEUED_COMMAND_BYTES + len(st.spans) * TX_QUEUED_ARGUMENT_EXTRA
 	tx_shrink(&st.cmds)
 	tx_shrink(&st.spans)
 	tx_shrink(&st.bytes)
@@ -348,6 +354,7 @@ tx_queue :: proc(c: ^Conn, cmd: ^Command, argv: [][]u8) {
 	append(&st.cmds, Tx_Cmd{cmd, first, len(argv)})
 	st.mem += cost
 	tx_mem_total += cost
+	tx_queued_extra += QUEUED_COMMAND_BYTES + len(argv) * TX_QUEUED_ARGUMENT_EXTRA
 	reply_simple(c, "QUEUED")
 }
 

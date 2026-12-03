@@ -27,6 +27,8 @@ EVICT_POLICY_NAMES := [Evict_Policy]string {
 ERR_EVICT_POLICY :: "argument(s) must be one of the following: volatile-lru, volatile-lfu, volatile-random, volatile-ttl, allkeys-lru, allkeys-lfu, allkeys-random, noeviction"
 EVPOOL_SIZE :: 16
 EVICT_CHECK_EVERY :: 16
+REQUEST_ARGUMENT_BYTES :: 32
+QUEUED_COMMAND_BYTES :: 20
 
 Evict_Result :: enum u8 {
 	Ok,
@@ -42,12 +44,13 @@ stat_eviction_exceeded_us: i64
 stat_eviction_exceeded_since: i64
 evict_no_shared_ints: bool
 evict_timer: bool
+memory_arrival_over: bool
 
 @(private = "file")
 Pool_Entry :: struct {
 	idle: u64,
 	key:  [dynamic]u8,
-	dbid: int,
+	db:   ^Db,
 	used: bool,
 }
 
@@ -104,6 +107,13 @@ evict_time_limit_us :: proc() -> i64 {
 	return max(i64)
 }
 
+request_bytes :: #force_inline proc "contextless" (argv: [][]u8) -> (total: int) {
+	for a in argv {
+		total += len(a) + REQUEST_ARGUMENT_BYTES
+	}
+	return
+}
+
 memory_state_over :: #force_inline proc "contextless" () -> (over: bool, tofree: int) {
 	if maxmemory_bytes == 0 {
 		return
@@ -119,8 +129,8 @@ memory_state_over :: #force_inline proc "contextless" () -> (over: bool, tofree:
 	return true, used - int(maxmemory_bytes)
 }
 
-memory_state_over_current :: #force_inline proc "contextless" () -> bool {
-	if maxmemory_bytes == 0 || u64(mem_used_current()) <= maxmemory_bytes {
+memory_state_over_current :: #force_inline proc "contextless" (arriving := 0) -> bool {
+	if maxmemory_bytes == 0 || u64(mem_used_current() + arriving + tx_queued_extra) <= maxmemory_bytes {
 		return false
 	}
 	return memory_state_over_exact()
@@ -139,7 +149,7 @@ evict_memory_ok :: proc() -> bool {
 }
 
 @(private = "file")
-evict_pool_insert :: proc(dbid: int, s: Evict_Sample) {
+evict_pool_insert :: proc(db: ^Db, s: Evict_Sample) {
 	pool := &evict_pool
 	k := 0
 	for k < EVPOOL_SIZE && pool[k].used && pool[k].idle < s.score {
@@ -166,24 +176,27 @@ evict_pool_insert :: proc(dbid: int, s: Evict_Sample) {
 	clear(&pool[k].key)
 	append(&pool[k].key, ..s.key)
 	pool[k].idle = s.score
-	pool[k].dbid = dbid
+	pool[k].db = db
 	pool[k].used = true
 }
 
 @(private = "file")
-evict_pool_populate :: proc(db: ^Db, volatile: bool) {
-	score: Evict_Score
+evict_score :: #force_inline proc() -> Evict_Score {
 	#partial switch maxmemory_policy {
 	case .Volatile_Lru, .Allkeys_Lru:
-		score = .Lru
+		return .Lru
 	case .Volatile_Lfu, .Allkeys_Lfu:
-		score = .Lfu
-	case:
-		score = .Ttl
+		return .Lfu
 	}
+	return .Ttl
+}
+
+@(private = "file")
+evict_pool_populate :: proc(db: ^Db, volatile: bool) {
+	score := evict_score()
 	n := db_evict_sample(db, evict_samples[:maxmemory_samples], volatile, score)
 	for i in 0 ..< n {
-		evict_pool_insert(db.id, evict_samples[i])
+		evict_pool_insert(db, evict_samples[i])
 	}
 }
 
@@ -210,8 +223,8 @@ evict_pick_pool :: proc() -> (db: ^Db, found: bool) {
 			}
 			p.used = false
 			p.idle = 0
-			d := &dbs[p.dbid]
-			if db_evict_has(d, p.key[:], volatile) {
+			d := p.db
+			if d != nil && db_evict_has(d, p.key[:], volatile) {
 				clear(&evict_key)
 				append(&evict_key, ..p.key[:])
 				return d, true
@@ -290,19 +303,19 @@ eviction_exceeded_total_us :: proc() -> i64 {
 	return stat_eviction_exceeded_us + eviction_exceeded_current_us()
 }
 
-perform_evictions :: proc() -> Evict_Result {
-	if aof.loading || srv.pause_end_ms > srv.now_ms {
+perform_evictions :: proc(arriving := 0) -> Evict_Result {
+	if aof.loading || pst.loading || srv.pause_end_ms > srv.now_ms {
 		return .Ok
 	}
-	if !memory_state_over_current() {
+	if !memory_state_over_current(arriving) {
 		return evict_update_metrics(.Ok)
 	}
-	return evict_over_limit()
+	return evict_over_limit(arriving)
 }
 
 @(private = "file")
 @(cold)
-evict_over_limit :: #force_no_inline proc() -> Evict_Result {
+evict_over_limit :: #force_no_inline proc(arriving: int) -> Evict_Result {
 	keyspace_fence()
 	over, tofree := memory_state_over()
 	if !over {

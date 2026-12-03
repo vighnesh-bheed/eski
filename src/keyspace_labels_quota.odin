@@ -1,6 +1,7 @@
 package main
 
 import lb "label"
+import sm "streamtype"
 import vt "vsettype"
 
 ERR_LABEL_QUOTA_OOM :: "OOM command not allowed when used memory > 'label-quota'."
@@ -41,6 +42,22 @@ key_table_charge :: proc "contextless" (p: ^Db) -> int {
 object_charged :: #force_inline proc "contextless" (db: ^Db, real, charge: int) {
 	db.heap_bytes += charge
 	db_used_memory += real
+}
+
+stream_chg :: proc "contextless" (s: sm.Stream) -> int {
+	if p := sm.charge_slot(s); p != nil {
+		return p^
+	}
+	return s.acct
+}
+
+stream_chg_store :: proc "contextless" (s: sm.Stream, real: int) -> int {
+	p := sm.charge_slot(s)
+	if p == nil {
+		return real
+	}
+	p^ = sm.charge(s)
+	return p^
 }
 
 debug_charge_skew :: proc(c: ^Conn, arg: []u8) {

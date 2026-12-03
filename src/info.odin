@@ -35,6 +35,7 @@ Info_Section :: enum {
 	Cluster,
 	Keyspace,
 	Debug,
+	Owners,
 }
 
 @(private = "file")
@@ -53,10 +54,11 @@ info_section_names := [Info_Section]string {
 	.Cluster      = "cluster",
 	.Keyspace     = "keyspace",
 	.Debug        = "debug",
+	.Owners       = "owners",
 }
 
-INFO_DEFAULT :: bit_set[Info_Section]{.Server, .Clients, .Memory, .Persistence, .Stats, .Replication, .Cpu, .Modules, .Errorstats, .Cluster, .Keyspace}
-INFO_ALL :: bit_set[Info_Section]{.Server, .Clients, .Memory, .Persistence, .Stats, .Replication, .Cpu, .Modules, .Commandstats, .Errorstats, .Latencystats, .Cluster, .Keyspace}
+INFO_DEFAULT :: bit_set[Info_Section]{.Server, .Clients, .Memory, .Persistence, .Stats, .Replication, .Cpu, .Modules, .Errorstats, .Cluster, .Keyspace, .Owners}
+INFO_ALL :: bit_set[Info_Section]{.Server, .Clients, .Memory, .Persistence, .Stats, .Replication, .Cpu, .Modules, .Commandstats, .Errorstats, .Latencystats, .Cluster, .Keyspace, .Owners}
 
 stat_net_input_bytes: i64
 stat_net_output_bytes: i64

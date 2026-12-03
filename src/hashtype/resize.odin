@@ -3,7 +3,7 @@ package hashtype
 import "base:intrinsics"
 import "base:runtime"
 import "core:mem/virtual"
-import "core:sys/linux"
+import "core:sys/posix"
 import "core:sync"
 import "../sysclock"
 
@@ -47,11 +47,11 @@ resize_retired_mapped: int
 #assert(size_of(Slot) == 16)
 #assert(size_of(Vol_Item) == 16)
 #assert(size_of(Hash_Object) == 40)
-#assert(size_of(Table) == 64)
+#assert(size_of(Table) == 72)
 #assert(offset_of(Table, slots) == 0 && offset_of(Table, cap) == 8)
 #assert(offset_of(Table, count) == 16 && offset_of(Table, blob_bytes) == 24)
 #assert(offset_of(Table, vol) == 32 && offset_of(Table, vol_len) == 40 && offset_of(Table, vol_cap) == 48)
-#assert(offset_of(Table, resize) == 56)
+#assert(offset_of(Table, resize) == 56 && offset_of(Table, blob_content) == 64)
 #assert(align_of(Blob) == 4 && align_of(Slot) == 8 && align_of(Table) == 8)
 #assert(size_of(Registry) == 72)
 #assert(offset_of(Registry, resize_head) == 24)
@@ -98,7 +98,7 @@ slots_free :: proc "contextless" (slots: [^]Slot, cap: int) {
 		return
 	}
 	n := cap * size_of(Slot)
-	resize_require(linux.munmap(slots, uint(n)) == .NONE)
+	resize_require(posix.munmap(slots, uint(n)) == .OK)
 	intrinsics.atomic_sub_explicit(&resize_mapped, n, .Relaxed)
 }
 
@@ -125,7 +125,7 @@ resize_unlink :: proc "contextless" (r: ^Resize_State) {
 }
 
 maintenance_bind :: proc "contextless" (h: Hash, reg: ^Registry) {
-	if h.encoding != .Hashtable || h.table.resize == nil {
+	if h.encoding != .Hashtable || h.table == nil || h.table.resize == nil {
 		return
 	}
 	r := h.table.resize
@@ -149,7 +149,7 @@ maintenance_bind :: proc "contextless" (h: Hash, reg: ^Registry) {
 }
 
 maintenance_cancel :: proc "contextless" (h: Hash) {
-	if h.encoding == .Hashtable && h.table.resize != nil {
+	if h.encoding == .Hashtable && h.table != nil && h.table.resize != nil {
 		resize_unlink(h.table.resize)
 	}
 }
@@ -274,7 +274,7 @@ maintenance_release :: proc "contextless" (budget: int = RESIZE_RELEASE_BYTES, d
 		n := min(r.release_remaining, budget - released)
 		offset := r.old_cap * size_of(Slot) - r.release_remaining
 		p := rawptr(uintptr(r.old_slots) + uintptr(offset))
-		resize_require(linux.munmap(p, uint(n)) == .NONE)
+		resize_require(posix.munmap(p, uint(n)) == .OK)
 		intrinsics.atomic_sub_explicit(&resize_retired_mapped, n, .Relaxed)
 		intrinsics.atomic_sub_explicit(&resize_mapped, n, .Relaxed)
 		r.release_remaining -= n

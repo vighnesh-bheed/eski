@@ -3,6 +3,7 @@ package main
 import "base:runtime"
 import lb "label"
 import ow "owner"
+import sm "streamtype"
 
 ERR_LABEL_INVALID :: "ERR invalid label"
 ERR_LABELS_OFF :: "ERR labels are not configured on this server"
@@ -129,12 +130,27 @@ access_vis_clock: u64
 @(private = "file")
 access_ready: bool
 
+access_init :: proc() {
+	if access_ready {
+		return
+	}
+	access_ready = true
+	lb.config_default(&label_scheme)
+	lb.table_init(&label_table)
+	access_scheme_changed()
+}
+
 access_on :: #force_inline proc "contextless" () -> bool {
 	return labels_on
 }
 
 @(private = "file")
 access_top_label: lb.Label
+
+access_scheme_changed :: proc "contextless" () {
+	access_top_label, _ = lb.config_top(&label_scheme)
+	sm.set_charge_room(labels_on)
+}
 
 access_scheme_top :: #force_inline proc "contextless" () -> lb.Label {
 	return access_top_label

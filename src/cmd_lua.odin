@@ -371,7 +371,7 @@ lua_inner :: proc(run: ^Lua_Invocation, argv: [][]u8) {
 			return
 		}
 	}
-	if .Denyoom in spec.flags && !run.wrote && !run.allow_oom && maxmemory_bytes > 0 && u64(max(0, mem_used()-mem_not_counted())) > maxmemory_bytes {
+	if .Denyoom in spec.flags && !run.wrote && !run.allow_oom && maxmemory_bytes > 0 && memory_arrival_over {
 		lua_inner_reject(run, ERR_OOM)
 		stat_reject(hot, argv)
 		return
@@ -621,7 +621,7 @@ lua_invoke :: proc(client: ^Conn, argv: [][]u8, numkeys: int, text: []u8, readon
 	debug_child := false
 	loading := aof.loading && client.fd < 0
 	allow_oom := loading || readonly || flags & LUA_FLAG_ALLOW_OOM != 0
-	if flagged && !allow_oom && maxmemory_bytes > 0 && u64(max(0, mem_used()-mem_not_counted())) > maxmemory_bytes {
+	if flagged && !allow_oom && maxmemory_bytes > 0 && memory_arrival_over {
 		reply_error(client, ERR_OOM)
 		return
 	}

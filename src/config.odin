@@ -883,6 +883,7 @@ cmd_config :: proc(c: ^Conn, argv: [][]u8) {
 }
 
 config_init :: proc() {
+	access_init()
 	config_table_init()
 	for &cf in configs {
 		switch cf.type {

@@ -414,6 +414,46 @@ label_scheme_abandon :: proc() {
 	label_checkpoint_taken = false
 }
 
+label_scheme_startup :: proc() {
+	access_init()
+	labelled := lb.config_labelled(&label_scheme)
+	labels_on = labelled || owners_wanted
+	owners_on = owners_wanted
+	label_scheme_labelled = labelled
+	access_scheme_changed()
+	if labels_on && label_aof_on() && !aof.preamble {
+		config_fatal(0, "", LABEL_AOF_BASE)
+	}
+	if labels_on && mc_port != 0 {
+		config_fatal(0, "", LABEL_SCHEME_MEMCACHED if labelled else OWNERS_MEMCACHED)
+	}
+	if owners_on && owners_reserved() {
+		config_fatal(0, "", OWNERS_RESERVED_LEVEL)
+	}
+	if label_audit_file != "" {
+		buf: [4096]u8
+		fd, err := linux.open(persist_cstr(label_audit_file, buf[:]), {.WRONLY, .CREAT, .APPEND, .CLOEXEC}, {.IRUSR, .IWUSR})
+		if err != .NONE {
+			config_fatal(0, "", concat_temp("Can't open the label audit file: ", errno_text(err)))
+		}
+		linux.fchmod(fd, {.IRUSR, .IWUSR})
+		label_audit_fd = fd
+	}
+	label_scheme_runtime = true
+	if labelled {
+		levels := make([dynamic]u8, context.temp_allocator)
+		comps := make([dynamic]u8, context.temp_allocator)
+		trusts := make([dynamic]u8, context.temp_allocator)
+		label_get_kind(.Level, &levels)
+		label_get_kind(.Compartment, &comps)
+		label_get_kind(.Trust, &trusts)
+		label_audit(nil, "scheme-load", "levels", string(levels[:]), "compartments", string(comps[:]), "trust-levels", string(trusts[:]))
+	}
+	if owners_on {
+		label_audit(nil, "owners-on")
+	}
+}
+
 @(private = "file")
 label_json_string :: proc(b: ^[dynamic]u8, s: string) {
 	hexd := "0123456789abcdef"
