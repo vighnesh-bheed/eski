@@ -10,6 +10,7 @@ CODEC_RANKS :: u8(0x02)
 CODEC_TWINS :: u8(0x04)
 CODEC_FLAGS :: CODEC_SCOPED | CODEC_RANKS | CODEC_TWINS
 CODEC_M_LIMIT :: 4096
+CODEC_COPIES_LIMIT :: int(SHARED_PART_LIMIT)
 CODEC_UID_LIMIT :: u64(1) << 63
 RESERVE_FACTOR :: 64
 RESERVE_FLOOR :: 16
@@ -131,6 +132,12 @@ restore_reason :: proc "contextless" (f: hnsw.Restore_Fault) -> Decode_Error {
 		return .Bad_Twin
 	}
 	return .Bad_Graph
+}
+
+Fill_Target :: struct {
+	core:  bool,
+	ni:    Name_Index,
+	ranks: ^[dynamic]Elem_Rank,
 }
 
 fill_tail :: proc "contextless" (d: ^Decoder) -> Decode_Error {
