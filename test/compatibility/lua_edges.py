@@ -59,6 +59,73 @@ class LuaEdges(unittest.TestCase):
         self.assertFalse(self.client.available(0.01))
 
 
+class ScopedWriteReplies(unittest.TestCase):
+    def setUp(self):
+        self.scratch = tempfile.TemporaryDirectory(prefix='eski-lua-edges-')
+        self.addCleanup(self.scratch.cleanup)
+        self.n = 0
+
+    def server(self, mode):
+        directory = Path(self.scratch.name) / str(self.n)
+        self.n += 1
+        directory.mkdir()
+        server = sl.Server(BINARY, directory, mode, ('--lua-max-output', '65536'))
+        self.addCleanup(self.stop, server)
+        c = server.up()
+        self.addCleanup(c.close)
+        return c
+
+    def stop(self, server):
+        if server.run.process is not None:
+            self.assertEqual(server.stop(), 0, server.run.log()[-3000:])
+
+    def test_a_write_whose_reply_passes_the_output_limit_is_logged(self):
+        directory = Path(self.scratch.name) / 'limit'
+        directory.mkdir()
+        server = sl.Server(BINARY, directory, '', ('--lua-max-output', '4096', '--appendonly', 'yes',
+                                                   '--appendfsync', 'always', '--save', ''))
+        self.addCleanup(self.stop, server)
+        c = server.up()
+        c.call('SET', 's', 'x' * 5000)
+        c.call('RPUSH', 'l', *['e' * 1000] * 8)
+        script = ("redis.call('SET', 'before', 1) redis.call(ARGV[1], KEYS[1], unpack(ARGV, 2)) "
+                  "redis.call('SET', 'after', 1) return 1")
+        for key, command in (('s', ('GETDEL',)), ('l', ('LPOP', 5))):
+            with self.assertRaises(ServerError):
+                c.call('EVAL', script, 1, key, *command)
+        state = [c.call('EXISTS', 's'), c.call('LLEN', 'l'), c.call('GET', 'before'), c.call('EXISTS', 'after')]
+        self.assertEqual(state, [0, 3, b'1', 0])
+        c.close()
+        self.assertEqual(server.stop(), 0)
+        c = server.up()
+        self.addCleanup(c.close)
+        self.assertEqual([c.call('EXISTS', 's'), c.call('LLEN', 'l'), c.call('GET', 'before'), c.call('EXISTS', 'after')], state)
+
+    def test_other_copies_do_not_change_a_script_outcome(self):
+        filler = [b'e' * 100] * 200
+        cases = (
+            ('labels', sl.at('labels', 'C'), sl.at('labels', 'C;VETTED'), sl.at('labels', 'U'), sl.at('labels', 'U')),
+            ('owners', sl.at('owners', 'UNCLASSIFIED', 'u1'), sl.at('owners', 'UNCLASSIFIED', 'u1'),
+             sl.at('owners', 'UNCLASSIFIED'), sl.at('owners', 'UNCLASSIFIED', 'u2')),
+        )
+        for mode, owner_reader, reader, lower, hidden in cases:
+            with self.subTest(mode=mode):
+                twins = (self.server(mode), self.server(mode))
+                for c in twins:
+                    c.call(*owner_reader, 'RPUSH', 'k', 'mine')
+                twins[0].call(*lower, 'RPUSH', 'k', *filler)
+                twins[0].call(*hidden, 'RPUSH', 'gone', *filler)
+                outcomes = []
+                for c in twins:
+                    outcomes.append((
+                        c.call(*reader, 'EXISTS', 'gone'),
+                        c.call(*reader, 'EVAL', POP, 1, 'gone'),
+                        c.call(*owner_reader, 'EVAL', POP, 1, 'k'),
+                    ))
+                self.assertEqual(outcomes[0], outcomes[1])
+                self.assertEqual(outcomes[0], (0, None, b'mine'))
+
+
 def main():
     global BINARY
     parser = argparse.ArgumentParser()

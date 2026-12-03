@@ -1267,6 +1267,13 @@ aof_emit_direct :: proc(c: ^Conn, argv: [][]u8) {
 	aof_write_argv(db.id, argv)
 }
 
+aof_emit_explicit :: proc(c: ^Conn, argv: [][]u8, write: bool) {
+	if write {
+		aof_emit_direct(c, argv)
+	}
+	aof_explicit = true
+}
+
 aof_mc_set :: proc(key: []u8, val: []u8, at: i64, keepttl: bool) {
 	if !aof.feed {
 		return
