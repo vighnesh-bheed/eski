@@ -3,18 +3,29 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 usage() {
-	echo "usage: ./build.sh [release|debug|sanitizer|thread-sanitizer|check]" >&2
+	echo "usage: ./build.sh [release|debug|sanitizer|thread-sanitizer [OUTPUT]] | ./build.sh check" >&2
 }
 
 mode="${1:-release}"
+output="${2:-bin/eski}"
 case "$mode" in
-	release|debug|sanitizer|thread-sanitizer|check)
+	release|debug|sanitizer|thread-sanitizer)
+		;;
+	check)
+		if [ "$#" -gt 1 ]; then
+			usage
+			exit 2
+		fi
 		;;
 	*)
 		usage
 		exit 2
 		;;
 esac
+if [ "$#" -gt 2 ] || [ -z "$output" ]; then
+	usage
+	exit 2
+fi
 
 ODIN="${ODIN:-}"
 if [ -n "$ODIN" ]; then
@@ -195,19 +206,19 @@ if ! has_sources src; then
 	exit 1
 fi
 
-mkdir -p bin
+mkdir -p "$(dirname "$output")"
 case "$mode" in
 	release)
-		"$ODIN" build src -o:speed -out:bin/eski
+		"$ODIN" build src -o:speed -out:"$output"
 		;;
 	debug)
-		"$ODIN" build src -debug -out:bin/eski
+		"$ODIN" build src -debug -out:"$output"
 		;;
 	sanitizer)
-		"$ODIN" build src -debug -sanitize:address -out:bin/eski
+		"$ODIN" build src -debug -sanitize:address -out:"$output"
 		;;
 	thread-sanitizer)
-		"$ODIN" build src -debug -sanitize:thread -out:bin/eski
+		"$ODIN" build src -debug -sanitize:thread -out:"$output"
 		;;
 esac
-echo "built bin/eski ($mode)"
+echo "built $output ($mode)"
