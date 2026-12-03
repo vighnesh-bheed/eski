@@ -360,6 +360,7 @@ def main():
     parser = argparse.ArgumentParser(description='Original fragmented protocol ownership and query-buffer lifecycle regressions.')
     parser.add_argument('--server', type=Path, default=BINARY)
     parser.add_argument('--keyspace-threads', type=int, choices=(0, 2), default=0)
+    parser.add_argument('--compute-threads', type=int, default=0)
     args = parser.parse_args()
     BINARY = args.server.resolve()
     KEYSPACE_THREADS = args.keyspace_threads

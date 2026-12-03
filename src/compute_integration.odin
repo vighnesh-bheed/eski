@@ -3,33 +3,53 @@ package main
 import cp "compute"
 import "core:mem"
 import "core:sys/linux"
+import vt "vsettype"
 
 COMPUTE_LCS_MIN_CELLS :: 1_048_576
 
-Lcs_Task :: struct {
-	job:       cp.Job,
-	region:    []u8,
-	a:         []u8,
-	b:         []u8,
-	argv:      [][]u8,
-	table:     [^]u32,
-	text:      [^]u8,
-	cells:     int,
-	want:      Lcs_Want,
-	fd:        linux.Fd,
-	client_id: i64,
-	token:     u64,
-	start:     u64,
-	cmd:       ^Command,
-	stats:     ^Cmd_Hot,
+Compute_Kind :: enum u8 {
+	Lcs,
+	Vsim,
+	Vadd_Cas,
+}
+
+Compute_Task :: struct {
+	job:        cp.Job,
+	kind:       Compute_Kind,
+	region:     []u8,
+	argv:       [][]u8,
+	fd:         linux.Fd,
+	client_id:  i64,
+	token:      u64,
+	own:        u64,
+	cmd:        ^Command,
+	stats:      ^Cmd_Hot,
+	scope:      Access_Resume,
+	set:        vt.Vset,
+	pinned:     bool,
+	answered:   bool,
 	suppressed: bool,
-	slot:      int,
+	slot:       int,
+	extra:      int,
+	reserved:   int,
+	digest:     u64,
+	coordinated: bool,
+}
+
+Lcs_Task :: struct {
+	using base: Compute_Task,
+	a:          []u8,
+	b:          []u8,
+	table:      [^]u32,
+	text:       [^]u8,
+	cells:      int,
+	want:       Lcs_Want,
 }
 
 compute_pool: cp.Pool
 compute_threads: i64
 compute_max_memory: i64 = 128 * 1024 * 1024
-compute_tasks: [cp.CAPACITY]^Lcs_Task
+compute_tasks: [cp.CAPACITY]^Compute_Task
 compute_reserved: int
 compute_pending: int
 compute_next_token: u64
@@ -40,24 +60,53 @@ compute_fallbacks: i64
 compute_worker_ns: i64
 compute_restart: bool
 compute_registered: bool
+compute_ready: [dynamic]^Compute_Task
+compute_coordinated: int
+compute_coordinated_bytes: int
+compute_settle_ticks: u64
 
 compute_event_fd :: proc() -> linux.Fd {
 	return cp.completion_fd(&compute_pool) if compute_registered else -1
 }
 
-compute_note_deferred :: proc(c: ^Conn, cmd: ^Command, stats: ^Cmd_Hot, start: u64) -> bool {
+compute_note_deferred :: proc(c: ^Conn, cmd: ^Command, stats: ^Cmd_Hot, ticks: u64) -> bool {
 	if task := c.compute; task != nil {
 		task.cmd = cmd
 		task.stats = stats
-		task.start = start
+		task.own += ticks
 		return true
 	}
 	return false
 }
 
+compute_own_ticks :: #force_inline proc "contextless" (t0: u64, settled: u64) -> u64 {
+	total := mono_now() - t0
+	spent := compute_settle_ticks - settled
+	return total - spent if spent < total else 0
+}
+
+compute_worker_ticks :: proc "contextless" (task: ^Compute_Task) -> u64 {
+	ns := u128(max(task.job.elapsed_ns, 0))
+	return u64(ns * u128(mono_ticks_per_us) / 1000)
+}
+
+compute_feed_deferred :: proc "contextless" (c: ^Conn) -> bool {
+	return c.compute != nil && c.compute.kind == .Vadd_Cas
+}
+
+compute_worker_enter :: proc() {
+	vset_worker_enter()
+	diagnostics_thread_enter()
+}
+
+compute_worker_leave :: proc() {
+	diagnostics_thread_leave()
+	vset_worker_leave()
+}
+
 compute_start :: proc() {
 	compute_restart = false
-	if compute_threads == 0 || pst.in_child {
+	if pst.in_child {
 		return
 	}
 	if !cp.init(&compute_pool, int(compute_threads), diagnostics_thread_enter, diagnostics_thread_leave, diagnostics_worker_failure()) {
@@ -87,22 +136,38 @@ compute_conn_closed :: proc(c: ^Conn) {
 	}
 }
 
-compute_release :: proc(task: ^Lcs_Task) {
-	compute_tasks[task.slot] = nil
-	compute_pending -= 1
-	compute_reserved -= len(task.region)
+compute_release :: proc(task: ^Compute_Task) {
+	if task.slot >= 0 && compute_tasks[task.slot] == task {
+		compute_tasks[task.slot] = nil
+	}
+	if task.coordinated {
+		compute_coordinated -= 1
+		compute_coordinated_bytes -= len(task.region) + task.extra
+	} else {
+		compute_pending -= 1
+		compute_reserved -= task.reserved
+	}
+	if task.kind != .Lcs {
+		vset_task_release(task)
+	}
 	region := task.region
 	mem_free(raw_data(region))
 }
 
 compute_shutdown :: proc() {
-	if compute_threads == 0 && !compute_registered && compute_pending == 0 {
+	if compute_threads == 0 && !compute_registered && compute_pending == 0 && len(compute_ready) == 0 && len(vset_held) == 0 {
 		return
 	}
 	for task in compute_tasks {
 		if task != nil {
 			cp.cancel(&task.job)
 		}
+	}
+	for task in compute_ready {
+		cp.cancel(&task.job)
+	}
+	for task in vset_held {
+		cp.cancel(&task.job)
 	}
 	cp.stop(&compute_pool)
 	for job := cp.poll(&compute_pool); job != nil; job = cp.poll(&compute_pool) {
@@ -131,7 +196,7 @@ compute_tick :: proc() {
 	if compute_restart {
 		compute_start()
 	}
-	if !compute_registered && compute_pending == 0 {
+	if !compute_registered && compute_pending == 0 && len(compute_ready) == 0 && len(vset_held) == 0 {
 		return
 	}
 	cp.drain_notifications(&compute_pool)
@@ -162,7 +227,7 @@ compute_tick :: proc() {
 		}
 		saved_stat := stat_cur
 		stat_cur = &task.stats.stats
-		stat_call_slow(c, task.cmd, task.stats, task.argv, mono_now() - task.start)
+		stat_call_slow(c, task.cmd, task.stats, task.argv, task.own + compute_worker_ticks(task))
 		stat_cur = saved_stat
 		compute_completed += 1
 		compute_release(task)
@@ -237,6 +302,7 @@ lcs_try_compute :: proc(c: ^Conn, argv: [][]u8, a, b: []u8, cells: int, want: Lc
 	region := block[:int(bytes)]
 	task := cast(^Lcs_Task)raw_data(region)
 	task^ = Lcs_Task{}
+	task.kind = .Lcs
 	task.region = region
 	offset := size_of(Lcs_Task)
 	task.argv = (cast([^][]u8)(&region[offset]))[:len(argv)]
@@ -281,6 +347,7 @@ lcs_try_compute :: proc(c: ^Conn, argv: [][]u8, a, b: []u8, cells: int, want: Lc
 	compute_tasks[task.slot] = task
 	compute_pending += 1
 	compute_reserved += len(region)
+	task.reserved = len(region)
 	mem_note_peak()
 	compute_submitted += 1
 	c.compute = task

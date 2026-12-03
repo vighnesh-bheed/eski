@@ -161,10 +161,10 @@ A first SIGINT or SIGTERM requests orderly coordinator shutdown. A second SIGINT
 | Field | Meaning |
 | --- | --- |
 | `compute_threads_configured` | Startup worker setting; zero disables offloading. |
-| `compute_threads_active` | Currently active compute worker threads. |
-| `compute_jobs_pending` | Accepted jobs awaiting coordinator reclamation, including cancelled jobs still owned by workers. |
-| `compute_memory_reserved` | Bytes reserved for outstanding asynchronous jobs; returns to zero after reclamation. |
-| `compute_jobs_submitted` | Cumulative accepted asynchronous jobs. |
+| `compute_threads_active` | Currently active compute worker threads; zero while the pool is stopped for a fork. |
+| `compute_jobs_pending` | Accepted jobs awaiting coordinator reclamation, including cancelled jobs still owned by workers and jobs the coordinator computed itself. |
+| `compute_memory_reserved` | Bytes reserved for outstanding jobs on the pool; returns to zero after reclamation. A job the coordinator computed reserves nothing. |
+| `compute_jobs_submitted` | Cumulative accepted jobs, both those handed to a worker and those the coordinator computed and completed as a job. |
 | `compute_jobs_completed` | Successful computations handled for a valid connection, including deliberately suppressed replies. |
 | `compute_jobs_cancelled` | Cancelled or invalid/disconnected completions reclaimed. |
 | `compute_sync_fallbacks` | Eligible requests with workers configured that took a synchronous fallback. Small requests and disabled mode do not increment it. |

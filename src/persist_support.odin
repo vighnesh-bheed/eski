@@ -305,6 +305,8 @@ sleep_microseconds :: proc "contextless" (us: i64) {
 	}
 }
 
+PERSIST_PR_SET_PDEATHSIG :: 1
+
 persist_debug_delay :: proc "contextless" (usec: i64) {
 	if usec >= 0 {
 		sleep_microseconds(usec)
@@ -315,8 +317,12 @@ persist_debug_delay :: proc "contextless" (usec: i64) {
 	}
 }
 
-persist_child_setup :: proc() {
+persist_child_setup :: proc(parent: linux.Pid) {
 	pst.in_child = true
+	linux.prctl(PERSIST_PR_SET_PDEATHSIG, uint(linux.Signal.SIGKILL), 0, 0, 0)
+	if linux.getppid() != parent {
+		linux.exit_group(1)
+	}
 	config_oom_child_apply()
 	persist_set_signal(.SIGTERM, nil)
 	persist_set_signal(.SIGINT, nil)

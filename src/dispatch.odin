@@ -277,9 +277,10 @@ execute_slot :: proc(c: ^Conn, argv: [][]u8, slot: ^Cmd_Slot) {
 	}
 	stat_cur = &st.stats
 	t0 := mono_now()
+	settled := compute_settle_ticks
 	cmd.handler(c, argv)
-	ticks := mono_now() - t0
-	deferred := compute_note_deferred(c, cmd, st, t0)
+	ticks := compute_own_ticks(t0, settled)
+	deferred := compute_note_deferred(c, cmd, st, ticks)
 	if deferred {
 		stat_cur = nil
 	} else if ticks < st.limit_ticks {
@@ -381,7 +382,7 @@ execute_hooked :: #force_no_inline proc(c: ^Conn, slot: ^Cmd_Slot, argv: [][]u8)
 	cmd.handler(c, argv)
 	ticks := mono_now() - t0
 	ps_hooked = false
-	deferred := compute_note_deferred(c, cmd, st, t0)
+	deferred := compute_note_deferred(c, cmd, st, ticks)
 	if deferred {
 		stat_cur = nil
 	} else if ticks < st.limit_ticks {
@@ -394,7 +395,7 @@ execute_hooked :: #force_no_inline proc(c: ^Conn, slot: ^Cmd_Slot, argv: [][]u8)
 	if ps_exec != nil {
 		pubsub_after(c, cmd, argv)
 	}
-	if len(monitors) > 0 && !lua_is_eval(cmd) {
+	if len(monitors) > 0 && !lua_is_eval(cmd) && !compute_feed_deferred(c) {
 		monitor_feed(c, cmd, argv)
 	}
 	if client_buckets_on {

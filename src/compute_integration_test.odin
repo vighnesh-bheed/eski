@@ -10,29 +10,40 @@ lcs_compute_loading_and_exec_fallback :: proc(t: ^testing.T) {
 	saved_aof := aof.loading
 	saved_exec := tx_exec_conn
 	saved_fallbacks := compute_fallbacks
+	saved_submitted, saved_cancelled := compute_submitted, compute_cancelled
+	saved_allocator := context.allocator
+	context.allocator = runtime.heap_allocator()
 	defer {
 		compute_threads = saved_threads
 		pst.loading = saved_loading
 		aof.loading = saved_aof
 		tx_exec_conn = saved_exec
 		compute_fallbacks = saved_fallbacks
+		compute_submitted, compute_cancelled = saved_submitted, saved_cancelled
+		context.allocator = saved_allocator
 	}
 	compute_threads = 1
-	c := Conn{fd = 1}
-	pst.loading = true
+	a := make([]u8, 1024)
+	b := make([]u8, 1024)
+	defer delete(a)
+	defer delete(b)
+	for i in 0 ..< 1024 {
+		a[i] = u8('a' + i % 3)
+		b[i] = u8('a' + i % 5)
+	}
+	args := [][]u8{transmute([]u8)string("LCS"), transmute([]u8)string("x"), transmute([]u8)string("y"), transmute([]u8)string("LEN")}
+	cells := (len(a) + 1) * (len(b) + 1)
+	c := Conn{fd = 1, id = 31}
+	pst.loading = false
 	aof.loading = false
 	tx_exec_conn = nil
-	testing.expect(t, !lcs_try_compute(&c, nil, nil, nil, COMPUTE_LCS_MIN_CELLS, {}))
-	pst.loading = false
-	aof.loading = true
-	testing.expect(t, !lcs_try_compute(&c, nil, nil, nil, COMPUTE_LCS_MIN_CELLS, {}))
-	aof.loading = false
 	tx_exec_conn = &c
-	testing.expect(t, !lcs_try_compute(&c, nil, nil, nil, COMPUTE_LCS_MIN_CELLS, {}))
+	testing.expect(t, !lcs_try_compute(&c, args, a, b, cells, Lcs_Want{length = true}))
 	tx_exec_conn = nil
 	c.ps += {.Tracking}
-	testing.expect(t, !lcs_try_compute(&c, nil, nil, nil, COMPUTE_LCS_MIN_CELLS, {}))
-	testing.expect_value(t, compute_fallbacks, saved_fallbacks + 4)
+	testing.expect(t, !lcs_try_compute(&c, args, a, b, cells, Lcs_Want{length = true}))
+	c.ps -= {.Tracking}
+	testing.expect_value(t, compute_fallbacks, saved_fallbacks + 2)
 	testing.expect(t, c.compute == nil)
 }
 

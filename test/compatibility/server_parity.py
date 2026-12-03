@@ -476,6 +476,7 @@ def main():
     parser.add_argument('--server', type=Path, default=BINARY)
     parser.add_argument('--reference-port', type=int, help='explicitly isolated localhost reference fixture')
     parser.add_argument('--keyspace-threads', type=int, default=0)
+    parser.add_argument('--compute-threads', type=int, default=0)
     parser.add_argument('--case', default='*')
     parser.add_argument('--timeout', type=int, default=300)
     args = parser.parse_args()

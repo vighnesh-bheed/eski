@@ -138,6 +138,7 @@ def main():
     parser = argparse.ArgumentParser(description='Original private-object metadata and exact notification regressions.')
     parser.add_argument('--server', type=Path, default=BINARY)
     parser.add_argument('--keyspace-threads', type=int, choices=(0, 2), default=2)
+    parser.add_argument('--compute-threads', type=int, default=0)
     args = parser.parse_args()
     BINARY = args.server.resolve()
     WORKERS = args.keyspace_threads
