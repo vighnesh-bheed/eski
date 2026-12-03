@@ -2,14 +2,21 @@ import argparse
 from pathlib import Path
 import signal
 import sys
+import tempfile
 import unittest
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'test/threading'))
+sys.path.insert(0, str(ROOT / 'test/compatibility'))
 from support import Server, ServerError
+import scoped_log as sl
+
+POP = "return redis.call('LPOP', KEYS[1])"
+CAUGHT = "local r = redis.pcall(ARGV[1], KEYS[1], unpack(ARGV, 2)) if type(r) == 'table' and r.err then return 'caught ' .. r.err end return r"
 
 BINARY = ROOT / 'bin/eski'
+COMPUTE_THREADS = 0
 
 
 class LuaEdges(unittest.TestCase):
@@ -48,6 +55,18 @@ class LuaEdges(unittest.TestCase):
         self.client.call('ZADD', 'ordered-zset', 1, 'z', 2, 'a', 3, 'b')
         for key in ('ordered-list', 'ordered-zset'):
             self.assertEqual(self.client.call('EVAL', source, 1, key, 'BY', '_'), [b'z', b'a', b'b'])
+
+    def test_value_returning_writes_reply_from_large_values(self):
+        for _ in range(10):
+            self.client.call('RPUSH', 'big', *[b'e' * 1000] * 1000)
+        self.client.call('HSET', 'wide', *[x for i in range(10000) for x in ('f%d' % i, 'v' * 1000)])
+        self.assertEqual(self.client.call('EVAL', POP, 1, 'big'), b'e' * 1000)
+        for key in ('big', 'wide'):
+            for command in (('GETDEL',), ('SET', 'x', 'GET'), ('GETSET', 'x')):
+                result = self.client.call('EVAL', CAUGHT, 1, key, *command)
+                self.assertTrue(result.startswith(b'caught WRONGTYPE '), (key, command, result))
+        self.assertEqual(self.client.call('LLEN', 'big'), 9999)
+        self.assertEqual(self.client.call('HLEN', 'wide'), 10000)
 
     def test_dynamic_configuration_errors_preserve_protocol_framing(self):
         result = self.client.pipeline([('CONFIG', 'SET', 'unknown\r\n+injected', 'x'), ('PING', 'following')])
@@ -127,14 +146,17 @@ class ScopedWriteReplies(unittest.TestCase):
 
 
 def main():
-    global BINARY
+    global BINARY, COMPUTE_THREADS
     parser = argparse.ArgumentParser()
     parser.add_argument('--server', type=Path, default=BINARY)
     parser.add_argument('--compute-threads', type=int, default=0)
     args = parser.parse_args()
     BINARY = args.server.resolve()
-    signal.alarm(90)
-    result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(LuaEdges))
+    COMPUTE_THREADS = args.compute_threads
+    sl.lf.COMPUTE_THREADS = COMPUTE_THREADS
+    signal.alarm(180)
+    suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(case) for case in (LuaEdges, ScopedWriteReplies))
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
     return 0 if result.wasSuccessful() else 1
 
 

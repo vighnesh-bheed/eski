@@ -15,6 +15,7 @@ from support import Client, Server, ServerError, info, wait_for
 BINARY = ROOT/'bin/eski'
 REFERENCE_PORT = None
 WORKERS = 0
+COMPUTE_THREADS = 0
 
 
 def crc64(data):
@@ -435,7 +436,7 @@ class Persistence(Functions):
 
 
 def main():
-    global BINARY, REFERENCE_PORT, WORKERS
+    global BINARY, REFERENCE_PORT, WORKERS, COMPUTE_THREADS
     parser = argparse.ArgumentParser()
     parser.add_argument('--server', type=Path, default=Path(os.environ.get('ESKI_SCRIPTING_BIN', BINARY)))
     parser.add_argument('--reference-port', type=int)
@@ -444,6 +445,7 @@ def main():
     parser.add_argument('--case', action='append', default=[])
     args = parser.parse_args()
     BINARY, REFERENCE_PORT, WORKERS = args.server.resolve(), args.reference_port, args.keyspace_threads
+    COMPUTE_THREADS = args.compute_threads
     suite = unittest.TestSuite()
     for kind in [Functions, Persistence]:
         if REFERENCE_PORT is not None and not kind.portable:

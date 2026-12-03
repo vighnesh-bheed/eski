@@ -1,0 +1,342 @@
+--- a/src/lapi.c
++++ b/src/lapi.c
+@@ -677,6 +677,7 @@
+   if (hvalue(t)->readonly)
+     luaG_runerror(L, "Attempt to modify a readonly table");
+   setobj2t(L, luaH_set(L, hvalue(t), L->top-2), L->top-1);
++  luaH_tagmethodscope(L, hvalue(t), L->top-2);
+   luaC_barriert(L, hvalue(t), L->top-1);
+   L->top -= 2;
+   lua_unlock(L);
+@@ -913,7 +914,7 @@
+       break;
+     }
+     case LUA_GCRESTART: {
+-      g->GCthreshold = g->totalbytes;
++      g->GCthreshold = luaC_bytes(g);
+       break;
+     }
+     case LUA_GCCOLLECT: {
+@@ -931,11 +932,11 @@
+     }
+     case LUA_GCSTEP: {
+       lu_mem a = (cast(lu_mem, data) << 10);
+-      if (a <= g->totalbytes)
+-        g->GCthreshold = g->totalbytes - a;
++      if (a <= luaC_bytes(g))
++        g->GCthreshold = luaC_bytes(g) - a;
+       else
+         g->GCthreshold = 0;
+-      while (g->GCthreshold <= g->totalbytes) {
++      while (g->GCthreshold <= luaC_bytes(g)) {
+         luaC_step(L);
+         if (g->gcstate == GCSpause) {  /* end of cycle? */
+           res = 1;  /* signal it */
+--- a/src/lbaselib.c
++++ b/src/lbaselib.c
+@@ -20,6 +20,7 @@
+ 
+ #include "lauxlib.h"
+ #include "lualib.h"
++#include "lstate.h"
+ 
+ 
+ 
+@@ -427,6 +428,7 @@
+ static int luaB_newproxy (lua_State *L) {
+   lua_settop(L, 1);
+   lua_newuserdata(L, 0);  /* create proxy */
++  uvalue(L->top-1)->proxy_scope = G(L)->finalizer_scope;
+   if (lua_toboolean(L, 1) == 0)
+     return 1;  /* no metatable */
+   else if (lua_isboolean(L, 1)) {
+--- a/src/lgc.c
++++ b/src/lgc.c
+@@ -138,7 +138,7 @@
+       p = &curr->gch.next;
+     }
+     else {  /* must call its gc method */
+-      deadmem += sizeudata(gco2u(curr));
++      deadmem += LUA_GC_UDATA_HEADER + gco2u(curr)->len;
+       markfinalized(gco2u(curr));
+       *p = curr->gch.next;
+       /* link `curr' at the end of `tmudata' list */
+@@ -284,7 +284,7 @@
+       g->gray = h->gclist;
+       if (traversetable(g, h))  /* table is weak? */
+         black2gray(o);  /* keep it gray */
+-      return sizeof(Table) + sizeof(TValue) * h->sizearray +
++      return LUA_GC_TABLE_HEADER + sizeof(TValue) * h->sizearray +
+                              sizeof(Node) * sizenode(h);
+     }
+     case LUA_TFUNCTION: {
+@@ -392,6 +392,7 @@
+       break;
+     }
+     case LUA_TUSERDATA: {
++      G(L)->scopebytes -= sizeof(Udata) - LUA_GC_UDATA_HEADER;
+       luaM_freemem(L, o, sizeudata(gco2u(o)));
+       break;
+     }
+@@ -441,6 +442,19 @@
+   }
+ }
+ 
++
++static int finalizer_allowed (global_State *g, const Udata *u, const TValue *tm) {
++  uint64_t origin = u->uv.proxy_scope;
++  Table *call_mt;
++  if (!origin) return 1;
++  if (origin == UINT64_MAX || origin != g->finalizer_scope ||
++      origin != u->uv.metatable->gc_scope) return 0;
++  if (ttisfunction(tm)) return 1;
++  if (ttistable(tm)) call_mt = hvalue(tm)->metatable;
++  else if (ttisuserdata(tm)) call_mt = uvalue(tm)->metatable;
++  else call_mt = g->mt[ttype(tm)];
++  return !call_mt || ttisnil(luaH_getstr(call_mt, g->tmname[TM_CALL])) || origin == call_mt->call_scope;
++}
+ 
+ static void GCTM (lua_State *L) {
+   global_State *g = G(L);
+@@ -456,11 +470,11 @@
+   g->mainthread->next = o;
+   makewhite(g, o);
+   tm = fasttm(L, udata->uv.metatable, TM_GC);
+-  if (tm != NULL) {
++  if (tm != NULL && finalizer_allowed(g, udata, tm)) {
+     lu_byte oldah = L->allowhook;
+     lu_mem oldt = g->GCthreshold;
+     L->allowhook = 0;  /* stop debug hooks during GC tag method */
+-    g->GCthreshold = 2*g->totalbytes;  /* avoid GC steps */
++    g->GCthreshold = 2*luaC_bytes(g);  /* avoid GC steps */
+     setobj2s(L, L->top, tm);
+     setuvalue(L, L->top+1, udata);
+     L->top += 2;
+@@ -549,7 +563,7 @@
+   g->sweepstrgc = 0;
+   g->sweepgc = &g->rootgc;
+   g->gcstate = GCSsweepstring;
+-  g->estimate = g->totalbytes - udsize;  /* first estimate */
++  g->estimate = luaC_bytes(g) - udsize;  /* first estimate */
+ }
+ 
+ 
+@@ -570,23 +584,23 @@
+       }
+     }
+     case GCSsweepstring: {
+-      lu_mem old = g->totalbytes;
++      lu_mem old = luaC_bytes(g);
+       sweepwholelist(L, &g->strt.hash[g->sweepstrgc++]);
+       if (g->sweepstrgc >= g->strt.size)  /* nothing more to sweep? */
+         g->gcstate = GCSsweep;  /* end sweep-string phase */
+-      lua_assert(old >= g->totalbytes);
+-      g->estimate -= old - g->totalbytes;
++      lua_assert(old >= luaC_bytes(g));
++      g->estimate -= old - luaC_bytes(g);
+       return GCSWEEPCOST;
+     }
+     case GCSsweep: {
+-      lu_mem old = g->totalbytes;
++      lu_mem old = luaC_bytes(g);
+       g->sweepgc = sweeplist(L, g->sweepgc, GCSWEEPMAX);
+       if (*g->sweepgc == NULL) {  /* nothing more to sweep? */
+         checkSizes(L);
+         g->gcstate = GCSfinalize;  /* end sweep phase */
+       }
+-      lua_assert(old >= g->totalbytes);
+-      g->estimate -= old - g->totalbytes;
++      lua_assert(old >= luaC_bytes(g));
++      g->estimate -= old - luaC_bytes(g);
+       return GCSWEEPMAX*GCSWEEPCOST;
+     }
+     case GCSfinalize: {
+@@ -612,7 +626,7 @@
+   l_mem lim = (GCSTEPSIZE/100) * g->gcstepmul;
+   if (lim == 0)
+     lim = (MAX_LUMEM-1)/2;  /* no limit */
+-  g->gcdept += g->totalbytes - g->GCthreshold;
++  g->gcdept += luaC_bytes(g) - g->GCthreshold;
+   do {
+     lim -= singlestep(L);
+     if (g->gcstate == GCSpause)
+@@ -620,10 +634,10 @@
+   } while (lim > 0);
+   if (g->gcstate != GCSpause) {
+     if (g->gcdept < GCSTEPSIZE)
+-      g->GCthreshold = g->totalbytes + GCSTEPSIZE;  /* - lim/g->gcstepmul;*/
++      g->GCthreshold = luaC_bytes(g) + GCSTEPSIZE;  /* - lim/g->gcstepmul;*/
+     else {
+       g->gcdept -= GCSTEPSIZE;
+-      g->GCthreshold = g->totalbytes;
++      g->GCthreshold = luaC_bytes(g);
+     }
+   }
+   else {
+--- a/src/lgc.h
++++ b/src/lgc.h
+@@ -79,7 +79,7 @@
+ 
+ #define luaC_checkGC(L) { \
+   condhardstacktests(luaD_reallocstack(L, L->stacksize - EXTRA_STACK - 1)); \
+-  if (G(L)->totalbytes >= G(L)->GCthreshold) \
++  if (luaC_bytes(G(L)) >= G(L)->GCthreshold) \
+ 	luaC_step(L); }
+ 
+ 
+--- a/src/lobject.h
++++ b/src/lobject.h
+@@ -10,6 +10,8 @@
+ 
+ 
+ #include <stdarg.h>
++#include <stdint.h>
++#include <stddef.h>
+ 
+ 
+ #include "llimits.h"
+@@ -219,8 +221,11 @@
+     struct Table *metatable;
+     struct Table *env;
+     size_t len;
++    uint64_t proxy_scope;
+   } uv;
+ } Udata;
++
++#define LUA_GC_UDATA_HEADER offsetof(Udata, uv.proxy_scope)
+ 
+ 
+ 
+@@ -346,7 +351,11 @@
+   Node *lastfree;  /* any free position is before this position */
+   GCObject *gclist;
+   int sizearray;  /* size of `array' array */
++  uint64_t gc_scope;
++  uint64_t call_scope;
+ } Table;
++
++#define LUA_GC_TABLE_HEADER offsetof(Table, gc_scope)
+ 
+ 
+ 
+--- a/src/lstate.c
++++ b/src/lstate.c
+@@ -77,7 +77,7 @@
+   luaT_init(L);
+   luaX_init(L);
+   luaS_fix(luaS_newliteral(L, MEMERRMSG));
+-  g->GCthreshold = 4*g->totalbytes;
++  g->GCthreshold = 4*luaC_bytes(g);
+ }
+ 
+ 
+@@ -112,6 +112,7 @@
+   luaZ_freebuffer(L, &g->buff);
+   freestack(L, L);
+   lua_assert(g->totalbytes == sizeof(LG));
++  lua_assert(luaC_bytes(g) == offsetof(LG, g.finalizer_scope));
+   (*g->frealloc)(g->ud, fromstate(L), state_size(LG), 0);
+ }
+ 
+@@ -174,7 +175,9 @@
+   g->grayagain = NULL;
+   g->weak = NULL;
+   g->tmudata = NULL;
++  g->finalizer_scope = 1;
+   g->totalbytes = sizeof(LG);
++  g->scopebytes = sizeof(LG) - offsetof(LG, g.finalizer_scope);
+   g->gcpause = LUAI_GCPAUSE;
+   g->gcstepmul = LUAI_GCMUL;
+   g->gcdept = 0;
+--- a/src/lstate.h
++++ b/src/lstate.h
+@@ -91,7 +91,11 @@
+   UpVal uvhead;  /* head of double-linked list of all open upvalues */
+   struct Table *mt[NUM_TAGS];  /* metatables for basic types */
+   TString *tmname[TM_N];  /* array with tag-method names */
++  uint64_t finalizer_scope;
++  lu_mem scopebytes;
+ } global_State;
++
++#define luaC_bytes(g) ((g)->totalbytes - (g)->scopebytes)
+ 
+ 
+ /*
+--- a/src/lstring.c
++++ b/src/lstring.c
+@@ -140,9 +140,11 @@
+   if (s > MAX_SIZET - sizeof(Udata))
+     luaM_toobig(L);
+   u = cast(Udata *, luaM_malloc(L, s + sizeof(Udata)));
++  G(L)->scopebytes += sizeof(Udata) - LUA_GC_UDATA_HEADER;
+   u->uv.marked = luaC_white(G(L));  /* is not finalized */
+   u->uv.tt = LUA_TUSERDATA;
+   u->uv.len = s;
++  u->uv.proxy_scope = 0;
+   u->uv.metatable = NULL;
+   u->uv.env = e;
+   /* chain it on udata list (after main thread) */
+--- a/src/ltable.c
++++ b/src/ltable.c
+@@ -357,6 +357,7 @@
+ 
+ Table *luaH_new (lua_State *L, int narray, int nhash) {
+   Table *t = luaM_new(L, Table);
++  G(L)->scopebytes += sizeof(Table) - LUA_GC_TABLE_HEADER;
+   luaC_link(L, obj2gco(t), LUA_TTABLE);
+   t->metatable = NULL;
+   t->flags = cast_byte(~0);
+@@ -365,6 +366,8 @@
+   t->sizearray = 0;
+   t->lsizenode = 0;
+   t->readonly = 0;
++  t->gc_scope = 0;
++  t->call_scope = 0;
+   t->node = cast(Node *, dummynode);
+   setarrayvector(L, t, narray);
+   setnodevector(L, t, nhash);
+@@ -376,6 +379,7 @@
+   if (t->node != dummynode)
+     luaM_freearray(L, t->node, sizenode(t), Node);
+   luaM_freearray(L, t->array, t->sizearray, TValue);
++  G(L)->scopebytes -= sizeof(Table) - LUA_GC_TABLE_HEADER;
+   luaM_free(L, t);
+ }
+ 
+--- a/src/ltable.h
++++ b/src/ltable.h
+@@ -8,6 +8,7 @@
+ #define ltable_h
+ 
+ #include "lobject.h"
++#include "lstate.h"
+ 
+ 
+ #define gnode(t,i)	(&(t)->node[i])
+@@ -17,6 +18,16 @@
+ 
+ #define key2tval(n)	(&(n)->i_key.tvk)
+ 
++
++static inline void luaH_tagmethodscope (lua_State *L, Table *t, const TValue *key) {
++  if (ttisstring(key)) {
++    TString *name = rawtsvalue(key);
++    if (name == G(L)->tmname[TM_GC])
++      t->gc_scope = G(L)->finalizer_scope;
++    else if (name == G(L)->tmname[TM_CALL])
++      t->call_scope = G(L)->finalizer_scope;
++  }
++}
+ 
+ LUAI_FUNC const TValue *luaH_getnum (Table *t, int key);
+ LUAI_FUNC TValue *luaH_setnum (lua_State *L, Table *t, int key);
+--- a/src/lvm.c
++++ b/src/lvm.c
+@@ -144,6 +144,7 @@
+       if (!ttisnil(oldval) ||  /* result is no nil? */
+           (tm = fasttm(L, h->metatable, TM_NEWINDEX)) == NULL) { /* or no TM? */
+         setobj2t(L, oldval, val);
++        luaH_tagmethodscope(L, h, key);
+         h->flags = 0;
+         luaC_barriert(L, h, val);
+         return;

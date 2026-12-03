@@ -55,6 +55,7 @@ lua_options :: proc() -> lr.Options {
 		max_depth = 0,
 		hook_count = 1000,
 		enable_deprecated_api = 1 if lua_enable_deprecated_api else 0,
+		isolate = 1 if labels_on else 0,
 	}
 }
 
@@ -126,7 +127,7 @@ lua_memory_used :: proc "contextless" () -> int {
 }
 
 lua_host_memory_used :: #force_inline proc "contextless" () -> int {
-	total := lua_cache_bytes + lua_retired_bytes + lua_library_host_memory()
+	total := lua_cache_bytes + lua_retired_bytes + lua_scope_bytes + lua_library_host_memory()
 	if run := lua_active; run != nil {
 		total += size_of(Lua_Invocation) + run.host_bytes + run.temporary_bytes + run.capture.wcap + lua_busy_memory(&run.busy) + cap(run.debug.input) + cap(run.debug.frame) + len(run.debug.parser.args)*size_of([]u8)
 	}
@@ -295,20 +296,6 @@ lua_command_writes :: proc(cmd: ^Command, spec: ^Cmd_Spec, argv: [][]u8) -> bool
 	return .Write in spec.flags || is_write_command(cmd.name, argv)
 }
 
-lua_mutation_returns_values :: proc(cmd: ^Command, argv: [][]u8) -> bool {
-	switch cmd.name {
-	case "getdel", "getex", "getset", "lpop", "rpop", "lmove", "rpoplpush", "lmpop", "spop", "zpopmin", "zpopmax", "zmpop", "xclaim", "xautoclaim", "georadius", "georadiusbymember":
-		return true
-	case "set":
-		for arg in argv[3:] {
-			if eq_nocase(arg, "get") {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 lua_inner_reject :: proc(run: ^Lua_Invocation, text: string) {
 	reply_error(&run.capture, text)
 	run.rejected = true
@@ -356,16 +343,6 @@ lua_inner :: proc(run: ^Lua_Invocation, argv: [][]u8) {
 	}
 	if writing {
 		bound := u128(128) + u128(len(argv))*32
-		if lua_mutation_returns_values(cmd, argv) {
-			keys: [dynamic]int
-			command_keys(spec, argv, &keys)
-			for key_position in keys {
-				if key_position >= 0 && key_position < len(argv) {
-					bound += u128(len(argv[key_position])) + lua_store_reply_bound(run.db, argv[key_position])
-				}
-			}
-			delete(keys)
-		}
 		if bound > u128(run.capture_limit) {
 			run.capture_failed = true
 			return
@@ -386,11 +363,6 @@ lua_inner :: proc(run: ^Lua_Invocation, argv: [][]u8) {
 		aof.feed = false
 	}
 	defer aof.feed = saved_feed
-	saved_db, saved_touch, saved_stat, saved_deny := db_cur, store_no_touch, stat_cur, deny_blocking
-	defer {
-		db_cur, store_no_touch, stat_cur, deny_blocking = saved_db, saved_touch, saved_stat, saved_deny
-	}
-	db_cur, store_no_touch, deny_blocking = run.db, .No_Touch in run.source.flags && cmd.handler != cmd_touch, true
 	client.last_cmd = cmd.name
 	dirty := pst.dirty
 	if aof.feed {
@@ -399,15 +371,24 @@ lua_inner :: proc(run: ^Lua_Invocation, argv: [][]u8) {
 	stat_cur = &hot.stats
 	pst.dirty_explicit = false
 	start := mono_now()
+	settled := compute_settle_ticks
+	limit := run.capture_limit
+	if writing {
+		run.capture_limit = max(int)
+	}
 	cmd.handler(client, argv)
 	run.db = client.db
-	stat_call_slow(client, cmd, hot, argv, mono_now()-start)
+	stat_call_slow(client, cmd, hot, argv, compute_own_ticks(start, settled))
 	if client.blocked != .None || client.compute != nil || client.keyspace_inflight > 0 {
 		store_fatal("Lua inner dispatcher deferred execution invariant")
 	}
 	persist_note(client, cmd, argv, 0, dirty)
 	if pst.dirty != dirty || cmd.name == "publish" || cmd.name == "spublish" || cmd.name == "pfcount" {
 		run.wrote = true
+	}
+	run.capture_limit = limit
+	if client.wlen > limit {
+		run.capture_failed = true
 	}
 	if .Tracking in run.source.ps {
 		tracking_remember_keys(run.source, cmd, argv)

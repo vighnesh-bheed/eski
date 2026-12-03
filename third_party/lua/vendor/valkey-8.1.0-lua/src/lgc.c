@@ -138,7 +138,7 @@ size_t luaC_separateudata (lua_State *L, int all) {
       p = &curr->gch.next;
     }
     else {  /* must call its gc method */
-      deadmem += sizeudata(gco2u(curr));
+      deadmem += LUA_GC_UDATA_HEADER + gco2u(curr)->len;
       markfinalized(gco2u(curr));
       *p = curr->gch.next;
       /* link `curr' at the end of `tmudata' list */
@@ -284,7 +284,7 @@ static l_mem propagatemark (global_State *g) {
       g->gray = h->gclist;
       if (traversetable(g, h))  /* table is weak? */
         black2gray(o);  /* keep it gray */
-      return sizeof(Table) + sizeof(TValue) * h->sizearray +
+      return LUA_GC_TABLE_HEADER + sizeof(TValue) * h->sizearray +
                              sizeof(Node) * sizenode(h);
     }
     case LUA_TFUNCTION: {
@@ -392,6 +392,7 @@ static void freeobj (lua_State *L, GCObject *o) {
       break;
     }
     case LUA_TUSERDATA: {
+      G(L)->scopebytes -= sizeof(Udata) - LUA_GC_UDATA_HEADER;
       luaM_freemem(L, o, sizeudata(gco2u(o)));
       break;
     }
@@ -442,6 +443,19 @@ static void checkSizes (lua_State *L) {
 }
 
 
+static int finalizer_allowed (global_State *g, const Udata *u, const TValue *tm) {
+  uint64_t origin = u->uv.proxy_scope;
+  Table *call_mt;
+  if (!origin) return 1;
+  if (origin == UINT64_MAX || origin != g->finalizer_scope ||
+      origin != u->uv.metatable->gc_scope) return 0;
+  if (ttisfunction(tm)) return 1;
+  if (ttistable(tm)) call_mt = hvalue(tm)->metatable;
+  else if (ttisuserdata(tm)) call_mt = uvalue(tm)->metatable;
+  else call_mt = g->mt[ttype(tm)];
+  return !call_mt || ttisnil(luaH_getstr(call_mt, g->tmname[TM_CALL])) || origin == call_mt->call_scope;
+}
+
 static void GCTM (lua_State *L) {
   global_State *g = G(L);
   GCObject *o = g->tmudata->gch.next;  /* get first element */
@@ -456,11 +470,11 @@ static void GCTM (lua_State *L) {
   g->mainthread->next = o;
   makewhite(g, o);
   tm = fasttm(L, udata->uv.metatable, TM_GC);
-  if (tm != NULL) {
+  if (tm != NULL && finalizer_allowed(g, udata, tm)) {
     lu_byte oldah = L->allowhook;
     lu_mem oldt = g->GCthreshold;
     L->allowhook = 0;  /* stop debug hooks during GC tag method */
-    g->GCthreshold = 2*g->totalbytes;  /* avoid GC steps */
+    g->GCthreshold = 2*luaC_bytes(g);  /* avoid GC steps */
     setobj2s(L, L->top, tm);
     setuvalue(L, L->top+1, udata);
     L->top += 2;
@@ -549,7 +563,7 @@ static void atomic (lua_State *L) {
   g->sweepstrgc = 0;
   g->sweepgc = &g->rootgc;
   g->gcstate = GCSsweepstring;
-  g->estimate = g->totalbytes - udsize;  /* first estimate */
+  g->estimate = luaC_bytes(g) - udsize;  /* first estimate */
 }
 
 
@@ -570,23 +584,23 @@ static l_mem singlestep (lua_State *L) {
       }
     }
     case GCSsweepstring: {
-      lu_mem old = g->totalbytes;
+      lu_mem old = luaC_bytes(g);
       sweepwholelist(L, &g->strt.hash[g->sweepstrgc++]);
       if (g->sweepstrgc >= g->strt.size)  /* nothing more to sweep? */
         g->gcstate = GCSsweep;  /* end sweep-string phase */
-      lua_assert(old >= g->totalbytes);
-      g->estimate -= old - g->totalbytes;
+      lua_assert(old >= luaC_bytes(g));
+      g->estimate -= old - luaC_bytes(g);
       return GCSWEEPCOST;
     }
     case GCSsweep: {
-      lu_mem old = g->totalbytes;
+      lu_mem old = luaC_bytes(g);
       g->sweepgc = sweeplist(L, g->sweepgc, GCSWEEPMAX);
       if (*g->sweepgc == NULL) {  /* nothing more to sweep? */
         checkSizes(L);
         g->gcstate = GCSfinalize;  /* end sweep phase */
       }
-      lua_assert(old >= g->totalbytes);
-      g->estimate -= old - g->totalbytes;
+      lua_assert(old >= luaC_bytes(g));
+      g->estimate -= old - luaC_bytes(g);
       return GCSWEEPMAX*GCSWEEPCOST;
     }
     case GCSfinalize: {
@@ -612,7 +626,7 @@ void luaC_step (lua_State *L) {
   l_mem lim = (GCSTEPSIZE/100) * g->gcstepmul;
   if (lim == 0)
     lim = (MAX_LUMEM-1)/2;  /* no limit */
-  g->gcdept += g->totalbytes - g->GCthreshold;
+  g->gcdept += luaC_bytes(g) - g->GCthreshold;
   do {
     lim -= singlestep(L);
     if (g->gcstate == GCSpause)
@@ -620,10 +634,10 @@ void luaC_step (lua_State *L) {
   } while (lim > 0);
   if (g->gcstate != GCSpause) {
     if (g->gcdept < GCSTEPSIZE)
-      g->GCthreshold = g->totalbytes + GCSTEPSIZE;  /* - lim/g->gcstepmul;*/
+      g->GCthreshold = luaC_bytes(g) + GCSTEPSIZE;  /* - lim/g->gcstepmul;*/
     else {
       g->gcdept -= GCSTEPSIZE;
-      g->GCthreshold = g->totalbytes;
+      g->GCthreshold = luaC_bytes(g);
     }
   }
   else {
