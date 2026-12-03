@@ -328,7 +328,7 @@ tx_queue :: proc(c: ^Conn, cmd: ^Command, argv: [][]u8) {
 		tx_flag(c)
 		return
 	}
-	if c.txf & {.Dirty_Exec, .Dirty_Cas} != {} {
+	if .Dirty_Exec in c.txf || (.Dirty_Cas in c.txf && !labels_on) {
 		reply_simple(c, "QUEUED")
 		return
 	}
@@ -619,6 +619,7 @@ watch_release :: proc(c: ^Conn) {
 
 watch_unwatch_all :: proc(c: ^Conn) {
 	c.txf -= {.Dirty_Cas}
+	access_watch_clear(c)
 	watch_release(c)
 }
 
@@ -626,7 +627,9 @@ watch_unwatch_all :: proc(c: ^Conn) {
 watch_mark :: #force_inline proc(c: ^Conn) {
 	if .Dirty_Cas not_in c.txf {
 		c.txf += {.Dirty_Cas}
-		append(&watch_victims, c)
+		if !labels_on {
+			append(&watch_victims, c)
+		}
 	}
 }
 
@@ -652,7 +655,7 @@ watch_touch :: proc(key: []u8, db: ^Db, known: bool = false, known_exists: bool 
 		c := w.c
 		entry := &c.tx.watched[w.idx]
 		if entry.expired {
-			if !probed {
+			if !probed || labels_on {
 				if known {
 					gone = !known_exists
 				} else {
@@ -682,6 +685,9 @@ watch_db_replaced :: proc(emptied: ^Db, replaced: ^Db) {
 		new_exists, new_expired := false, false
 		if replaced != nil {
 			new_exists, new_expired = db_key_state(replaced, key)
+		}
+		if labels_on && !old_exists && !new_exists {
+			continue
 		}
 		live := (old_exists && !old_expired) || (new_exists && !new_expired)
 		old_stale := old_exists && old_expired

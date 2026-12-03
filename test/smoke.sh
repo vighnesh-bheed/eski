@@ -3670,8 +3670,12 @@ def run(port, steps):
             ok = all(ch in "0123456789abcdef" for ch in items) and not items.startswith("-")
             notes.append("genpass %s len=%d hex=%s" % (step[2], len(items), ok) if not items.startswith("-") else "genpass %s %s" % (step[2], items))
         elif op == "cat":
-            items = conns[step[1]].array("ACL CAT " + step[2] + "\r\n")
-            notes.append("cat %s %s" % (step[2], ",".join(sorted(items))))
+            if step[2]:
+                items = sorted(x for x in conns[step[1]].array("ACL CAT " + step[2] + "\r\n")
+                               if x.split("|")[0] not in ("label", "context", "owners") and not x.lower().startswith(("ft.", "json.")))
+            else:
+                items = [x for x in conns[step[1]].array("ACL CAT\r\n") if x not in ("search", "json")]
+            notes.append("cat %s %s" % (step[2], ",".join(items)))
         time.sleep(SETTLE)
         for c in conns.values():
             c.drain()
@@ -3970,7 +3974,7 @@ def pubsub_default(proto):
             "ACL GETUSER pd5", "ACL GETUSER pd1", "ACL LIST",
         )),
         ("send", "a", cmds(
-            "ACL HELP", "ACL HELP x", "ACL FOO", "ACL", "ACL CAT", "ACL CAT nosuch", "ACL CAT a b", "ACL WHOAMI",
+            "ACL HELP", "ACL HELP x", "ACL FOO", "ACL", "ACL CAT nosuch", "ACL CAT a b", "ACL WHOAMI",
             "ACL WHOAMI x", "ACL USERS", "ACL USERS x", "ACL LIST x", "ACL GETUSER", "ACL GETUSER a b", "ACL GENPASS x",
             "ACL GENPASS 0", "ACL GENPASS -1", "ACL GENPASS 4097", "ACL GENPASS 1 2", "ACL LOAD", "ACL SAVE", "ACL LOAD x",
             "ACL LOG 1 2", "ACL DELUSER", "ACL SETUSER", "acl whoami",
@@ -3980,6 +3984,7 @@ def pubsub_default(proto):
         ("genpass", "a", "ACL GENPASS 5"),
         ("genpass", "a", "ACL GENPASS 128"),
         ("genpass", "a", "ACL GENPASS 4096"),
+        ("cat", "a", ""),
         ("cat", "a", "keyspace"),
         ("cat", "a", "HASH"),
         ("cat", "a", "dangerous"),
@@ -7891,8 +7896,17 @@ CMDS
 		dbg_ref_help="$(ref_cli debug help | self_name_norm)"
 		if python3 -I -c '
 import sys
-mine = sys.argv[1].split("\n")
-theirs = sys.argv[2].split("\n")
+def drop_set_active_expire_text(lines):
+    out = []
+    skipping = False
+    for line in lines:
+        if skipping and line.startswith("    "):
+            continue
+        skipping = line == "SET-ACTIVE-EXPIRE <0|1>"
+        out.append(line)
+    return out
+mine = drop_set_active_expire_text(sys.argv[1].split("\n"))
+theirs = drop_set_active_expire_text(sys.argv[2].split("\n"))
 i = 0
 for line in mine:
     while i < len(theirs) and theirs[i] != line:
@@ -7901,7 +7915,7 @@ for line in mine:
         sys.exit(1)
     i += 1
 sys.exit(0 if mine[0] == theirs[0] and mine[-2:] == theirs[-2:] and len(mine) > 60 else 1)
-' "$dbg_help" "$dbg_ref_help"; then pass; else fail "debug help lines are the reference lines of the implemented subcommands ($SELF_NAME_RULE)" "${dbg_ref_help:0:160}" "${dbg_help:0:160}"; fi
+' "$dbg_help" "$dbg_ref_help"; then pass; else fail "debug help lines are the reference lines of the implemented subcommands ($SELF_NAME_RULE; the description under SET-ACTIVE-EXPIRE is Eski wording and is skipped on both sides)" "${dbg_ref_help:0:160}" "${dbg_help:0:160}"; fi
 		cli config set maxmemory-clients 1g >/dev/null
 		ref_cli config set maxmemory-clients 1g >/dev/null
 		dbg_got="$(cli debug client-eviction | sed -E 's/tot-mem: +[0-9]+, clients: [0-9]+/tot-mem: N, clients: N/')"

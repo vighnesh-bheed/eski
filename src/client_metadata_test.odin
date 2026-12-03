@@ -25,42 +25,55 @@ client_metadata_owned_capacity_and_release :: proc(t: ^testing.T) {
 }
 
 @(test)
-client_metadata_subscription_owner_transfer :: proc(t: ^testing.T) {
+client_metadata_subscription_holder_charge :: proc(t: ^testing.T) {
 	saved_maps := ps_maps
 	ps_maps = {}
 	defer { for m in ps_maps { delete(m) }; ps_maps = saved_maps }
 	baseline := client_metadata_total
+	shared_baseline := client_shared_entries
 	a, b := Conn{fd = -1}, Conn{fd = -1}
 	name_text: string = "native-metadata-shared-subscription"
 	name := transmute([]u8)name_text
+	own := size_of(^Conn) + len(name)
 	testing.expect(t, ps_subscribe(&a, .Channel, name))
+	alone := client_metadata_memory(&a)
+	testing.expect_value(t, a.pubsub.metadata_held, own)
 	testing.expect(t, ps_subscribe(&b, .Channel, name))
 	entry := ps_maps[.Channel][string(name)]
-	shared := size_of(Ps_Entry) + len(name) + cap(entry.subs) * size_of(^Conn)
-	testing.expect_value(t, a.pubsub.metadata_shared, shared)
-	testing.expect_value(t, b.pubsub.metadata_shared, 0)
+	testing.expect_value(t, a.pubsub.metadata_held, own)
+	testing.expect_value(t, b.pubsub.metadata_held, own)
+	testing.expect_value(t, client_metadata_memory(&a), alone)
+	testing.expect_value(t, client_shared_entries - shared_baseline, size_of(Ps_Entry) + (cap(entry.subs) - len(entry.subs)) * size_of(^Conn))
 	testing.expect(t, ps_unsubscribe(&a, .Channel, name))
-	testing.expect_value(t, a.pubsub.metadata_shared, 0)
-	testing.expect_value(t, b.pubsub.metadata_shared, shared)
+	testing.expect_value(t, a.pubsub.metadata_held, 0)
+	testing.expect_value(t, b.pubsub.metadata_held, own)
 	pubsub_conn_closed(&a)
 	pubsub_conn_closed(&b)
 	testing.expect_value(t, client_metadata_total, baseline)
+	testing.expect_value(t, client_shared_entries, shared_baseline)
 }
 
 @(test)
-client_metadata_tracking_prefix_owner_transfer :: proc(t: ^testing.T) {
+client_metadata_tracking_prefix_holder_charge :: proc(t: ^testing.T) {
 	baseline := client_metadata_total
+	shared_baseline := client_shared_entries
 	a, b := Conn{fd = -1, id = -101}, Conn{fd = -1, id = -102}
 	client_metadata_native_tracking(&a)
+	alone := client_metadata_memory(&a)
+	own := size_of(^Conn) + len("native-metadata-prefix:")
+	testing.expect_value(t, a.pubsub.metadata_held, own)
 	client_metadata_native_tracking(&b)
-	testing.expect(t, a.pubsub.metadata_shared > 0)
-	testing.expect_value(t, b.pubsub.metadata_shared, 0)
+	testing.expect_value(t, a.pubsub.metadata_held, own)
+	testing.expect_value(t, b.pubsub.metadata_held, own)
+	testing.expect_value(t, client_metadata_memory(&a), alone)
+	testing.expect(t, client_shared_entries > shared_baseline)
 	tracking_disable(&a)
-	testing.expect_value(t, a.pubsub.metadata_shared, 0)
-	testing.expect(t, b.pubsub.metadata_shared > 0)
+	testing.expect_value(t, a.pubsub.metadata_held, 0)
+	testing.expect_value(t, b.pubsub.metadata_held, own)
 	pubsub_conn_closed(&a)
 	pubsub_conn_closed(&b)
 	testing.expect_value(t, client_metadata_total, baseline)
+	testing.expect_value(t, client_shared_entries, shared_baseline)
 }
 
 client_metadata_native_tracking :: proc(c: ^Conn) {

@@ -12,11 +12,8 @@ mono_info: string = "POSIX clock_gettime"
 mono_info_buf: [40]u8
 
 mono_init :: proc() {
-	when ODIN_ARCH == .amd64 {
-		ticks := mono_cpuinfo_ticks()
-		if ticks == 0 {
-			ticks = mono_calibrate()
-		}
+	when ODIN_ARCH == .amd64 && !sysclock.SIMULATION {
+		ticks := mono_calibrate()
 		mono_ticks_per_us = ticks
 		b: [dynamic]u8
 		defer delete(b)
@@ -163,7 +160,7 @@ mono_posix_ns :: #force_no_inline proc "contextless" () -> u64 {
 }
 
 mono_now :: #force_inline proc "contextless" () -> u64 {
-	when ODIN_ARCH == .amd64 {
+	when ODIN_ARCH == .amd64 && !sysclock.SIMULATION {
 		return u64(intrinsics.read_cycle_counter())
 	} else {
 		return mono_posix_ns()

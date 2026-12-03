@@ -1929,6 +1929,9 @@ persist_raw_digest_value :: proc(c: ^Conn, keys: [][]u8) {
 	for key in keys {
 		d: [20]u8
 		db := c.db if c.db != nil else cur_db()
+		if labels_on {
+			db = cur_db()
+		}
 		t, i := persist_raw_locate(db, key)
 		if i >= 0 {
 			d = digest_of_value(persist_slot_value(db, &t.slots[i].key, &t.slots[i].val))
@@ -1942,6 +1945,10 @@ persist_debug :: proc(c: ^Conn, argv: [][]u8) -> bool {
 		return false
 	}
 	sub := argv[1]
+	if labels_on && pst.loading {
+		reply_error(c, ERR_LOADING)
+		return true
+	}
 	switch {
 	case eq_nocase(sub, "reload"):
 		persist_debug_reload(c, argv)

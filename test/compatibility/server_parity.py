@@ -147,6 +147,30 @@ class ServerParity(unittest.TestCase):
         self.assertIsNone(self.client.call('RANDOMKEY'))
         self.assertEqual(self.client.call('DBSIZE'), 0)
 
+    def test_debug_sleep_inside_exec_keeps_the_transaction_time(self):
+        c = self.client
+        c.call('DEL', 'k')
+        self.assertEqual(c.call('MULTI'), 'OK')
+        for command in (('SET', 'k', 'v', 'PX', 100), ('DEBUG', 'SLEEP', '0.3'), ('GET', 'k'), ('SET', 'k', 'w', 'NX'), ('PTTL', 'k')):
+            self.assertEqual(c.call(*command), 'QUEUED')
+        self.assertEqual(c.call('EXEC'), ['OK', 'OK', b'v', None, 100])
+
+    def test_blocked_pop_after_a_sleeping_exec_sees_the_key_expired(self):
+        c = self.client
+        c.call('DEBUG', 'SET-ACTIVE-EXPIRE', 0)
+        for pop, push in ((('BZPOPMIN', 'z', 0), ('ZADD', 'z', 1, 'one')), (('BLPOP', 'z', 0), ('RPUSH', 'z', 'a'))):
+            waiter = self.connection()
+            waiter_id = waiter.call('CLIENT', 'ID')
+            waiter.send(*pop)
+            wait_for(lambda: info(c, 'clients')['blocked_clients'] == '1', label='one blocked client')
+            self.assertEqual(c.call('MULTI'), 'OK')
+            for command in (push, ('PEXPIRE', 'z', 100), ('DEBUG', 'SLEEP', '0.2')):
+                self.assertEqual(c.call(*command), 'QUEUED')
+            self.assertEqual(c.call('EXEC'), [1, 1, 'OK'])
+            self.assertEqual(c.call('CLIENT', 'UNBLOCK', waiter_id), 1)
+            self.assertIsNone(waiter.reply())
+            self.assertEqual(c.call('EXISTS', 'z'), 0)
+
     def test_randomkey_while_expiry_is_paused(self):
         pauser = self.connection()
         self.client.call('DEBUG', 'SET-ACTIVE-EXPIRE', 0)

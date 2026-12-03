@@ -1236,6 +1236,9 @@ aof_stage_commit :: proc(wrap: bool) {
 @(private = "file")
 aof_db_of :: proc(c: ^Conn) -> ^Db {
 	if c != nil && c.db != nil {
+		if labels_on && db_cur != nil && db_cur.id == c.db.id {
+			return db_cur
+		}
 		return c.db
 	}
 	return cur_db()
@@ -4040,6 +4043,10 @@ aof_in_exec :: proc() -> bool {
 
 aof_rewrite_background :: proc() -> bool {
 	keyspace_fence()
+	if labels_on && !aof.preamble {
+		plog(LOG_WARNING, "AOF rewrite refused: ", LABEL_AOF_BASE)
+		return false
+	}
 	if pst.child_pid > 0 || pst.loading || aof.loading {
 		return false
 	}
@@ -4396,6 +4403,10 @@ aof_terminate_child :: proc(pid: linux.Pid) {
 
 aof_start :: proc() -> bool {
 	keyspace_fence()
+	if labels_on && !aof.preamble {
+		plog(LOG_WARNING, "AOF start refused: ", LABEL_AOF_BASE)
+		return false
+	}
 	if !aof.started {
 		aof.wanted = true
 		return true
@@ -5394,5 +5405,24 @@ aof_keyspace_hash :: proc(task: ^Keyspace_Task) {
 		aof_tr_hexpire(&task.client, task.command_name, task.argv, reply, task.hash_expire_at)
 	} else {
 		aof_translate(&task.client, task.command, task.argv, reply)
+	}
+}
+
+when sysclock.SIMULATION {
+	simulation_aof_replay :: proc(db: i32, bytes: []u8) -> Aof_Load_Outcome {
+		reader := Aof_Reader{fd = -1, eof = true}
+		defer aof_reader_free(&reader)
+		if db >= 0 {
+			aof_select_into(&reader.buf, int(db))
+		}
+		append(&reader.buf, ..bytes)
+		aof.loading = true
+		pst.loading = true
+		aof_update_feed()
+		result := aof_load_commands(&reader, "simulation", false, 0)
+		pst.loading = false
+		aof.loading = false
+		aof_update_feed()
+		return result
 	}
 }

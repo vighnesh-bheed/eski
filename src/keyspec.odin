@@ -23,6 +23,7 @@ Cmd_Flag :: enum u32 {
 	Stale,
 	Touches_Arbitrary_Keys,
 	Write,
+	Module,
 }
 
 Cmd_Flags :: bit_set[Cmd_Flag;u32]
@@ -117,10 +118,14 @@ spec_index_build :: proc() {
 	}
 }
 
-cmd_spec_lookup :: proc(cmd: ^Command, argv: [][]u8) -> ^Cmd_Spec {
+cmd_spec_prepare :: #force_inline proc() {
 	if len(spec_index) == 0 {
 		spec_index_build()
 	}
+}
+
+cmd_spec_lookup :: proc(cmd: ^Command, argv: [][]u8) -> ^Cmd_Spec {
+	cmd_spec_prepare()
 	name := cmd.name
 	if len(argv) >= 2 && spec_containers[name] {
 		sub := argv[1]
@@ -131,7 +136,7 @@ cmd_spec_lookup :: proc(cmd: ^Command, argv: [][]u8) -> ^Cmd_Spec {
 		spec_name_buf[n] = '|'
 		n += 1
 		for b in sub {
-			spec_name_buf[n] = lower(b)
+			spec_name_buf[n] = command_subcommand_byte(name, b)
 			n += 1
 		}
 		if i, ok := spec_index[string(spec_name_buf[:n])]; ok {
@@ -143,6 +148,22 @@ cmd_spec_lookup :: proc(cmd: ^Command, argv: [][]u8) -> ^Cmd_Spec {
 		return &cmd_specs[i]
 	}
 	return nil
+}
+
+cmd_spec_plain :: proc(cmd: ^Command) -> (spec: ^Cmd_Spec, container: bool) {
+	name := cmd.name
+	n := len(name)
+	for &s in cmd_specs {
+		if s.name == name {
+			spec = &s
+		} else if len(s.name) > n && s.name[n] == '|' && s.name[:n] == name {
+			container = true
+		}
+		if spec != nil && container {
+			break
+		}
+	}
+	return
 }
 
 @(private = "file")

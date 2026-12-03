@@ -124,6 +124,7 @@ foreign runtime_library {
 	free_result :: proc(result: ^Result) ---
 	version :: proc() -> cstring ---
 	reset :: proc() ---
+	enable_access :: proc() ---
 	functions_reset :: proc() ---
 	functions_stats :: proc() -> Stats ---
 	functions_active_stats :: proc() -> Stats ---

@@ -87,11 +87,16 @@ run_script() {
 	fi
 }
 
-for mode in debug sanitizer release; do
-	while IFS= read -r dir; do
-		run_odin_test "$mode" "$dir"
-	done < <(test_dirs)
-done
+driver() {
+	local label="$1" script="$2" log="$3" tests
+	shift 3
+	if python3 -I "$script" "$@" >"$log" 2>&1; then
+		tests="$(ran_tests "$log")"
+		printf 'pass  %-14s %s%s\n' "$label" "$script" "${tests:+ ($tests tests)}"
+		return 0
+	fi
+	return 1
+}
 
 for script in test/*/run.py; do
 	if [ ! -f "$script" ]; then
