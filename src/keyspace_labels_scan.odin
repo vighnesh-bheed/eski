@@ -80,6 +80,58 @@ label_dbsize_shared :: proc(dbi: int) -> int {
 	return n
 }
 
+label_keyspace_line :: proc(dbi: int) -> (keys, expires: int, avg_ttl: i64, subexpiry: int) {
+	if owner_user() {
+		return owner_keyspace_line(dbi)
+	}
+	return label_keyspace_line_shared(dbi)
+}
+
+label_keyspace_line_shared :: proc(dbi: int) -> (keys, expires: int, avg_ttl: i64, subexpiry: int) {
+	ld := &label_dbs[dbi]
+	weighted: i128 = 0
+	for p in ld.order {
+		if !access_visible(p.label) {
+			continue
+		}
+		keys += db_size_of(p)
+		expires += p.expires
+		subexpiry += hash_subexpiry(p)
+		weighted += i128(p.avg_ttl) * i128(p.expires)
+	}
+	for _, cp in ld.copies {
+		k := 0
+		for c in cp.copies {
+			if access_visible(c.label) {
+				k += 1
+			}
+		}
+		if k < 2 {
+			continue
+		}
+		keys -= k - 1
+		l := lookup_make(cp.name)
+		resolved := label_registry_resolved(dbi, cp, &l)
+		for c in cp.copies {
+			if c.label == resolved || !access_visible(c.label) {
+				continue
+			}
+			p := label_part(dbi, c.label)
+			if p == nil {
+				continue
+			}
+			t, i := db_locate_slot(p, &l)
+			if i >= 0 && key_timed(t.slots[i].key) {
+				expires -= 1
+			}
+		}
+	}
+	if expires > 0 {
+		avg_ttl = i64(weighted / i128(max(expires, 1)))
+	}
+	return
+}
+
 label_keys :: proc(dbi: int, pat: []u8, all: bool) #no_bounds_check {
 	if owner_user() {
 		owner_keys(dbi, pat, all)

@@ -140,6 +140,116 @@ ft_direct_quick :: proc(expr: ^FT_Expr, bound: []FT_Direct_Binding) -> (quick: F
 	return {held.column, expr.kind, limit, swapped, held.col}
 }
 
+ft_direct_plan :: proc(index: ^Search_Index, pipeline: ^FT_Pipeline, data: ^fi.Index, options: ^fi.Execute_Options, known: map[string]bool) -> (plan: FT_Direct, ok: bool) {
+	if data == nil || data.sorted == nil || len(pipeline.steps) == 0 || len(known) != 0 || pipeline.cursor.enabled {
+		return
+	}
+	if !options.unscored || options.track_matches || options.explain_scores || search_order_whole() {
+		return
+	}
+	cols := FT_Columns{data = data, on_json = index.spec.on_json, schema = ft_schema_columns(index, false), sortable = ft_schema_columns(index, true)}
+	bound := make([dynamic]FT_Direct_Binding, context.temp_allocator)
+	at := 0
+	for at < len(pipeline.steps) && pipeline.steps[at].kind != .Group {
+		step := &pipeline.steps[at]
+		#partial switch step.kind {
+		case .Load:
+			if step.all {
+				return
+			}
+			for field in step.fields {
+				col, exists := cols.schema[field.identifier]
+				if !exists {
+					return
+				}
+				col.fold = false
+				stored := ft_direct_complete(&cols, col)
+				if stored == nil {
+					return
+				}
+				source := FT_Direct_Binding{field.name, stored, false, col}
+				if held := ft_direct_bound(bound[:], field.identifier); held != nil {
+					if held.column != stored {
+						return
+					}
+					source.fold = held.fold
+					source.col.fold = held.fold
+				}
+				if held := ft_direct_bound(bound[:], field.name); held != nil {
+					if held.column != source.column || held.fold != source.fold {
+						return
+					}
+					continue
+				}
+				append(&bound, source)
+			}
+		case .Filter:
+			if plan.filter != nil || !ft_direct_bind(step.expr, &bound, &cols) {
+				return {}, false
+			}
+			plan.filter = step.expr
+			plan.visible = len(bound)
+			plan.quick = ft_direct_quick(step.expr, bound[:])
+		case:
+			return {}, false
+		}
+		at += 1
+	}
+	if at == len(pipeline.steps) {
+		return {}, false
+	}
+	step := &pipeline.steps[at]
+	if len(step.fields) != 1 {
+		return {}, false
+	}
+	plan.step = step
+	plan.prefix = at
+	if held := ft_direct_bound(bound[:], step.fields[0].name); held != nil {
+		plan.column, plan.fold, plan.col = held.column, held.fold, held.col
+	} else {
+		col, exists := cols.schema[step.fields[0].name]
+		if !exists {
+			return {}, false
+		}
+		plan.column, plan.fold, plan.col = ft_direct_complete(&cols, col), col.fold, col
+	}
+	if plan.column == nil || plan.column.kind != .Text {
+		return {}, false
+	}
+	plan.counting = true
+	plan.reducers = make([]FT_Direct_Reducer, len(step.reducers), context.temp_allocator)
+	for &reducer, i in step.reducers {
+		d := reducer.descriptor
+		if d == nil || len(reducer.order) != 0 || len(reducer.fields) != 0 {
+			return {}, false
+		}
+		if d.id == .Count && !d.property && d.row != nil {
+			continue
+		}
+		if !d.property || d.row != nil || d.value == nil {
+			return {}, false
+		}
+		wanted: FT_Direct_Reducer
+		if held := ft_direct_bound(bound[:], reducer.property); held != nil {
+			wanted = {held.column, held.fold, held.col}
+		} else {
+			col, exists := cols.schema[reducer.property]
+			if !exists {
+				return {}, false
+			}
+			wanted = {ft_direct_complete(&cols, col), col.fold, col}
+		}
+		if wanted.column == nil {
+			return {}, false
+		}
+		plan.reducers[i] = wanted
+		plan.counting = false
+	}
+	plan.bound = bound[:]
+	ft_direct_note(.Planned)
+	return plan, true
+}
+
 @(private = "file")
 ft_direct_group :: proc(groups: ^[dynamic]FT_Group, step: ^FT_Pipeline_Step, value: FT_Value) -> int {
 	a := context.temp_allocator

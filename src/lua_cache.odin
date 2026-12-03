@@ -191,6 +191,9 @@ lua_cache_reap :: proc(limit: int) {
 }
 
 lua_cache_store :: proc(body: []u8, digest: [40]u8, pinned: bool) -> ^Lua_Source {
+	if labels_on {
+		return lua_cache_hold(body, digest, pinned)
+	}
 	if entry := lua_cache_find(digest, !pinned); entry != nil {
 		return entry
 	}
@@ -242,6 +245,7 @@ lua_cache_insert :: proc(body: []u8, digest: [40]u8, pinned: bool) -> ^Lua_Sourc
 }
 
 lua_cache_flush :: proc(asynchronous: bool) {
+	lua_holders_release()
 	if lua_sources_head != nil {
 		if lua_retired_tail != nil {
 			lua_retired_tail.next = lua_sources_head

@@ -4606,6 +4606,7 @@ def run(proto):
           "resp%d COMMAND LIST FILTERBY MODULE ReJSON returned %s" % (proto, sorted(json_commands)))
     module |= search | json_commands
     own = set(n for n in names_of(j.cmd("COMMAND", "LIST")) if n.split("|")[0] in ("label", "context", "owners"))
+    check(len(own) == 20, "resp%d COMMAND LIST lists %d label, context and owners commands" % (proto, len(own)))
     extra = len([n for n in module | own if "|" not in n])
     module = module | own
     jl = [n for n in names_of(j.cmd("COMMAND", "LIST")) if n not in module]

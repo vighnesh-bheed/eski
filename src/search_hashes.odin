@@ -130,6 +130,25 @@ search_prefix_matches :: proc "contextless" (index: ^Search_Index, name: string)
 	return false
 }
 
+search_worker_blocked :: proc(dbi: int, key: []u8) -> bool {
+	if dbi != 0 || len(search_registry) == 0 {
+		return false
+	}
+	scopes, found := search_registry[ow.SHARED]
+	if !found {
+		return false
+	}
+	bucket := scopes[ow.SHARED_BOTTOM.label]
+	if bucket != nil {
+		for _, index in bucket.indexes {
+			if search_prefix_matches(index, string(key)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 search_hash_changed :: proc "contextless" (db: ^Db, key: []u8, h: ht.Hash, empty_write: bool = false) {
 	search_document_changed(db, key, h, false, empty_write)
 }
@@ -596,6 +615,13 @@ search_hash_live :: proc(h: ht.Hash, now: u64) -> bool {
 	return ht.next(&it)
 }
 
+search_part_flush :: proc(db: ^Db) {
+	if !search_active_in(db) {
+		return
+	}
+	search_scope_parts_clear(search_db_scope(db))
+}
+
 search_owner_parts_clear :: proc(e: ^Owner_Entry, all_labels: bool) {
 	if e == nil || len(search_registry) == 0 {
 		return
@@ -759,4 +785,48 @@ search_part_counts :: proc(index: ^Search_Index, part: ^Search_Partition, sizes:
 		search_part_destroy(&snapshot)
 	}
 	return counts
+}
+
+search_document_renamed :: proc(db: ^Db, from_key, to_key: []u8, value: rawptr, on_json: bool) {
+	if !search_active_in(db) {
+		return
+	}
+	scope := search_db_scope(db)
+	from, to := string(from_key), string(to_key)
+	now := hash_now()
+	for index in search_visible(scope) {
+		if index.spec.on_json != on_json {
+			continue
+		}
+		from_matches := search_prefix_matches(index, from)
+		to_matches := search_prefix_matches(index, to)
+		if !from_matches && !to_matches {
+			continue
+		}
+		if part := index.partitions[scope]; part != nil && from_matches {
+			if to_matches {
+				target, target_found := dt.lookup(&part.data.docs, to)
+				if id, found := fi.rename(&part.data, from, to); found {
+					if target_found && id != target {
+						search_document_release(part, target)
+						search_part_upkeep(part)
+					}
+					if size, known := search_member(part, id); known {
+						delta := search_document_key_bytes(to) - size[.Keys]
+						size[.Keys] += delta
+						search_member_set(part, id, size)
+						part.content[.Keys] += delta
+					}
+					search_due_added(part, id, to)
+					search_part_sync(index, part)
+					continue
+				}
+			} else {
+				search_part_remove(index, part, from)
+			}
+		}
+		if to_matches && search_document_live(value, on_json, now) {
+			search_index_document(index, scope, to, value, now)
+		}
+	}
 }

@@ -58,7 +58,11 @@ lua_busy_dispatch :: proc(client: ^Conn, argv: [][]u8) {
 		client.reply = client.reply - {.Skip_Next} + {.Skip}
 	}
 	pending := client.wlen-client.wpos
-	lua_busy_dispatch_inner(client, argv)
+	if labels_on {
+		access_busy_dispatch(client, argv)
+	} else {
+		lua_busy_dispatch_inner(client, argv)
+	}
 	if client.reply & {.Off, .Skip, .Held} != {} {
 		client.wlen = client.wpos+pending
 	}
@@ -105,6 +109,9 @@ lua_busy_dispatch_inner :: proc(client: ^Conn, argv: [][]u8) {
 	}
 	if !lua_busy_authorize(client, cmd, argv) {
 		tx_flag(client)
+		return
+	}
+	if labels_on && !access_admit(client, slot, argv) {
 		return
 	}
 	if lua_active.loading && persist_gate(client, cmd, argv) {

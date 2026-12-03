@@ -2,6 +2,7 @@ package main
 
 import "core:fmt"
 import "core:strings"
+import dt "doctable"
 import fi "ftindex"
 import fq "ftquery"
 import lb "label"
@@ -85,6 +86,12 @@ Search_Sort_Value :: struct {
 	text:    string,
 }
 
+search_note_dialect :: proc "contextless" (index: ^Search_Index, dialect: int) {
+	if dialect >= 1 && dialect <= 4 {
+		index.dialects += {dialect}
+	}
+}
+
 search_query_index :: proc(c: ^Conn, name: string, reader: ow.Scope) -> ^Search_Index {
 	index := search_find(name, reader)
 	if index == nil {
@@ -158,6 +165,123 @@ search_query_view_close :: proc(q: ^Search_Query_View) {
 
 search_ranked_window :: proc(sort: ^Search_Sort, knn: bool, scorer: fi.Scorer_Kind) -> bool {
 	return sort.kind == .Score && !knn && !sort.scoped && !sort.desc && !search_order_whole() && !fi.scorer_needs(scorer, .Normalised)
+}
+
+search_collect :: proc(c: ^Conn, view: ^Search_Query_View, parsed: ^fq.Parsed, options: fi.Execute_Options, knn: ^fq.Vector_Query, by_id := false, pick: ^Search_Pick = nil) -> (rows: []Search_Row, total: int, truncated, good: bool) {
+	opts := options
+	opts.view = &view.view
+	opts.builtin_patterns = true
+	found := make([dynamic]Search_Row, context.temp_allocator)
+	normalised := fi.scorer_needs(opts.scorer_kind, .Normalised)
+	maximum := 0.0
+	for data in view.view.indexes {
+		result, problem, query_error := search_execute_partition(data, parsed, opts, knn)
+		if problem == .None && search_deadline_reached(&view.state) {
+			problem = .Timeout
+		}
+		if problem != .None {
+			search_execution_error(c, problem, query_error)
+			fi.result_destroy(&result)
+			return nil, 0, false, false
+		}
+		total += result.total
+		truncated = truncated || result.truncated
+		scope := view.state.scopes[data]
+		matched := len(result.matches) != 0
+		explained := len(result.explanations) != 0
+		hits := result.hits[:]
+		if result.ordered && pick != nil {
+			stored := pick.source
+			stored.numbers = nil
+			for hit, at in hits {
+				doc := dt.get(&data.docs, hit.doc)
+				row := Search_Row{key = doc.key, scope = scope, id = hit.doc}
+				row.sort = search_row_sort_value(&row, pick.sort^, pick.now, &stored)
+				if !row.sort.present || row.sort.number != hit.score {
+					fi.result_destroy(&result)
+					search_plain_note(.Refused)
+					view.state.refused = true
+					return nil, 0, false, true
+				}
+				search_plain_note(.Checked)
+				if view.state.check_from + at >= view.state.page_from {
+					search_work_note(.Rows)
+					append(&found, row)
+				}
+			}
+			view.state.placed = true
+			fi.result_destroy(&result)
+			continue
+		}
+		if normalised {
+			for hit in hits {
+				maximum = max(maximum, hit.score)
+			}
+		}
+		if by_id && !labels_on && !search_order_whole() {
+			search_hits_by_id(hits)
+			if pick != nil && pick.sort.kind == .Id && !pick.sort.desc {
+				hits = hits[:min(len(hits), pick.keep)]
+			}
+		}
+		if pick != nil && pick.keep <= 0 {
+			hits = nil
+		}
+		reserve(&found, min(len(found) + len(hits), pick.keep) if pick != nil else len(found) + len(hits))
+		for hit in hits {
+			doc := dt.get(&data.docs, hit.doc)
+			row := Search_Row{key = doc.key, scope = scope, id = hit.doc, score = hit.score, nearest = hit.distance}
+			if result.knn {
+				search_add_distance(&row, result.knn_alias, hit.distance)
+			}
+			for yield in result.yields {
+				if value, known := search_yield_value(yield.hits, hit.doc); known {
+					search_add_distance(&row, yield.alias, value)
+				}
+			}
+			if pick != nil {
+				row.sort = search_row_sort_value(&row, pick.sort^, pick.now, &pick.source)
+				if !search_rows_wanted(found[:], &row, pick) {
+					continue
+				}
+			}
+			if matched {
+				row.matches = result.matches[hit.doc]
+			}
+			if explained {
+				row.explanation = result.explanations[hit.doc]
+			}
+			if pick != nil {
+				search_rows_place(&found, row, pick)
+			} else {
+				search_work_note(.Rows)
+				append(&found, row)
+			}
+		}
+		if matched || explained {
+			delete(result.hits)
+			result.hits = nil
+			if view.results == nil {
+				view.results = make([dynamic]fi.Result, context.temp_allocator)
+			}
+			append(&view.results, result)
+		} else {
+			fi.result_destroy(&result)
+		}
+	}
+	if normalised {
+		for &row in found {
+			raw := row.score
+			row.score = raw / maximum if maximum != 0 else 0
+			if opts.explain_scores {
+				row.explanation.text = fi.scorer_normalised_text(opts.scorer_kind, row.score, raw, maximum)
+			}
+		}
+	}
+	if pick != nil && !view.state.placed {
+		search_rows_settle(found[:], pick)
+	}
+	return found[:], total, truncated, true
 }
 
 search_view_payload :: proc(ctx: rawptr, data: ^fi.Index, id: u32, key: string) -> string {
@@ -261,6 +385,27 @@ search_apply_text_mask :: proc(query: ^fq.Query, id: fq.Node_Id, mask: fq.Field_
 	for child in node.children {
 		search_apply_text_mask(query, child, mask)
 	}
+}
+
+search_reads_no_documents :: proc(index: ^Search_Index, request: ^Search_Request) -> bool {
+	if request.no_content {
+		return true
+	}
+	if !request.has_return || index.spec.on_json || request.snippet.highlight.on || request.snippet.summary.on {
+		return false
+	}
+	found: for field in request.return_fields {
+		for f in index.spec.definition.fields {
+			if f.name == field.identifier {
+				if f.kind == .Numeric && f.sortable {
+					continue found
+				}
+				return false
+			}
+		}
+		return false
+	}
+	return true
 }
 
 search_query_has_text :: proc(q: ^fq.Query, id: fq.Node_Id) -> bool {

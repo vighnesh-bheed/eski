@@ -1,12 +1,44 @@
 package main
 
 import "core:c/libc"
+import "core:fmt"
 import fi "ftindex"
+import fq "ftquery"
 import ht "hashtype"
 import lp "listpack"
 import "retrieve"
 import "text"
 import zt "zsettype"
+
+@(private = "package")
+search_sort_spec :: proc(index: ^Search_Index, request: ^Search_Request, parsed: ^fq.Parsed, knn: bool) -> (Search_Sort, string) {
+	out := Search_Sort{scoped = labels_on, desc = request.sort_desc, on_json = index.spec.on_json}
+	search_sort_offer = {}
+	search_snippet_defer(request, parsed, knn)
+	if !request.has_sort {
+		out.kind = .Id if knn else .Score
+		return out, ""
+	}
+	name := request.sort_by
+	for node in parsed.query.nodes {
+		if node.kind == .Vector && name != "" && node.vector.score_alias == name {
+			out.kind, out.field = .Distance, name
+			return out, ""
+		}
+	}
+	for field, i in index.spec.definition.fields {
+		if field.name == name {
+			out.kind = .Numeric if field.kind == .Numeric else .Text
+			out.field = field.source
+			out.fold_text = field.sortable && !index.spec.attributes[i].unf
+			if out.kind == .Numeric && !out.on_json {
+				search_sort_offer_make(index, i, out.field)
+			}
+			return out, ""
+		}
+	}
+	return {}, search_reply_clean_error(fmt.tprintf("SEARCH_PROP_NOT_FOUND Property `%s` not loaded nor in schema", name))
+}
 
 @(private = "file")
 search_reply_clean_error :: proc(s: string) -> string {
@@ -135,6 +167,117 @@ Search_Reply_Field :: struct {
 }
 
 @(private = "file")
+search_reply_fields :: proc(c: ^Conn, index: ^Search_Index, request: ^Search_Request, row: ^Search_Row, sort: Search_Sort, now: u64, sources: []FT_Load_Source) {
+	if index.spec.on_json {
+		search_reply_json_fields(c, index, request, row, sort, sources)
+		return
+	}
+	h := search_row_hash(row)
+	if h == nil {
+		reply_map(c, 0)
+		return
+	}
+	if request.has_return {
+		selected := make([dynamic]Search_Reply_Field, 0, len(request.return_fields), context.temp_allocator)
+		yielded_first := sort.field if sort.kind == .Distance else ""
+		if value, found := search_row_distance(row, yielded_first); found {
+			for field in request.return_fields {
+				if field.identifier == yielded_first {
+					append(&selected, Search_Reply_Field{name = field.name, distance = value})
+				}
+			}
+		}
+		for field in request.return_fields {
+			if yielded_first != "" && field.identifier == yielded_first {
+				continue
+			}
+			if distance, found := search_row_distance(row, field.identifier); found {
+				append(&selected, Search_Reply_Field{name = field.name, distance = distance})
+				continue
+			}
+			source := search_field_source(index, field.identifier)
+			if value, status := ht.get(h, transmute([]u8)source, now, false); .Live in status {
+				append(&selected, Search_Reply_Field{name = field.name, source = source, value = value, numeric = search_field_numeric(index, field.identifier)})
+			}
+		}
+		reply_map(c, len(selected))
+		for field in selected {
+			reply_bulk_str(c, field.name)
+			if v, found := field.distance.?; found {
+				search_reply_distance(c, v)
+			} else if field.numeric {
+				search_reply_hash_number(c, field.value)
+			} else {
+				search_reply_hash_field(c, index, request, row, field.source, field.name, field.value)
+			}
+		}
+		return
+	}
+	n := ht.length_live(h, now)
+	for value in row.values {
+		if _, status := ht.get(h, transmute([]u8)value.name, now, false); .Live not_in status {
+			n += 1
+		}
+	}
+	reply_map(c, n)
+	for value in row.values {
+		reply_bulk_str(c, value.name)
+		search_reply_distance(c, value.value)
+	}
+	selected: map[string]bool
+	variants := [2]^Search_Snippet_Options{&request.snippet.summary, &request.snippet.highlight}
+	for variant in variants {
+		for name in variant.fields {
+			if selected == nil {
+				selected = make(map[string]bool, context.temp_allocator)
+			}
+			key := string(name)
+			if selected[key] {
+				continue
+			}
+			if _, already := search_row_distance(row, key); already {
+				continue
+			}
+			if value, status := ht.get(h, name, now, false); .Live in status {
+				selected[key] = true
+				reply_bulk_str(c, key)
+				search_reply_hash_field(c, index, request, row, key, key, value)
+			}
+		}
+	}
+	it := ht.iterator_live(h, now)
+	for ht.next(&it) {
+		field := ht.current_field(&it)
+		buf: [lp.DECIMAL_BUFFER_BYTES]u8
+		name := string(ht.value_bytes(field, &buf))
+		if _, already := search_row_distance(row, name); already || selected[name] {
+			continue
+		}
+		reply_hash_value(c, field)
+		search_reply_hash_field(c, index, request, row, name, name, ht.current_value(&it))
+	}
+}
+
+search_field_source :: proc(index: ^Search_Index, name: string) -> string {
+	for field in index.spec.definition.fields {
+		if field.name == name {
+			return field.source
+		}
+	}
+	return name
+}
+
+@(private = "file")
+search_field_numeric :: proc(index: ^Search_Index, name: string) -> bool {
+	for field in index.spec.definition.fields {
+		if field.name == name {
+			return field.kind == .Numeric
+		}
+	}
+	return false
+}
+
+@(private = "file")
 search_reply_hash_number :: proc(c: ^Conn, value: ht.Value) {
 	buf: [lp.DECIMAL_BUFFER_BYTES]u8
 	raw := string(ht.value_bytes(value, &buf))
@@ -175,6 +318,16 @@ search_reply_score :: proc(c: ^Conn, score: f64, detail: ^retrieve.Explanation, 
 	}
 }
 
+search_reply_hash_field :: proc(c: ^Conn, index: ^Search_Index, request: ^Search_Request, row: ^Search_Row, source, name: string, value: ht.Value) {
+	if request.snippet.highlight.on || request.snippet.summary.on {
+		buf: [lp.DECIMAL_BUFFER_BYTES]u8
+		raw := string(ht.value_bytes(value, &buf))
+		reply_bulk_str(c, search_snippet_value(index, &request.snippet, row, source, name, raw))
+	} else {
+		reply_hash_value(c, value)
+	}
+}
+
 search_expand_error :: proc(c: ^Conn, dialect: int, on_json: bool) -> string {
 	if dialect < 3 {
 		return "SEARCH_LIMIT_OVER EXPAND format requires dialect 3 or greater"
@@ -186,4 +339,92 @@ search_expand_error :: proc(c: ^Conn, dialect: int, on_json: bool) -> string {
 		return "SEARCH_VALUE_BAD EXPAND format is only supported with JSON"
 	}
 	return ""
+}
+
+search_reply_json_fields :: proc(c: ^Conn, index: ^Search_Index, request: ^Search_Request, row: ^Search_Row, sort: Search_Sort, sources: []FT_Load_Source) {
+	object := search_row_json(row)
+	cells := make([dynamic]FT_Cell, context.temp_allocator)
+	dialect, expand := request.query_options.dialect, request.json_expand
+	if request.has_return {
+		yielded_first := sort.field if sort.kind == .Distance else ""
+		if value, found := search_row_distance(row, yielded_first); found {
+			for field in request.return_fields {
+				if field.identifier == yielded_first {
+					append(&cells, FT_Cell{field.name, value})
+				}
+			}
+		}
+		for field, i in request.return_fields {
+			if yielded_first != "" && field.identifier == yielded_first {
+				continue
+			}
+			if distance, found := search_row_distance(row, field.identifier); found {
+				append(&cells, FT_Cell{field.name, distance})
+				continue
+			}
+			if sources[i].wanted {
+				if value, found := search_snippet_json_value(index, request, row, object, sources[i].json.text, field.identifier); found {
+					append(&cells, FT_Cell{field.name, value})
+				} else if value, projected := search_json_source_projection(object, &sources[i].json, dialect, expand); projected {
+					if number, numeric := value.(f64); numeric {
+						value = ft_number_text(number)
+					}
+					append(&cells, FT_Cell{field.name, value})
+				}
+			}
+		}
+	} else {
+		for value in row.values {
+			append(&cells, FT_Cell{value.name, value.value})
+		}
+		if value, found := search_json_source_projection(object, &sources[len(request.return_fields)].json, dialect, expand); found {
+			if number, numeric := value.(f64); numeric {
+				value = ft_number_text(number)
+			}
+			append(&cells, FT_Cell{"$", value})
+		}
+	}
+	reply_map(c, len(cells))
+	for cell in cells {
+		reply_bulk_str(c, cell.name)
+		if distance, found := cell.value.(f64); found {
+			search_reply_distance(c, distance)
+		} else {
+			ft_reply_value(c, cell.value)
+		}
+	}
+}
+
+search_snippet_json_value :: proc(index: ^Search_Index, request: ^Search_Request, row: ^Search_Row, object: ^Json_Object, source, identifier: string) -> (string, bool) {
+	if request.snippet.highlight.on || request.snippet.summary.on {
+		search_snippet_work(&request.snippet)
+	}
+	snippet := request.snippet
+	snippet.highlight.on = search_snippet_select(&snippet.highlight, identifier, identifier)
+	snippet.summary.on = search_snippet_select(&snippet.summary, identifier, identifier)
+	if object == nil || (!snippet.highlight.on && !snippet.summary.on) {
+		return "", false
+	}
+	for field in index.spec.definition.fields {
+		if field.name == identifier && field.kind == .Text {
+			view: Json_Record_View = ---
+			matches := search_json_matches(json_read_root(object, &view), source)
+			if len(matches) == 1 {
+				if value, ok := search_json_text(matches[0].value); ok {
+					return search_snippet_value(index, &snippet, row, source, identifier, value), true
+				}
+			}
+			break
+		}
+	}
+	return "", false
+}
+
+search_json_return_source :: proc(index: ^Search_Index, name: string) -> (string, bool) {
+	for field in index.spec.definition.fields {
+		if field.name == name {
+			return field.source, true
+		}
+	}
+	return name, search_json_path_requested(name)
 }

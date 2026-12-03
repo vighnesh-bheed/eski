@@ -625,6 +625,27 @@ label_locate_other :: proc(dbi: int, key: []u8, l: ^Lookup, reader: lb.Id, vis: 
 	return nil, nil, -1
 }
 
+label_find_miss :: proc(db: ^Db, key: []u8, l: ^Lookup) -> ^Entry {
+	if !label_active || db != db_cur || (len(label_own_names) > 0 && label_own_named(key)) {
+		return nil
+	}
+	saved := store_no_touch
+	store_no_touch = true
+	defer store_no_touch = saved
+	p: ^Db
+	t: ^Table
+	i: int
+	if owner_user() {
+		p, t, i = owner_locate_other(db.id, key, l, access.id, access.owner_entry, access.vis)
+	} else {
+		p, t, i = label_locate_other(db.id, key, l, access.id, access.vis)
+	}
+	if i < 0 {
+		return nil
+	}
+	return db_view_slot(p, t, i)
+}
+
 label_scope_part :: proc(dbi: int, reader: lb.Id, o: ow.Owner) -> (own: ^Db, e: ^Owner_Entry) {
 	if owners_on && ow.is_user(o) {
 		e = owner_entry(o)
