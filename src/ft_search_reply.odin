@@ -1,7 +1,9 @@
 package main
 
 import "core:c/libc"
+import fi "ftindex"
 import ht "hashtype"
+import lp "listpack"
 import "retrieve"
 import zt "zsettype"
 
@@ -75,6 +77,17 @@ Search_Reply_Field :: struct {
 	value:    ht.Value,
 	distance: Maybe(f64),
 	numeric:  bool,
+}
+
+@(private = "file")
+search_reply_hash_number :: proc(c: ^Conn, value: ht.Value) {
+	buf: [lp.DECIMAL_BUFFER_BYTES]u8
+	raw := string(ht.value_bytes(value, &buf))
+	if number, ok := fi.number_parse(raw); ok {
+		reply_bulk_str(c, ft_number_text(number))
+	} else {
+		reply_hash_value(c, value)
+	}
 }
 
 @(private = "file")

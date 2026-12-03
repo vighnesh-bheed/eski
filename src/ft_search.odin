@@ -160,6 +160,17 @@ search_validate_empty_vectors :: proc(parsed: ^fq.Parsed, data: ^fi.Index) -> fq
 }
 
 @(private = "file")
+search_execute_partition :: proc(data: ^fi.Index, parsed: ^fq.Parsed, options: fi.Execute_Options, knn: ^fq.Vector_Query) -> (fi.Result, fi.Error, fq.Error) {
+	if !labels_on || knn == nil || !fi.vector_has(data.definition.fields[knn.field].vector, .Exhaustive) || knn.k == 0 {
+		return fi.execute(data, parsed, options)
+	}
+	prior := knn.k
+	knn.k = max(knn.k, u64(fi.vector_count(data, knn.field)))
+	defer knn.k = prior
+	return fi.execute(data, parsed, options)
+}
+
+@(private = "file")
 search_yield_value :: proc(hits: []fi.Vector_Hit, id: u32) -> (f64, bool) {
 	lo, hi := 0, len(hits)
 	for lo < hi {
