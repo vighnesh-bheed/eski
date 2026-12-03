@@ -361,12 +361,16 @@ keyspace_lone :: #force_inline proc "contextless" (c: ^Conn, slot: ^Cmd_Slot, op
 	return keyspace_constant(op, slot.cmd.arity, argc)
 }
 
-keyspace_inline_candidate :: proc(c: ^Conn, op: Keyspace_Op, argv: [][]u8) -> bool {
+keyspace_inline_candidate :: proc(c: ^Conn, slot: ^Cmd_Slot, op: Keyspace_Op, argv: [][]u8) -> bool {
 	#partial switch op {
 	case .Get, .Strlen, .Type, .Exists, .Ttl, .Pttl, .Expiretime, .Pexpiretime:
 		if len(argv) != 2 { return false }
 	case .Set:
 		if len(argv) != 3 || len(argv[2]) > RBUF_INIT { return false }
+	case .Hget, .Sismember:
+		if len(argv) != 3 { return false }
+	case .Zset:
+		if len(argv) != 3 || slot.cmd.handler != cmd_zscore { return false }
 	case:
 		return false
 	}
@@ -518,6 +522,16 @@ keyspace_publish_completions :: proc(replay: bool) {
 
 keyspace_fence_idle :: #force_inline proc "contextless" () -> bool {
 	return keyspace_records == 0 && keyspace_pending == 0 && keyspace_completion_count == 0 && len(keyspace_retries) == 0 && !keyspace_replay_needed && keyspace_publish_sequence == keyspace_next_sequence
+}
+
+keyspace_unowned :: proc "contextless" (db: ^Db, key: []u8) -> bool {
+	if keyspace_pending != 0 || keyspace_completion_count != 0 || len(keyspace_retries) != 0 || keyspace_replay_needed || keyspace_publish_sequence != keyspace_next_sequence {
+		return false
+	}
+	if keyspace_records == 0 {
+		return true
+	}
+	return len(key) <= int(max(u32)) && keyspace_index_find(hash_bytes(key) ~ (u64(db.id) * WY_P1), key) == nil
 }
 
 keyspace_fence :: proc() {
@@ -801,7 +815,7 @@ keyspace_try :: proc(c: ^Conn, slot: ^Cmd_Slot, argv: [][]u8) -> bool {
 	}
 	op, _ := slot.keyspace.?
 	lone := keyspace_lone(c, slot, op, len(argv))
-	if keyspace_fence_idle() && (lone || keyspace_inline_candidate(c, op, argv)) {
+	if (lone || keyspace_inline_candidate(c, slot, op, argv)) && keyspace_unowned(c.db, argv[1]) {
 		keyspace_inline += 1
 		keyspace_wanted = true
 		return false
@@ -935,7 +949,7 @@ keyspace_try :: proc(c: ^Conn, slot: ^Cmd_Slot, argv: [][]u8) -> bool {
 		task.job.executor = keyspace_execute
 	}
 	task.job.batchable = basic && event_capacity == 0 && !aof.feed && (op == .Get || len(argv[2]) <= RBUF_INIT)
-	buffered := !lone && keyspace_pending == 0 && keyspace_inline_candidate(c, op, argv)
+	buffered := !lone && keyspace_pending == 0 && keyspace_inline_candidate(c, slot, op, argv)
 	if (lone || buffered) && keyspace_pending == 0 && keyspace_completion_count == 0 && len(keyspace_retries) == 0 && ks.execute_inline(&keyspace_pool, &task.job) {
 		task.inline = true
 		keyspace_next_sequence += 1

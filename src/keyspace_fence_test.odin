@@ -312,3 +312,84 @@ private_keyspace_directory_slot_matches_tag_length_and_key_bytes :: proc(t: ^tes
 	testing.expect_value(t, ks.memory_used(&keyspace_pool), 0)
 	testing.expect(t, ks.resume(&keyspace_pool))
 }
+
+@(test)
+private_keyspace_unowned_needs_a_settled_pool_and_no_record_for_the_key :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	testing.expect(t, !keyspace_initialized && !keyspace_pool.initialized)
+	if keyspace_initialized || keyspace_pool.initialized { return }
+	saved_pool := keyspace_pool
+	saved_barriers, saved_tracking, saved_threshold := keyspace_barriers, cfg.latency_tracking, cfg.latency_monitor_threshold
+	saved_pending, saved_count, saved_replay := keyspace_pending, keyspace_completion_count, keyspace_replay_needed
+	saved_next, saved_publish := keyspace_next_sequence, keyspace_publish_sequence
+	saved_retries := keyspace_retries
+	keyspace_retries = nil
+	defer {
+		keyspace_pool = saved_pool
+		keyspace_barriers, cfg.latency_tracking, cfg.latency_monitor_threshold = saved_barriers, saved_tracking, saved_threshold
+		keyspace_pending, keyspace_completion_count, keyspace_replay_needed = saved_pending, saved_count, saved_replay
+		keyspace_next_sequence, keyspace_publish_sequence = saved_next, saved_publish
+		keyspace_retries = saved_retries
+	}
+	cfg.latency_tracking = false
+	cfg.latency_monitor_threshold = 0
+	testing.expect(t, ks.init(&keyspace_pool, 2, 1 << 20))
+	keyspace_initialized = true
+	defer {
+		keyspace_initialized = false
+		testing.expect(t, ks.destroy(&keyspace_pool))
+	}
+	keyspace_fence_test_settled(t)
+	owned := transmute([]u8)string("owned")
+	other := transmute([]u8)string("other")
+	moved := transmute([]u8)string("moved")
+	first := Db{id = 0}
+	second := Db{id = 1}
+	testing.expect(t, keyspace_unowned(&first, owned) && keyspace_unowned(&second, owned))
+	keyspace_pending = 1
+	testing.expect(t, !keyspace_unowned(&first, other))
+	keyspace_pending = 0
+	r := ks.record_new(&keyspace_pool, 0, owned, 1, false, nil, 0)
+	testing.expect(t, r != nil && keyspace_index_reserve())
+	if r == nil { return }
+	keyspace_index_insert(hash_bytes(owned), r)
+	testing.expect(t, !keyspace_fence_idle())
+	testing.expect(t, !keyspace_unowned(&first, owned))
+	testing.expect(t, keyspace_unowned(&first, other))
+	testing.expect(t, keyspace_unowned(&second, owned))
+	testing.expect(t, keyspace_unowned(&first, moved) && keyspace_unowned(&second, moved))
+	m := ks.record_new(&keyspace_pool, second.id, moved, 0, false, nil, 0)
+	testing.expect(t, m != nil && keyspace_index_reserve())
+	if m == nil {
+		keyspace_fence()
+		return
+	}
+	keyspace_index_insert(hash_bytes(moved) ~ (u64(second.id) * WY_P1), m)
+	testing.expect(t, !keyspace_unowned(&second, moved))
+	testing.expect(t, keyspace_unowned(&first, moved))
+	small: [1]u8
+	huge := (cast([^]u8)&small[0])[:int(max(u32)) + 1]
+	testing.expect(t, !keyspace_unowned(&first, huge))
+	keyspace_pending = 1
+	testing.expect(t, !keyspace_unowned(&first, other) && !keyspace_unowned(&second, owned))
+	keyspace_pending = 0
+	keyspace_completion_count = 1
+	testing.expect(t, !keyspace_unowned(&first, other))
+	keyspace_completion_count = 0
+	keyspace_replay_needed = true
+	testing.expect(t, !keyspace_unowned(&first, other))
+	keyspace_replay_needed = false
+	keyspace_next_sequence += 1
+	testing.expect(t, !keyspace_unowned(&first, other))
+	keyspace_next_sequence -= 1
+	append(&keyspace_retries, nil)
+	testing.expect(t, !keyspace_unowned(&first, other))
+	delete(keyspace_retries)
+	keyspace_retries = nil
+	testing.expect(t, keyspace_unowned(&first, other))
+	keyspace_fence()
+	keyspace_fence_test_settled(t)
+	testing.expect(t, keyspace_unowned(&first, owned))
+	testing.expect_value(t, ks.memory_used(&keyspace_pool), 0)
+	testing.expect(t, ks.resume(&keyspace_pool))
+}
