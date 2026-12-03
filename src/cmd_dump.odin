@@ -318,7 +318,9 @@ cmd_restore :: proc(c: ^Conn, argv: [][]u8) {
 	defer rdb.reader_destroy(&r)
 	v, decoded := restore_decode(&r, payload, deep)
 	if !decoded {
-		reply_error(c, ERR_BAD_DATA_FORMAT)
+		refusal := vset_restore_refusal
+		vset_restore_refusal = ""
+		reply_error(c, refusal if refusal != "" else ERR_BAD_DATA_FORMAT)
 		return
 	}
 	db := cur_db()

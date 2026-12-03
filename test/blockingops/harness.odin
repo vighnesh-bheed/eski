@@ -35,6 +35,7 @@ setup :: proc() {
 	context.allocator = runtime.heap_allocator()
 	eski.mono_init()
 	eski.config_init()
+	clear(&eski.pst.save_params)
 	eski.stats_init()
 	eski.info_init()
 	eski.update_clock()

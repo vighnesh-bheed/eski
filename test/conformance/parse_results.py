@@ -37,7 +37,16 @@ SECTION_STARTS = (
     "Killing still running",
 )
 SUMMARY_SCHEMA = 2
-SUITES = ("redis", "valkey")
+SUITES = ("redis", "valkey", "vectorset")
+VSET_RULE = re.compile(r"^=+$")
+VSET_INLINE = re.compile(r"^(.*): (OK|ERR|FAIL|FAILED|ERROR) \(([0-9.]+)s\)$")
+VSET_ALONE = re.compile(r"^(OK|ERR|FAIL|FAILED|ERROR) \(([0-9.]+)s\)$")
+VSET_SKIP = re.compile(r"^(.*): SKIPPING$")
+VSET_SUMMARY = re.compile(r"^Test Summary: (\d+)/(\d+) tests passed$")
+VSET_TALLY = re.compile(r"^\d+ TESTS (FAILED|SKIPPED)!$")
+VSET_CONTINUATION = ("Traceback (most recent call last):", "During handling of the above exception", "The above exception was the direct cause")
+VSET_ARGS_TAIL = re.compile(r"(, with args beginning with:).*$")
+VSET_UNPRINTABLE = re.compile(r"[^\x20-\x7e]")
 SUITE_PREFIX = re.compile(r"^([A-Za-z0-9_.-]+):(?!:)(.*)$")
 
 
@@ -208,6 +217,152 @@ def parse_log(text):
     if result["timeout"]:
         result["errored"] += 1
         result["errors"].append({"kind": "timeout", "reason": "suite reported no progress", "message": ""})
+    return result
+
+
+def short_failure(text):
+    text = VSET_UNPRINTABLE.sub("?", VSET_ARGS_TAIL.sub(r"\1 ...", text.strip()))
+    return text[:200]
+
+
+def vectorset_title(line):
+    if line.endswith(":"):
+        return line[:-1].strip()
+    if ": " in line:
+        return line.split(": ", 1)[0].strip()
+    return line.strip()
+
+
+def vectorset_known_start(line, titles):
+    best = None
+    for title in titles:
+        if line == title + ":" or line.startswith(title + ": "):
+            if best is None or len(title) > len(best):
+                best = title
+    return best
+
+
+def traceback_continues(lines, i):
+    j = i
+    while j < len(lines) and not lines[j].strip():
+        j += 1
+    if j >= len(lines):
+        return False, j
+    return lines[j].startswith(VSET_CONTINUATION) or lines[j][:1].isspace(), j
+
+
+def parse_vectorset_log(text, titles=()):
+    result = new_unit_result()
+    titles = [t for t in titles if t]
+    lines = [strip_ansi(raw).rstrip("\r") for raw in text.splitlines()]
+    n = len(lines)
+    i = 0
+    rules = 0
+    while i < n and rules < 2:
+        if VSET_RULE.match(lines[i]):
+            rules += 1
+        i += 1
+    if rules < 2:
+        i = 0
+    start = None
+    summary = None
+    error = None
+
+    def record(title, status):
+        entry = test_entry(result, title)
+        if status == "OK":
+            entry["passed"] += 1
+            result["passed"] += 1
+        elif status == "SKIP":
+            entry["skipped"] += 1
+            result["skipped"] += 1
+        else:
+            entry["failed"] += 1
+            result["failed"] += 1
+            failure = {"test": title, "reason": "", "message": ""}
+            result["failures"].append(failure)
+            return failure
+        return None
+
+    while i < n:
+        line = lines[i]
+        stripped = line.strip()
+        i += 1
+        summary_match = VSET_SUMMARY.match(stripped)
+        if summary_match:
+            summary = (int(summary_match.group(1)), int(summary_match.group(2)))
+            result["ended"] = True
+            error = None
+            continue
+        if VSET_TALLY.match(stripped):
+            continue
+        if error is not None and error["phase"] == "message":
+            if line.startswith("Error: "):
+                text_line = short_failure(line[len("Error: "):])
+                error["failure"]["reason"] = text_line
+                error["failure"]["message"] = text_line
+                error["phase"] = "body"
+                continue
+            if not stripped:
+                continue
+            error["phase"] = "body"
+        skip = VSET_SKIP.match(line)
+        inline = VSET_INLINE.match(line)
+        if skip or inline:
+            if start is not None and titles:
+                result["errored"] += 1
+                result["errors"].append({"kind": "incomplete-test", "reason": "a test started without a result", "message": short_failure(start)})
+            start = None
+            if skip:
+                record(skip.group(1).strip(), "SKIP")
+                error = None
+            else:
+                failure = record(inline.group(1).strip(), inline.group(2))
+                error = {"failure": failure, "phase": "message"} if failure else None
+            continue
+        known = vectorset_known_start(line, titles) if titles else None
+        if known is not None:
+            if start is not None:
+                result["errored"] += 1
+                result["errors"].append({"kind": "incomplete-test", "reason": "a test started without a result", "message": short_failure(start)})
+            start = known
+            error = None
+            continue
+        alone = VSET_ALONE.match(stripped)
+        if alone and start is not None:
+            failure = record(start, alone.group(1))
+            start = None
+            error = {"failure": failure, "phase": "message"} if failure else None
+            continue
+        if error is not None:
+            if titles:
+                continue
+            if line == "Traceback:":
+                error["phase"] = "traceback"
+                continue
+            if not stripped and error["phase"] == "traceback":
+                more, j = traceback_continues(lines, i)
+                if more:
+                    i = j
+                    continue
+                error = None
+                i = j
+            elif not stripped and error["phase"] == "body":
+                if i < n and lines[i] == "Traceback:":
+                    continue
+                error = None
+            continue
+        if start is None and stripped and not titles and not result["ended"] and not VSET_RULE.match(stripped) and not line.startswith(("WARNING: ", "Replication tests will be skipped")):
+            start = vectorset_title(line)
+    if start is not None:
+        result["errored"] += 1
+        result["errors"].append({"kind": "incomplete-test", "reason": "the run stopped inside a test", "message": short_failure(start)})
+    if summary is not None:
+        passed, total = summary
+        result["final_failed_count"] = total - passed - result["skipped"]
+        if passed != result["passed"]:
+            result["errors"].append({"kind": "count-mismatch", "reason": "parsed %d passes but the runner reported %d" % (result["passed"], passed), "message": ""})
+            result["errored"] += 1
     return result
 
 
@@ -691,7 +846,27 @@ def cmd_summarize(args):
         "tcl": args.tcl,
         "known_failures": relative(args.known, args.root),
     }
-    summary = build_summary(rows, known, args.root, info, baseline, relative(args.baseline, args.root) if args.baseline else None)
+    log_parser = None
+    if args.suite_name == "vectorset":
+        titles = []
+        if args.titles and os.path.exists(args.titles):
+            try:
+                with open(args.titles, encoding="utf-8") as handle:
+                    recorded = json.load(handle)
+                for unit in recorded.get("units", {}).values():
+                    titles.extend(unit.get("tests", {}).keys())
+            except (OSError, ValueError, AttributeError) as exc:
+                print("conformance: could not read test titles from %s: %s" % (args.titles, exc), file=sys.stderr)
+                return 2
+
+        def log_parser(text):
+            return parse_vectorset_log(text, titles)
+        info["runner"] = args.runner
+        info["titles_from"] = relative(args.titles, args.root) if titles else ""
+        info["extracted"] = args.extracted
+        info["exclusions_file"] = relative(args.exclusions, args.root) if args.exclusions else ""
+        info["exclusions"] = exclusions
+    summary = build_summary(rows, known, args.root, info, baseline, relative(args.baseline, args.root) if args.baseline else None, log_parser)
     for path in [args.out, args.latest] + (args.extra or []):
         write_json(path, summary)
     print(render_report(summary, relative(args.latest, args.root)))

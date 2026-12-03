@@ -12,6 +12,8 @@ redis-cli -p 6399 ACL DRYRUN demo-reader SET demo:message hello
 
 Use `AUTH demo-reader password` or `HELLO 3 AUTH demo-reader password` on a persistent client connection to authenticate. The first dry run above should be allowed and the second denied. Example passwords are placeholders. Prefer a client credential mechanism that does not retain secrets in shell history or process arguments. `requirepass` configures the default user's authentication requirement rather than creating an independent access-control system.
 
+The vector set commands are in the ordinary categories, `@read` or `@write` with `@fast` or `@slow`, and the read commands declare their key read-only, where Redis 8 leaves them outside every category and declares every key read-write; so `+@all -@write` denies `VADD`, `VREM` and `VSETATTR` on Eski and allows them on Redis 8, and `+@read` or read-only key rights allow `VSIM` on Eski and deny it on Redis 8 (see [vector sets](vector-sets.md)). Rules by command name behave the same on both.
+
 `ACL GETUSER`, `LIST`, `USERS` and `WHOAMI` inspect rules/identity. `ACL CAT` lists metadata categories, `GENPASS` creates a random password string, `DELUSER` removes users, and `LOG` inspects/reset denied-access records. `DRYRUN` checks a command under a user's rules without executing it. A category can describe registry metadata for an excluded feature; it does not implement that feature.
 
 Configure `aclfile` at startup to use `ACL LOAD` and `ACL SAVE`. Runtime rule changes need an explicit save if they should survive restart. Treat that file and configuration files containing credentials as secrets. Test a new administrative login before removing access from the current default account.

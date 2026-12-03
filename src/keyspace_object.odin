@@ -11,6 +11,7 @@ keyspace_hash_destroy :: proc "contextless" (object: rawptr) { ht.destroy(cast(h
 keyspace_set_destroy :: proc "contextless" (object: rawptr) { st.destroy(cast(st.Set)object) }
 keyspace_zset_destroy :: proc "contextless" (object: rawptr) { zt.destroy(cast(zt.Zset)object) }
 keyspace_stream_destroy :: proc "contextless" (object: rawptr) { sm.destroy(cast(sm.Stream)object) }
+keyspace_vset_destroy :: proc "contextless" (object: rawptr) { vset_object_release(object) }
 
 keyspace_object_memory :: proc "contextless" (kind: Obj_Type, object: rawptr) -> int {
 	if object == nil { return 0 }
@@ -71,7 +72,8 @@ keyspace_object_destructor :: proc "contextless" (kind: Obj_Type) -> proc "conte
 	case .Set: return keyspace_set_destroy
 	case .Zset: return keyspace_zset_destroy
 	case .Stream: return keyspace_stream_destroy
-	case .Vectorset, .Json:
+	case .Vectorset: return keyspace_vset_destroy
+	case .Json: return nil
 	}
 	return nil
 }
