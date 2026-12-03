@@ -995,6 +995,9 @@ entry_object_attach :: proc "contextless" (e: ^Entry, obj: rawptr, type: Obj_Typ
 	vp := e.vp
 	tally := vp.small.tally
 	mc_meta_on_write(db, kp)
+	if db.role & DB_ROLE_OWNER != 0 {
+		owner_ctx_need(db, type)
+	}
 	if kp.small.tag.val_form >= FORM_SLAB {
 		val_release(db, kp, vp)
 	}
@@ -1079,6 +1082,9 @@ db_erase :: proc "contextless" (db: ^Db, t: ^Table, i: int) #no_bounds_check {
 }
 
 db_erase_expired :: proc "contextless" (db: ^Db, t: ^Table, i: int) {
+	if labels_on {
+		label_note_erased(db, key_bytes(&t.slots[i].key, &db.slab))
+	}
 	saved := lazy_set(cfg.lazyfree_lazy_expire)
 	start: i64 = 0
 	if cfg.latency_monitor_threshold != 0 {
@@ -1131,6 +1137,32 @@ db_rehash_step :: #force_inline proc "contextless" (db: ^Db) {
 		if db.rehash_credit >= REHASH_OP_BATCH {
 			db.rehash_credit -= REHASH_OP_BATCH
 			db_rehash_groups(db, REHASH_OP_GROUPS, REHASH_OP_BATCH)
+		}
+	}
+}
+
+@(cold)
+owner_rehash_tick :: #force_no_inline proc "contextless" (deadline: i64) {
+	context = runtime.default_context()
+	list := &owner_active[.Rehash]
+	for i := len(list) - 1; i >= 0; i -= 1 {
+		if i >= len(list) {
+			continue
+		}
+		p := list[i]
+		owner_touch(owner_db(p))
+		for p.db.rehash_idx >= 0 {
+			db_rehash_groups(owner_db(p), REHASH_TICK_GROUPS, REHASH_TICK_SLOTS)
+			if now_ns() >= deadline {
+				break
+			}
+		}
+		if p.db.rehash_idx < 0 {
+			owner_active_drop(p, .Rehash)
+		}
+		owner_settle()
+		if now_ns() >= deadline {
+			return
 		}
 	}
 }
@@ -1606,6 +1638,9 @@ db_remove_in :: proc(db: ^Db, key: []u8) -> (found: bool, expired: bool) #no_bou
 		exp := slot_deadline(db, t, i)
 		expired = exp != 0 && exp <= expire_now()
 	}
+	if labels_on {
+		label_note_erased(db, key)
+	}
 	if expired {
 		saved := lazy_set(cfg.lazyfree_lazy_expire)
 		db_erase(db, t, i)
@@ -1686,6 +1721,9 @@ db_upsert_in :: proc(db: ^Db, key: []u8) -> (^Entry, bool) #no_bounds_check {
 	}
 	t.slots[i].val = transmute(Val_Handle)(u64(fresh.tally) << TALLY_SHIFT)
 	e := entry_view(db, t, i)
+	if labels_on {
+		label_note_created(db, key)
+	}
 	if !store_reconciling { notify_in(.New, "new", key, db) }
 	return e, true
 }
@@ -1713,6 +1751,9 @@ db_rename :: proc(src: []u8, dst: []u8) -> bool #no_bounds_check {
 	vh := t.slots[i].val
 	vform := t.slots[i].key.small.tag.val_form
 	t.slots[i].key.small.tag.val_form = FORM_NONE
+	if labels_on {
+		label_note_erased(db, src)
+	}
 	db_erase(db, t, i)
 	db_find_in(db, dst)
 	e, _ := db_upsert_timed_in(db, dst, due)
@@ -1766,6 +1807,9 @@ db_move :: proc(src: ^Db, dst: ^Db, key: []u8) -> bool #no_bounds_check {
 		kp.small.tag.val_form = FORM_NONE
 	case FORM_OBJECT:
 		n: int
+		if dst.role & DB_ROLE_OWNER != 0 {
+			owner_ctx_need(dst, vh.slab.info.type)
+		}
 		#partial switch vh.slab.info.type {
 		case .Set:
 			n = set_object_move(rawptr(vh.ref.addr), src, dst)
@@ -2044,6 +2088,9 @@ db_tick :: proc "contextless" () {
 			}
 			rehash_db_next = rehash_db_next + 1 if rehash_db_next + 1 < n else 0
 		}
+		if owners_on && store_rehashing > 0 && len(owner_active[.Rehash]) > 0 {
+			owner_rehash_tick(deadline)
+		}
 	}
 	if dead_len > 0 {
 		dead_step()
@@ -2140,6 +2187,11 @@ db_active_expire :: proc() {
 	expire_cycle_expired = 0
 	expire_cycle_sampled = 0
 	timelimit_exit := false
+	owners_ready := owners_on && len(owner_active[.Expire]) > 0
+	owners_first := owners_ready && expire_owners_first
+	if owners_first {
+		timelimit_exit = owner_active_expire(deadline)
+	}
 	for _ in 0 ..< n {
 		if timelimit_exit {
 			break
@@ -2154,6 +2206,12 @@ db_active_expire :: proc() {
 		if now_ns() >= deadline {
 			timelimit_exit = true
 		}
+	}
+	if owners_ready && !owners_first && !timelimit_exit {
+		timelimit_exit = owner_active_expire(deadline)
+	}
+	if owners_ready && timelimit_exit {
+		expire_owners_first = !owners_first
 	}
 	elapsed := now_ns() - start
 	stat_expire_cycle_us += elapsed / 1000
