@@ -1,5 +1,6 @@
 package text
 
+import "core:slice"
 import "core:testing"
 
 Expected_Kind :: enum u8 {
@@ -7,6 +8,240 @@ Expected_Kind :: enum u8 {
 	Mapped,
 	Separator,
 	Dropped,
+}
+
+bmp_expectation :: proc(cp: u32) -> (kind: Expected_Kind, mapped: string) {
+	if _, found := slice.binary_search(PROBE_SEPARATORS[:], cp); found {
+		return .Separator, ""
+	}
+	if _, found := slice.binary_search(PROBE_DROPPED[:], cp); found {
+		return .Dropped, ""
+	}
+	index, found := slice.binary_search_by(PROBE_MAPPED[:], cp, proc(m: Probe_Mapped, key: u32) -> slice.Ordering {
+		return slice.cmp(m.cp, key)
+	})
+	if found {
+		return .Mapped, PROBE_MAPPED[index].term
+	}
+	return .Identity, ""
+}
+
+@(test)
+probe_bmp_text_terms :: proc(t: ^testing.T) {
+	f: Fixture
+	fixture_init(&f)
+	defer fixture_destroy(&f)
+	doc := make([dynamic]u8, 0, 32)
+	defer delete(doc)
+	want := make([dynamic]u8, 0, 32)
+	defer delete(want)
+	compared := 0
+	failures := 0
+	for cp in u32(0) ..< 0x10000 {
+		if cp >= 0xD800 && cp <= 0xDFFF {
+			continue
+		}
+		clear(&doc)
+		probe_token(&doc, 'k', cp, 4)
+		terms_clear(&f.terms)
+		fixture_run(&f, string(doc[:]), Field{stem = false})
+		got := term_list(&f)
+		clear(&want)
+		probe_prefix(&want, 'k', cp, 4)
+		kind, mapped := bmp_expectation(cp)
+		ok := false
+		switch kind {
+		case .Separator:
+			if cp == 0 {
+				ok = len(got) == 1 && got[0] == string(want[:])
+			} else {
+				ok = len(got) == 2 && got[0] == string(want[:]) && got[1] == "x"
+			}
+		case .Dropped:
+			append(&want, 'x')
+			ok = len(got) == 1 && got[0] == string(want[:])
+		case .Mapped:
+			append(&want, mapped)
+			append(&want, 'x')
+			ok = len(got) == 1 && got[0] == string(want[:])
+		case .Identity:
+			utf8_of(cp, &want)
+			append(&want, 'x')
+			ok = len(got) == 1 && got[0] == string(want[:])
+		}
+		compared += 1
+		if !ok {
+			failures += 1
+			if failures < 20 {
+				testing.expectf(t, false, "U+%04X (%v): terms %v", cp, kind, escaped_list(got))
+			}
+		}
+	}
+	testing.expect_value(t, compared, PROBE_BMP_CODE_POINTS)
+	testing.expect_value(t, failures, 0)
+}
+
+@(test)
+probe_bmp_tag_values :: proc(t: ^testing.T) {
+	value := make([dynamic]u8, 0, 32)
+	defer delete(value)
+	got := make([dynamic]u8, 0, 32)
+	defer delete(got)
+	want := make([dynamic]u8, 0, 32)
+	defer delete(want)
+	differences := make(map[u32]Probe_Tag)
+	defer delete(differences)
+	for d in PROBE_TAG_DIFFERENCES {
+		differences[d.cp] = d
+	}
+	failures := 0
+	for cp in u32(0) ..< 0x10000 {
+		if cp >= 0xD800 && cp <= 0xDFFF {
+			continue
+		}
+		clear(&want)
+		probe_prefix(&want, 'k', cp, 4)
+		if d, found := differences[cp]; found {
+			if d.split {
+				testing.expect(t, cp == 0 || cp == ',')
+				continue
+			}
+			append(&want, d.value)
+		} else {
+			kind, mapped := bmp_expectation(cp)
+			#partial switch kind {
+			case .Mapped:
+				append(&want, mapped)
+			case:
+				utf8_of(cp, &want)
+			}
+		}
+		append(&want, 'x')
+		clear(&value)
+		probe_token(&value, 'k', cp, 4)
+		clear(&got)
+		fold(value[:], nil, &got)
+		if string(got[:]) != string(want[:]) {
+			failures += 1
+			if failures < 20 {
+				testing.expectf(t, false, "tag U+%04X: %q want %q", cp, string(got[:]), string(want[:]))
+			}
+		}
+	}
+	testing.expect_value(t, failures, 0)
+}
+
+@(test)
+probe_supplementary_planes :: proc(t: ^testing.T) {
+	token := make([dynamic]u8, 0, 32)
+	defer delete(token)
+	folded := make([dynamic]u8, 0, 32)
+	defer delete(folded)
+	trie := make([dynamic]u8, 0, 32)
+	defer delete(trie)
+	want := make([dynamic]u8, 0, 32)
+	defer delete(want)
+	for p in PROBE_SUPPLEMENTARY {
+		clear(&token)
+		probe_token(&token, 'q', p.cp, 6)
+		clear(&folded)
+		fold(token[:], nil, &folded)
+		clear(&want)
+		probe_prefix(&want, 'q', p.cp, 6)
+		append(&want, p.tag)
+		testing.expectf(t, string(folded[:]) == string(want[:]), "U+%06X folds to %q, reference %q", p.cp, string(folded[:]), string(want[:]))
+		clear(&trie)
+		testing.expect(t, trie_form(folded[:], &trie))
+		clear(&want)
+		probe_prefix(&want, 'q', p.cp, 6)
+		append(&want, p.trie)
+		testing.expectf(t, string(trie[:]) == string(want[:]), "U+%06X dictionary form %q, reference %q", p.cp, string(trie[:]), string(want[:]))
+	}
+	testing.expect_value(t, len(PROBE_SUPPLEMENTARY), 1851)
+}
+
+@(test)
+probe_invalid_utf8 :: proc(t: ^testing.T) {
+	f: Fixture
+	fixture_init(&f)
+	defer fixture_destroy(&f)
+	tok := make([dynamic]u8, 0, 32)
+	defer delete(tok)
+	doc := make([dynamic]u8, 0, 64)
+	defer delete(doc)
+	field := make([dynamic]u8, 0, 64)
+	defer delete(field)
+	tail := make([dynamic]u8, 0, 64)
+	defer delete(tail)
+	trie := make([dynamic]u8, 0, 32)
+	defer delete(trie)
+	tag := make([dynamic]u8, 0, 32)
+	defer delete(tag)
+	for p, i in PROBE_INVALID {
+		clear(&tok)
+		append(&tok, 'w', u8('0' + i / 100), u8('0' + i / 10 % 10), u8('0' + i % 10), 'x')
+		append(&tok, p.input)
+		append(&tok, 'x')
+		clear(&doc)
+		append(&doc, ..tok[:])
+		append(&doc, " zend")
+		append_decimal(&doc, i)
+		terms_clear(&f.terms)
+		fixture_run(&f, string(doc[:]), Field{stem = false})
+		found := false
+		for term in f.terms.list {
+			b := term_bytes(&f.terms, term)
+			if len(b) < 5 || string(b[:5]) != string(tok[:5]) {
+				continue
+			}
+			found = true
+			clear(&trie)
+			trie_form(b, &trie)
+			testing.expectf(t, string(trie[5:]) == p.trie, "case %d %x: dictionary form %x, reference %x", i, transmute([]u8)p.input, trie[5:], transmute([]u8)p.trie)
+		}
+		testing.expectf(t, found, "case %d: no term starts with the case prefix", i)
+		clear(&field)
+		append(&field, ..tok[:])
+		append(&field, ",zend")
+		append_decimal(&field, i)
+		cut := len(field)
+		for b, k in field {
+			if b == ',' || b == 0 {
+				cut = k
+				break
+			}
+		}
+		clear(&tail)
+		append(&tail, 0)
+		if cut + 1 < len(field) {
+			append(&tail, ..field[cut + 1:])
+		}
+		clear(&tag)
+		fold(field[:cut], tail[:], &tag)
+		testing.expectf(t, string(tag[5:]) == p.tag, "case %d %x: tag value %x, reference %x", i, transmute([]u8)p.input, tag[5:], transmute([]u8)p.tag)
+	}
+	testing.expect_value(t, len(PROBE_INVALID), 63)
+}
+
+@(test)
+probe_overread_documents :: proc(t: ^testing.T) {
+	f: Fixture
+	fixture_init(&f)
+	defer fixture_destroy(&f)
+	for p in PROBE_OVERREAD {
+		terms_clear(&f.terms)
+		fixture_run(&f, p.doc, Field{stem = false})
+		got := dump_terms(&f)
+		if p.undefined {
+			again: Fixture
+			fixture_init(&again)
+			fixture_run(&again, p.doc, Field{stem = false})
+			expect_strings(t, p.doc, dump_terms(&again), got)
+			fixture_destroy(&again)
+			continue
+		}
+		expect_strings(t, p.doc, got, p.terms)
+	}
 }
 
 @(test)
