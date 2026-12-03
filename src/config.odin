@@ -2694,6 +2694,7 @@ config_startup :: proc() {
 		}
 		log_fd = fd
 	}
+	seal_load_keys()
 	supervised := runtime_supervised_requested()
 	if cfg.daemonize && !supervised {
 		daemonize()
