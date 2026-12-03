@@ -1581,19 +1581,6 @@ keyspace_store_import_list :: proc(db: ^Db, key: []u8, object: rawptr, access_wo
 	entry_set_access_word(e, access_word)
 }
 
-lua_store_reply_bound :: proc(db: ^Db, key: []u8) -> u128 {
-	l := lookup_make(key)
-	t, i := db_locate(db, &l)
-	if i < 0 {
-		return 0
-	}
-	e := entry_view(db, t, i)
-	if entry_type(e) == .String {
-		return u128(len(e.val)) + 64
-	}
-	return u128(entry_memory(e))*64 + 128
-}
-
 keyspace_store_import :: proc(db: ^Db, key, value: []u8, access_word: u32, changed: bool, expires: i64) {
 	if changed {
 		saved := store_no_touch

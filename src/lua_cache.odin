@@ -2,6 +2,7 @@ package main
 
 import "core:crypto/legacy/sha1"
 import lr "lua_runtime"
+import ow "owner"
 
 LUA_CACHE_BUCKETS :: 1024
 LUA_EVAL_CACHE_LIMIT :: 500
@@ -16,6 +17,29 @@ Lua_Source :: struct {
 	lru_previous: ^Lua_Source,
 	lru_next: ^Lua_Source,
 }
+
+Lua_Holder :: struct {
+	entry: ^Lua_Source,
+	home: ^Lua_Scope,
+	entry_next: ^Lua_Holder,
+	lru_previous: ^Lua_Holder,
+	lru_next: ^Lua_Holder,
+	pinned: bool,
+}
+
+Lua_Scope :: struct {
+	scope: ow.Scope,
+	random: u64,
+	lru_head: ^Lua_Holder,
+	lru_tail: ^Lua_Holder,
+	eval_count: int,
+	bytes: int,
+}
+
+lua_scopes: map[u64]^Lua_Scope
+lua_holders: map[^Lua_Source]^Lua_Holder
+lua_scope_bytes: int
+lua_owner_bytes: map[ow.Owner]int
 
 lua_sources: [LUA_CACHE_BUCKETS]^Lua_Source
 lua_sources_head, lua_sources_tail: ^Lua_Source
@@ -184,6 +208,11 @@ lua_cache_store :: proc(body: []u8, digest: [40]u8, pinned: bool) -> ^Lua_Source
 	if lua_cache_bytes+lua_retired_bytes > int(lua_max_cache_memory)-charge {
 		return nil
 	}
+	return lua_cache_insert(body, digest, pinned)
+}
+
+lua_cache_insert :: proc(body: []u8, digest: [40]u8, pinned: bool) -> ^Lua_Source {
+	charge := size_of(Lua_Source) + len(body)
 	entry := new(Lua_Source)
 	entry.digest, entry.body, entry.pinned = digest, clone_bytes(body), pinned
 	bucket := int(hash_bytes(entry.digest[:]) & (LUA_CACHE_BUCKETS-1))

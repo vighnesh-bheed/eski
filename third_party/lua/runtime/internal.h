@@ -53,6 +53,7 @@ typedef struct es_context {
     int globals_reference, cleanup_reference, load_globals_reference, scripts_reference;
     struct es_debug_state *debug;
     uint64_t random_state;
+    int cjson_reference, gc_pause, gc_stepmul;
 } es_context;
 
 es_context *es_context_of(lua_State *L);
@@ -63,6 +64,7 @@ int es_fail(lua_State *L, int status, const char *message);
 void es_append(lua_State *L, es_buffer *out, const void *data, size_t len);
 void es_byte(lua_State *L, es_buffer *out, unsigned char value);
 void es_install_codecs(lua_State *L);
+void es_cjson_reset(void *config);
 void es_install_bits(lua_State *L);
 int es_sha1hex(lua_State *L);
 size_t es_number_text(double value, int argument, char *out, size_t capacity);
