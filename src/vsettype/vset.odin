@@ -212,6 +212,10 @@ create :: proc(p: Params) -> (s: Vset, err: Error) {
 	return s, .None
 }
 
+element_release :: proc(s: Vset, e: ^Element) {
+	part_element_release(s, &s.core, e)
+}
+
 part_element_release :: proc(s: Vset, p: ^Part_Head, e: ^Element) {
 	if e.name != nil {
 		part_free(s, p, e.name)
@@ -427,6 +431,10 @@ part_ensure_slot :: proc(s: Vset, p: ^Part_Head) -> Error {
 		p.order_cap = u32(cap)
 	}
 	return .None
+}
+
+refresh_prefetch :: proc(s: Vset) {
+	part_refresh_prefetch(&s.core)
 }
 
 part_refresh_prefetch :: proc(p: ^Partition) {

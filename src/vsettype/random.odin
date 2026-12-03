@@ -96,6 +96,16 @@ repeat_total :: #force_inline proc "contextless" (count: i64) -> u64 {
 	return u64(~count) + 1
 }
 
+random_repeats :: proc(s: Vset, count: int, out: ^[dynamic]u32) {
+	if s == nil || s.count == 0 || count <= 0 {
+		return
+	}
+	reserve(out, len(out) + count)
+	for _ in 0 ..< count {
+		append(out, s.order[rand_below(u64(s.count))])
+	}
+}
+
 shuffle_slots :: proc "contextless" (slots: []u32) {
 	for i := len(slots) - 1; i > 0; i -= 1 {
 		j := int(rand_below(u64(i + 1)))
@@ -121,4 +131,52 @@ pick_insert :: proc "contextless" (p: ^Pick_Set, v: u32) -> bool {
 		}
 		h = (h + 1) & p.mask
 	}
+}
+
+random_distinct :: proc(s: Vset, count: int, out: ^[dynamic]u32, allocator := context.temp_allocator) -> runtime.Allocator_Error {
+	if s == nil || s.count == 0 || count <= 0 {
+		return nil
+	}
+	n := s.count
+	start := len(out)
+	if count >= n {
+		reserve(out, start + n) or_return
+		append(out, ..s.order[:n])
+		shuffle_slots(out[start:])
+		return nil
+	}
+	if count * 4 <= n {
+		capacity := 16
+		for capacity < 2 * count {
+			capacity *= 2
+		}
+		keys := make([]u32, capacity, allocator) or_return
+		defer delete(keys, allocator)
+		for &k in keys {
+			k = max(u32)
+		}
+		picks := Pick_Set{keys = keys, mask = u32(capacity - 1)}
+		reserve(out, start + count) or_return
+		for j := n - count; j < n; j += 1 {
+			t := u32(rand_below(u64(j + 1)))
+			if pick_insert(&picks, t) {
+				append(out, s.order[t])
+			} else {
+				pick_insert(&picks, u32(j))
+				append(out, s.order[j])
+			}
+		}
+		shuffle_slots(out[start:])
+		return nil
+	}
+	pool := make([]u32, n, allocator) or_return
+	defer delete(pool, allocator)
+	copy(pool, s.order[:n])
+	for i in 0 ..< count {
+		j := i + int(rand_below(u64(n - i)))
+		pool[i], pool[j] = pool[j], pool[i]
+	}
+	reserve(out, start + count) or_return
+	append(out, ..pool[:count])
+	return nil
 }

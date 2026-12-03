@@ -39,3 +39,23 @@ projection_matches_the_materialised_hadamard_matrix_bit_for_bit :: proc(t: ^test
 	}
 	testing.expect(t, checked > 9000)
 }
+
+@(test)
+projected_set_stores_the_normalised_projection :: proc(t: ^testing.T) {
+	s := new_set(t, 8, .Q8, 0, 3)
+	defer destroy(s)
+	testing.expect(t, add_values(t, s, "a", {1, 2, 3, 4, 5, 6, 7, 8}, reduce = 3))
+	slot, _ := find(s, bytes_of("a"))
+	out: [3]f32
+	values := embedding(s, slot, out[:])
+	want := []f64{12.727922439575195, -1.4030780792236328, -2.8061561584472656}
+	for v, i in values {
+		testing.expectf(t, f64(v) == want[i], "component %d: %v against %v", i, v, want[i])
+	}
+	raw := raw_embedding(s, slot)
+	testing.expect_value(t, string(raw.data), "\x7f\xf2\xe4")
+	testing.expect_value(t, f64(raw.norm), 13.114877700805664)
+	testing.expect_value(t, f64(raw.range), 0.9704949259757996)
+	testing.expect_value(t, info(s).projection_input_dim, 8)
+	testing.expect_value(t, dim(s), 3)
+}

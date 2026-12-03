@@ -339,6 +339,10 @@ view_size :: #force_inline proc "contextless" (v: ^View) -> int {
 	return v.size
 }
 
+view_exists :: #force_inline proc "contextless" (v: ^View) -> bool {
+	return v.size > 0
+}
+
 view_find :: proc "contextless" (v: ^View, name: []u8) -> (r: Ref, ok: bool) {
 	if v.size == 0 {
 		return REF_NONE, false
@@ -363,12 +367,21 @@ view_find :: proc "contextless" (v: ^View, name: []u8) -> (r: Ref, ok: bool) {
 	return r, true
 }
 
+view_contains :: proc "contextless" (v: ^View, name: []u8) -> bool {
+	_, ok := view_find(v, name)
+	return ok
+}
+
 ref_name :: proc "contextless" (s: Vset, r: Ref) -> []u8 {
 	return part_element_name(ref_part(s, r), r.slot)
 }
 
 ref_attribute :: proc "contextless" (s: Vset, r: Ref) -> (text: string, ok: bool) {
 	return part_element_attribute(ref_part(s, r), r.slot)
+}
+
+ref_embedding :: proc "contextless" (s: Vset, r: Ref, out: []f32) -> []f32 {
+	return part_embedding(ref_part(s, r), r.slot, out)
 }
 
 ref_raw_embedding :: proc "contextless" (s: Vset, r: Ref) -> Raw_Embedding {
@@ -385,6 +398,18 @@ hit_ref :: #force_inline proc "contextless" (h: Hit) -> Ref {
 
 hit_name :: proc "contextless" (s: Vset, h: Hit) -> []u8 {
 	return part_element_name(part_by_id(s, h.part), h.slot)
+}
+
+hit_attribute :: proc "contextless" (s: Vset, h: Hit) -> (text: string, ok: bool) {
+	return part_element_attribute(part_by_id(s, h.part), h.slot)
+}
+
+view_get_attribute :: proc "contextless" (v: ^View, name: []u8) -> (text: string, has: bool) {
+	r, ok := view_find(v, name)
+	if !ok {
+		return "", false
+	}
+	return ref_attribute(v.set, r)
 }
 
 named_better :: proc(a, b: Named_Hit) -> bool {
@@ -544,6 +569,22 @@ view_search :: proc(v: ^View, req: ^Search_Request, scratch: ^Scratch, out: ^[dy
 		return f
 	}
 	return view_search_query(v, q, req, sc, out)
+}
+
+view_search_prepare :: proc(v: ^View, req: ^Search_Request, sc: ^Scratch) -> (q: vmath.Query, f: Failure) {
+	if v.size == 0 {
+		if req.kind == .Element {
+			return {}, failure(.Element_Not_Found)
+		}
+		return {}, {}
+	}
+	if q, f = view_query(v, req, sc); f.err != .None {
+		return {}, f
+	}
+	if f = filter_check(req, sc); f.err != .None {
+		return {}, f
+	}
+	return q, {}
 }
 
 view_search_query :: proc(v: ^View, q: vmath.Query, req: ^Search_Request, sc: ^Scratch, out: ^[dynamic]Hit) -> Failure {
@@ -952,6 +993,85 @@ nominal_bytes :: #force_inline proc "contextless" (size: int) -> int {
 	return max(NOMINAL_MIN_BYTES, (size + NOMINAL_HEADER_BYTES + NOMINAL_ALIGN - 1) &~ (NOMINAL_ALIGN - 1) - NOMINAL_HEADER_BYTES)
 }
 
+Detached_View :: struct {
+	view:      View,
+	parts:     []View_Part,
+	proxies:   []Partition,
+	shadows:   []u32,
+	bytes:     int,
+	allocator: runtime.Allocator,
+}
+
+view_detach_bytes :: proc "contextless" (v: ^View, sc: ^Scratch) -> int {
+	proxies := 0
+	shadows := 0
+	for vp in v.parts {
+		if view_proxy_index(sc, vp.part) >= 0 {
+			proxies += 1
+		}
+		shadows += len(vp.shadow)
+	}
+	return len(v.parts) * size_of(View_Part) + proxies * size_of(Partition) + shadows * size_of(u32)
+}
+
+view_elements :: proc "contextless" (v: ^View) -> int {
+	n := 0
+	for vp in v.parts {
+		n += vp.part.count
+	}
+	return n
+}
+
+view_detach :: proc(v: ^View, sc: ^Scratch, allocator: runtime.Allocator) -> (d: Detached_View, ok: bool) {
+	d.allocator = allocator
+	n := len(v.parts)
+	proxies := 0
+	shadows := 0
+	for vp in v.parts {
+		if view_proxy_index(sc, vp.part) >= 0 {
+			proxies += 1
+		}
+		shadows += len(vp.shadow)
+	}
+	err: runtime.Allocator_Error
+	if n > 0 {
+		if d.parts, err = make([]View_Part, n, allocator); err != nil {
+			return {}, false
+		}
+	}
+	if proxies > 0 {
+		if d.proxies, err = make([]Partition, proxies, allocator); err != nil {
+			view_detached_destroy(&d)
+			return {}, false
+		}
+	}
+	if shadows > 0 {
+		if d.shadows, err = make([]u32, shadows, allocator); err != nil {
+			view_detached_destroy(&d)
+			return {}, false
+		}
+	}
+	k := 0
+	at := 0
+	for vp, i in v.parts {
+		out := View_Part{part = vp.part, base = vp.base, size = vp.size}
+		if view_proxy_index(sc, vp.part) >= 0 {
+			d.proxies[k] = vp.part^
+			out.part = &d.proxies[k]
+			k += 1
+		}
+		if len(vp.shadow) > 0 {
+			copy(d.shadows[at:at + len(vp.shadow)], vp.shadow)
+			out.shadow = d.shadows[at:at + len(vp.shadow)]
+			at += len(vp.shadow)
+		}
+		d.parts[i] = out
+	}
+	d.view = View{set = v.set, parts = d.parts, size = v.size, attrs = v.attrs}
+	d.bytes = n * size_of(View_Part) + proxies * size_of(Partition) + shadows * size_of(u32)
+	return d, true
+}
+
 view_proxy_index :: proc "contextless" (sc: ^Scratch, p: ^Partition) -> int {
 	if len(sc.proxies) == 0 {
 		return -1
@@ -963,4 +1083,17 @@ view_proxy_index :: proc "contextless" (sc: ^Scratch, p: ^Partition) -> int {
 		return -1
 	}
 	return int((at - lo) / size_of(Partition))
+}
+
+view_detached_destroy :: proc(d: ^Detached_View) {
+	if d.parts != nil {
+		delete(d.parts, d.allocator)
+	}
+	if d.proxies != nil {
+		delete(d.proxies, d.allocator)
+	}
+	if d.shadows != nil {
+		delete(d.shadows, d.allocator)
+	}
+	d^ = {}
 }

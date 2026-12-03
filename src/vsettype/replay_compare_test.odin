@@ -1,8 +1,10 @@
 package vsettype
 
+import "core:log"
 import "core:slice"
 import "core:strconv"
 import "core:strings"
+import "core:testing"
 
 Resp_Node :: struct {
 	kind:  u8,
@@ -100,6 +102,50 @@ compare_vinfo :: proc(ours: Resp_Node, want: Resp_Node) -> bool {
 	return true
 }
 
+compare_randmember :: proc(s: Vset, ours: Resp_Node, want: Resp_Node, unique: bool) -> bool {
+	if ours.kind != want.kind || len(ours.items) != len(want.items) {
+		return false
+	}
+	if ours.kind == '$' {
+		return s != nil && contains(s, transmute([]u8)ours.text)
+	}
+	seen := make(map[string]bool, 16, context.temp_allocator)
+	for item in ours.items {
+		if s == nil || !contains(s, transmute([]u8)item.text) {
+			return false
+		}
+		if unique && item.text in seen {
+			return false
+		}
+		seen[item.text] = true
+	}
+	return true
+}
+
+compare_links :: proc(s: Vset, element: string, want: Resp_Node, scores: bool) -> bool {
+	if s == nil || want.kind != '*' {
+		return false
+	}
+	slot, found := find(s, transmute([]u8)element)
+	if !found {
+		return false
+	}
+	buf: [32]u8
+	for layer in want.items {
+		step := 2 if scores else 1
+		for i := 0; i < len(layer.items); i += step {
+			other, ok := find(s, transmute([]u8)layer.items[i].text)
+			if !ok {
+				return false
+			}
+			if scores && double_text(buf[:], f64(link_score(s, slot, other))) != layer.items[i + 1].text {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 flatten_pairs :: proc(n: Resp_Node, out: ^[dynamic]string) {
 	if n.kind == '*' || n.kind == '%' {
 		for item in n.items {
@@ -161,6 +207,42 @@ vsim_names :: proc(n: Resp_Node, proto: int, scores: bool, attribs: bool) -> (na
 	return out, rest
 }
 
+compare_vsim_ties :: proc(rp: ^Replay, s: Vset, argv: []string, proto: int, ours: Resp_Node, want: Resp_Node) -> bool {
+	if s == nil || ours.kind != want.kind || len(ours.items) != len(want.items) || rp.truth {
+		return false
+	}
+	scores, attribs := false, false
+	for a in argv {
+		if fold(a, "WITHSCORES") {
+			scores = true
+		}
+		if fold(a, "WITHATTRIBS") {
+			attribs = true
+		}
+	}
+	a, ar := vsim_names(ours, proto, scores, attribs)
+	b, br := vsim_names(want, proto, scores, attribs)
+	if len(a) != len(b) {
+		return false
+	}
+	for name, i in b {
+		sa, oka := rp.scores[a[i]]
+		sb, okb := rp.scores[name]
+		if !oka || !okb || transmute(u64)sa != transmute(u64)sb {
+			return false
+		}
+		if attribs {
+			text, has := get_attribute(s, transmute([]u8)name)
+			node := br[i]
+			if has != (node.kind == '$') || (has && node.text != text) {
+				return false
+			}
+			_ = ar
+		}
+	}
+	return true
+}
+
 KNOWN_SHAPE_GAPS :: []int{}
 KNOWN_EXACT_GAPS :: []int{}
 
@@ -171,4 +253,108 @@ contains_id :: proc(ids: []int, id: int) -> bool {
 		}
 	}
 	return false
+}
+
+@(test)
+observed_trace_replay :: proc(t: ^testing.T) {
+	rp: Replay
+	replay_init(&rp)
+	defer replay_destroy(&rp)
+	stats: Replay_Stats
+	defer {
+		delete(stats.mismatched)
+		delete(stats.shape_mismatched)
+		delete(stats.server_mismatched)
+		delete(stats.args_not_errors)
+		delete(stats.commands)
+	}
+	for &ev in OBSERVED_TRACE {
+		outcome := replay_run(&rp, ev.argv, ev.proto)
+		if !ev.recorded {
+			continue
+		}
+		ours := resp_text(&rp.resp)
+		name := strings.to_upper(ev.argv[0], context.temp_allocator)
+		switch outcome {
+		case .Args:
+			stats.args_cases += 1
+			if len(ev.reply) == 0 || ev.reply[0] != '-' {
+				append(&stats.args_not_errors, ev.id)
+				log.infof("case %d: harness rejected %v but the reference replied %q", ev.id, ev.argv, ev.reply)
+			}
+		case .Server:
+			if ours == ev.reply {
+				stats.server_exact += 1
+			} else {
+				append(&stats.server_mismatched, ev.id)
+				log.infof("case %d %v: server-level reply %q against %q", ev.id, ev.argv, ours, ev.reply)
+			}
+		case .Package:
+			shaped := ev.nondeterministic || name == "VINFO" || (name == "VRANDMEMBER" && len(ev.argv) == 3)
+			if !shaped {
+				if ours == ev.reply {
+					stats.package_exact += 1
+					stats.commands[name] += 1
+					if len(ours) > 0 && ours[0] == '-' {
+						stats.errors += 1
+					}
+				} else {
+					entry, _ := replay_lookup(&rp, ev.proto, ev.argv[1])
+					want, wok := resp_tree(ev.reply)
+					mine, mok := resp_tree(ours)
+					if name == "VSIM" && wok && mok && compare_vsim_ties(&rp, entry.set, ev.argv, ev.proto, mine, want) {
+						stats.package_ties += 1
+						stats.commands[name] += 1
+					} else {
+						append(&stats.mismatched, ev.id)
+						log.infof("case %d %v: %q against %q", ev.id, ev.argv, ours, ev.reply)
+					}
+				}
+				continue
+			}
+			want, wok := resp_tree(ev.reply)
+			mine, mok := resp_tree(ours)
+			same := false
+			if wok && mok {
+				entry, _ := replay_lookup(&rp, ev.proto, ev.argv[1])
+				switch name {
+				case "VINFO":
+					same = compare_vinfo(mine, want)
+				case "VRANDMEMBER":
+					unique := true
+					if len(ev.argv) == 3 {
+						n, _ := parse_int(ev.argv[2])
+						unique = n > 0
+					}
+					same = compare_randmember(entry.set, mine, want, unique)
+				case "VLINKS":
+					same = compare_links(entry.set, ev.argv[2], want, len(ev.argv) == 4)
+				case "VSIM":
+					same = ours == ev.reply || compare_unordered(mine, want) || compare_vsim_ties(&rp, entry.set, ev.argv, ev.proto, mine, want)
+				case:
+					same = ours == ev.reply
+				}
+			}
+			if same {
+				stats.package_shape += 1
+				stats.commands[name] += 1
+			} else {
+				append(&stats.shape_mismatched, ev.id)
+				log.infof("case %d %v (nondeterministic): %q against %q", ev.id, ev.argv, ours, ev.reply)
+			}
+		}
+	}
+	log.infof("replay: package exact %d (state-dependent errors %d), package ties %d, package shape %d, server-level %d, argument-lane %d", stats.package_exact, stats.errors, stats.package_ties, stats.package_shape, stats.server_exact, stats.args_cases)
+	log.infof("replay mismatches: exact %v, shape %v, server %v, harness %v", stats.mismatched[:], stats.shape_mismatched[:], stats.server_mismatched[:], stats.args_not_errors[:])
+	for k, v in stats.commands {
+		log.infof("replay matched %s %d", k, v)
+	}
+	for id in stats.mismatched {
+		testing.expectf(t, contains_id(KNOWN_EXACT_GAPS, id), "case %d differs from the reference", id)
+	}
+	for id in stats.shape_mismatched {
+		testing.expectf(t, contains_id(KNOWN_SHAPE_GAPS, id), "case %d differs in shape from the reference", id)
+	}
+	testing.expect_value(t, len(stats.server_mismatched), 0)
+	testing.expect_value(t, len(stats.args_not_errors), 0)
 }

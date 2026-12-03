@@ -48,6 +48,11 @@ visible_other_scoped :: proc "contextless" (a: ^Access, s: Vset, own: []Ref, oth
 	return
 }
 
+visible_other :: proc "contextless" (a: ^Access, s: Vset, copies: []Ref) -> int {
+	_, at := visible_other_scoped(a, s, copies, nil)
+	return at
+}
+
 in_use :: proc "contextless" (s: Vset, r: Ref) -> Failure {
 	p := ref_part(s, r)
 	return Failure{err = .Name_In_Use, label = p.label, owner = p.owner}

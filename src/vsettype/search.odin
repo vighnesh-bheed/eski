@@ -251,6 +251,16 @@ search :: proc(s: Vset, req: ^Search_Request, scratch: ^Scratch, out: ^[dynamic]
 	return search_query(s, q, req, sc, out)
 }
 
+search_prepare :: proc(s: Vset, req: ^Search_Request, sc: ^Scratch) -> (q: vmath.Query, f: Failure) {
+	if q, f = build_query(s, req, sc); f.err != .None {
+		return {}, f
+	}
+	if f = filter_check(req, sc); f.err != .None {
+		return {}, f
+	}
+	return q, {}
+}
+
 filter_check :: proc(req: ^Search_Request, sc: ^Scratch) -> Failure {
 	if !req.use_filter {
 		return {}

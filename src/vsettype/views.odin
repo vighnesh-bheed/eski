@@ -12,6 +12,10 @@ Raw_Embedding :: struct {
 	has_range: bool,
 }
 
+embedding :: proc "contextless" (s: Vset, slot: u32, out: []f32) -> []f32 {
+	return part_embedding(&s.core, slot, out)
+}
+
 part_embedding :: proc "contextless" (p: ^Part_Head, slot: u32, out: []f32) -> []f32 {
 	values := out[:p.arena.dim]
 	vmath.arena_decode(&p.arena, slot, values)
@@ -60,6 +64,10 @@ part_layer_links :: proc(p: ^Partition, slot: u32, i: int, buf: ^[dynamic]u32) -
 		return nil
 	}
 	return hnsw.links_top_first(&p.graph, slot, i, buf[:])
+}
+
+link_score :: proc "contextless" (s: Vset, a: u32, b: u32) -> f32 {
+	return part_link_score(&s.core, a, b)
 }
 
 part_link_score :: proc "contextless" (p: ^Part_Head, a: u32, b: u32) -> f32 {
