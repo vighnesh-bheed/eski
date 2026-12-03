@@ -51,6 +51,7 @@ Socket_Output_Stage :: struct {
 SOCKET_INPUT_HOLD :: 16
 SOCKET_INPUT_SPIN_US :: 8
 SOCKET_INPUT_SPIN_TURNS :: 4096
+SOCKET_INPUT_WAKE :: 4
 SOCKET_OUTPUT_SHARE :: 4
 SOCKET_OUTPUT_SPINS :: 32
 SOCKET_ORDER_EVENTS :: 128
@@ -130,6 +131,8 @@ socket_input_run :: proc(data: rawptr) {
 		if !complete { break }
 	}
 }
+
+socket_input_warm :: proc(_: rawptr) {}
 
 socket_input_publish :: #force_inline proc "contextless" (input: ^Socket_Input) {
 	intrinsics.atomic_store_explicit(&input.done, true, .Release)
@@ -324,7 +327,12 @@ socket_input_events :: proc(ready: []linux.EPoll_Event) -> int {
 		input.done = false
 		batch.count += 1
 	}
-	if batch.count < 2 || !ks.start_input(&keyspace_pool, socket_input_run, &batch) {
+	if batch.count < 2 {
+		return 0
+	}
+	wake := batch.count >= SOCKET_INPUT_WAKE
+	if !ks.start_input(&keyspace_pool, socket_input_run, &batch, wake && ks.crowded(&keyspace_pool)) {
+		if wake { ks.start_input(&keyspace_pool, socket_input_warm, nil) }
 		return 0
 	}
 	stage: Socket_Output_Stage = ---

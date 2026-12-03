@@ -279,6 +279,8 @@
   "src/slab.odin": "1077597bd35ccb7ead7bc370ee5710b0bba7a6a15a3795777771767dc4ea77df",
   "src/slab_runs.odin": "988a11f52637a0d3f2308ab22ca93bb242c498f2edff3b16051ab404bfb92d0f",
   "src/slowlog.odin": "c8558bd216cf790c5796bb6856cf3d339191b812df8fef2b36367251ba194ec0",
+  "src/socket_input.odin": "87c18978f44535865120ddace46593fc7c419ed6d7ccc62981756407a78b9895",
+  "src/socket_input_test.odin": "764ea3183b933384e9754f94f311226eb304175fc5c3046e06625aa2da14c9e6",
   "src/stats.odin": "2994590b8f4e85008d4ab20affe9266f8eb307466dbe116898b0ed584f28437a",
   "src/store.odin": "e2aa0e2330ff107a6770c3a144449b2f0c7cf1c3d662d92a5e017fe55b517c03",
   "src/streamtype/args.odin": "9c57d1e1ecd4e97f189bb904d4293daef9002cd009c1c736b8d894171f257d88",

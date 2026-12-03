@@ -28,6 +28,24 @@ def server(workers=2, memory=8 << 20, arguments=()):
                   '--keyspace-max-memory', str(memory), *arguments))
 
 
+def keyspace_workers(pid):
+    found = []
+    for task in Path('/proc', str(pid), 'task').iterdir():
+        try:
+            if (task/'comm').read_text().startswith('eski-keyspace'):
+                found.append(int(task.name))
+        except OSError:
+            pass
+    return sorted(found)
+
+
+def blocked_waits(pid, tid):
+    for row in Path('/proc', str(pid), 'task', str(tid), 'status').read_text().splitlines():
+        if row.startswith('voluntary_ctxt_switches:'):
+            return int(row.split(':', 1)[1])
+    raise AssertionError('thread %d has no voluntary_ctxt_switches row' % tid)
+
+
 class Keyspace(unittest.TestCase):
     def setUp(self):
         self.server = server()
@@ -300,6 +318,38 @@ class Keyspace(unittest.TestCase):
         self.assertEqual(after['keyspace_inline']-before['keyspace_inline'], 7)
         self.assertEqual(after['keyspace_barriers']-before['keyspace_barriers'], 1)
         self.assertEqual(after['keyspace_sync_fallbacks']-before['keyspace_sync_fallbacks'], 0)
+
+    def test_reads_ready_together_wake_a_parked_input_worker_only_for_a_full_batch(self):
+        with server(workers=1) as instance:
+            admin = instance.client()
+            readers = [instance.client() for _ in range(16)]
+            self.assertEqual(admin.call('SET', 'ready:key', 'value'), 'OK')
+            for client in readers:
+                self.assertEqual(client.call('GET', 'ready:key'), b'value')
+
+            def together(clients):
+                admin.send('DEBUG', 'SLEEP', '0.02')
+                time.sleep(.005)
+                for client in clients:
+                    client.send('GET', 'ready:key')
+                self.assertEqual(admin.reply(), 'OK')
+                for client in clients:
+                    self.assertEqual(client.reply(), b'value')
+
+            together(readers)
+            time.sleep(.1)
+            workers = keyspace_workers(instance.process.pid)
+            self.assertEqual(len(workers), 1)
+
+            def wakes(clients, rounds):
+                before = blocked_waits(instance.process.pid, workers[0])
+                for _ in range(rounds):
+                    together(clients)
+                return blocked_waits(instance.process.pid, workers[0])-before
+
+            self.assertLessEqual(wakes(readers[:2], 24), 2)
+            self.assertLessEqual(wakes(readers[:3], 24), 2)
+            self.assertGreaterEqual(wakes(readers, 8), 8)
 
     def test_lone_writes_beside_a_changed_record_take_the_ordinary_path(self):
         client = self.server.client()
