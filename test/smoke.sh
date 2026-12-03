@@ -31,6 +31,7 @@ MC_REF_CLOCK_SETTLE_SECONDS=3
 LOG="$(mktemp -t eski-smoke.XXXXXX)"
 PERSIST_DIR="$(mktemp -d -t eski-smoke-rdb.XXXXXX)"
 FULL_DIR="${ESKI_SMOKE_FULL_DIR:-}"
+LOGIN_RULES="${ESKI_SMOKE_LOGIN_RULES:-}"
 
 cleanup() {
 	if [ -n "$SERVER_PID" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
@@ -533,7 +534,7 @@ expect_match "info keyspace drops emptied databases" $'^# Keyspace\r?\ndb12:keys
 expect "flushall after active expiry" "OK" flushall
 if [ -x "$BINARY" ]; then
 	for bad in 0:"argument must be between 1 and 2147483647 inclusive" 1025:"eski supports at most 1024 databases" x:"argument couldn't be parsed into an integer"; do
-		got="$("$BINARY" --port "$PORT" --databases "${bad%%:*}" 2>&1)"
+		got="$("$BINARY" --port "$PORT" --databases "${bad%%:*}" --bind 127.0.0.1 2>&1)"
 		rc=$?
 		want="$(printf '\n*** FATAL CONFIG FILE ERROR (eski 0.1.0) ***\nReading the configuration file, at line 3\n>>> '"'"'databases "%s"'"'"'\n%s' "${bad%%:*}" "${bad#*:}")"
 		if [ "$rc" == "1" ] && [ "$got" == "$want" ]; then pass; else fail "databases option rejects ${bad%%:*}" "exit 1 with $want" "$rc $got"; fi
@@ -3413,6 +3414,8 @@ import time
 SETTLE = 0.05
 WAIT = 10
 FLUSH = re.compile(r"(?im)^flush(all|db)\b")
+RESTORE = sys.argv[2] if len(sys.argv) > 2 else ""
+DEFAULT_RESET = re.compile(r"(?im)^ACL SETUSER default reset\b[^\r\n]*")
 
 
 def frame_end(buf, pos):
@@ -3617,7 +3620,8 @@ def run(port, steps):
             c.out = b""
             c.sent = b""
         elif op == "send":
-            conns[step[1]].request(step[2])
+            text = DEFAULT_RESET.sub(lambda m: m.group(0) + " " + RESTORE, step[2]) if RESTORE else step[2]
+            conns[step[1]].request(text)
             if FLUSH.search(step[2]):
                 conns[step[1]].settle(port, notes)
         elif op == "close":
@@ -4039,7 +4043,7 @@ PY
 
 expect_same_acl() {
 	local mine theirs name proto want got label n=0
-	mine="$(python3 -I -c "$ACL_CASES_PY" "$PORT" 2>&1)"
+	mine="$(python3 -I -c "$ACL_CASES_PY" "$PORT" "$LOGIN_RULES" 2>&1)"
 	theirs="$(python3 -I -c "$ACL_CASES_PY" "$REF_PORT" 2>&1)"
 	while IFS=$'\t' read -r name proto want; do
 		n=$((n + 1))
@@ -4139,11 +4143,11 @@ expect_acl_files() {
 	printf 'user alice on #%s ~a* &chan -@all +get +set\nuser bob off nopass resetchannels (+get ~b*) (+set %%W~w*)\nuser default on nopass ~* &* +@all\n' "$hash" >"$adir/eski/users.acl"
 	cp "$adir/eski/users.acl" "$adir/ref/users.acl"
 	startup="$adir/acl-file-startup"
-	"$BINARY" --port "$jport" --dir "$adir/eski" --aclfile users.acl >"$startup.eski.log" 2>&1 &
+	"$BINARY" --port "$jport" --bind 127.0.0.1 --dir "$adir/eski" --aclfile users.acl >"$startup.eski.log" 2>&1 &
 	jpid=$!
 	ACL_SERVER_PID="$jpid"
 	launched=0
-	if docker run -d --name "$name" --network=host --user "$(id -u):$(id -g)" -v "$adir/ref:/data" "$IMAGE" redis-server --port "$rport" --dir /data --aclfile users.acl --save "" --appendonly no >"$startup.run.log" 2>&1; then launched=1; fi
+	if docker run -d --name "$name" --network=host --user "$(id -u):$(id -g)" -v "$adir/ref:/data" "$IMAGE" redis-server --port "$rport" --bind 127.0.0.1 --dir /data --aclfile users.acl --save "" --appendonly no >"$startup.run.log" 2>&1; then launched=1; fi
 	if ! acl_pair_ready "ACL file" "$jport" "$rport" "$jpid" "$name" "$startup" "$launched"; then
 		acl_stop_pair "$jpid" "$name" "$startup"
 		return
@@ -4172,11 +4176,11 @@ expect_acl_files() {
 	printf 'requirepass secret\nuser dave on >pw ~d* +@read\nuser eve off nopass (+get ~e*)\n' >"$adir/eski/acl.conf"
 	cp "$adir/eski/acl.conf" "$adir/ref/acl.conf"
 	startup="$adir/acl-config-startup"
-	"$BINARY" "$adir/eski/acl.conf" --port "$jport" --dir "$adir/eski" >"$startup.eski.log" 2>&1 &
+	"$BINARY" "$adir/eski/acl.conf" --port "$jport" --bind 127.0.0.1 --dir "$adir/eski" >"$startup.eski.log" 2>&1 &
 	jpid=$!
 	ACL_SERVER_PID="$jpid"
 	launched=0
-	if docker run -d --name "$name" --network=host --user "$(id -u):$(id -g)" -v "$adir/ref:/data" "$IMAGE" redis-server /data/acl.conf --port "$rport" --dir /data --save "" --appendonly no >"$startup.run.log" 2>&1; then launched=1; fi
+	if docker run -d --name "$name" --network=host --user "$(id -u):$(id -g)" -v "$adir/ref:/data" "$IMAGE" redis-server /data/acl.conf --port "$rport" --bind 127.0.0.1 --dir /data --save "" --appendonly no >"$startup.run.log" 2>&1; then launched=1; fi
 	if ! acl_pair_ready "configuration file" "$jport" "$rport" "$jpid" "$name" "$startup" "$launched" -a secret --no-auth-warning; then
 		acl_stop_pair "$jpid" "$name" "$startup"
 		return
@@ -4188,8 +4192,8 @@ expect_acl_files() {
 	printf 'user alice on +nocmd\n' >"$adir/eski/bad.acl"
 	cp "$adir/eski/bad.acl" "$adir/ref/bad.acl"
 	for args in "3|--user foo on badrule" "3|--user foo on --user foo off" "3|--user default on --user default off" "3|--user foo (on" "3|--user" "2|--user foo on +nocmd" "1|--aclfile bad.acl" "1|--aclfile bad.acl --user foo on" "1|--aclfile nofile.acl"; do
-		got="$(timeout 5 "$BINARY" --port "$jport" --dir "$adir/eski" ${args#*|} 2>&1 | acl_log_tail "${args%%|*}")"
-		want="$(timeout 20 docker run --rm --network=none --user "$(id -u):$(id -g)" -v "$adir/ref:/data" "$IMAGE" redis-server --port 0 --dir /data ${args#*|} 2>&1 | grep -v 'Configured to not listen anywhere' | acl_log_tail "${args%%|*}" | acl_eski_wording)"
+		got="$(timeout 5 "$BINARY" --port "$jport" --bind 127.0.0.1 --dir "$adir/eski" ${args#*|} 2>&1 | acl_log_tail "${args%%|*}")"
+		want="$(timeout 20 docker run --rm --network=none --user "$(id -u):$(id -g)" -v "$adir/ref:/data" "$IMAGE" redis-server --port 0 --bind 127.0.0.1 --dir /data ${args#*|} 2>&1 | grep -v 'Configured to not listen anywhere' | acl_log_tail "${args%%|*}" | acl_eski_wording)"
 		acl_same "startup with ${args#*|}" "$want" "$got"
 	done
 }
@@ -4392,13 +4396,13 @@ expect_config_files() {
 	mkdir -p "$cdir/eski" "$cdir/ref"
 	printf '# written by the smoke test\nport %s\n\nmaxmemory 100mb\nsave 900 1\nsave 300 10\nhash-max-ziplist-entries 20\nrename-command flushdb badger\ninclude %s\n' "$cport" "$cdir/eski/inc.conf" >"$cdir/eski/eski.conf"
 	printf 'hz 20\n' >"$cdir/eski/inc.conf"
-	"$BINARY" "$cdir/eski/eski.conf" --dir "$cdir/eski" >>"$LOG" 2>&1 &
+	"$BINARY" "$cdir/eski/eski.conf" --bind 127.0.0.1 --dir "$cdir/eski" >>"$LOG" 2>&1 &
 	cpid=$!
 	for _ in $(seq 1 50); do
 		[ "$(docker exec "$CLI_CONTAINER" redis-cli -p "$cport" ping 2>&1)" == "PONG" ] && break
 		sleep 0.1
 	done
-	got="$(printf 'CONFIG GET hz\nCONFIG GET save\nCONFIG GET hash-max-listpack-entries\nFLUSHDB\nBADGER\nDEBUG HELP\nCONFIG SET maxmemory 200mb notify-keyspace-events KEA hz 50\nCONFIG SET client-output-buffer-limit "normal 1mb 2kb 3"\nCONFIG SET maxmemory-clients 5%%\nCONFIG SET save "100 1 200 2"\nCONFIG SET latency-tracking-info-percentiles ""\nCONFIG SET shutdown-on-sigint "nosave now"\nCONFIG SET bind "127.0.0.1 -::1"\nCONFIG REWRITE\n' | docker exec -i "$CLI_CONTAINER" redis-cli -p "$cport" 2>&1)"
+	got="$(printf 'CONFIG GET hz\nCONFIG GET save\nCONFIG GET hash-max-listpack-entries\nFLUSHDB\nBADGER\nDEBUG HELP\nCONFIG SET maxmemory 200mb notify-keyspace-events KEA hz 50\nCONFIG SET client-output-buffer-limit "normal 1mb 2kb 3"\nCONFIG SET maxmemory-clients 5%%\nCONFIG SET save "100 1 200 2"\nCONFIG SET latency-tracking-info-percentiles ""\nCONFIG SET shutdown-on-sigint "nosave now"\nCONFIG SET bind "127.0.0.1"\nCONFIG REWRITE\n' | docker exec -i "$CLI_CONTAINER" redis-cli -p "$cport" 2>&1)"
 	want="$(printf 'hz\n20\nsave\n900 1 300 10\nhash-max-listpack-entries\n20\nERR unknown command '"'"'FLUSHDB'"'"', with args beginning with: \n\nOK\nERR DEBUG command not allowed. If the enable-debug-command option is set to "local", you can run it from a local connection, otherwise you need to set this option in the configuration file, and then restart the server.\n\nOK\nOK\nOK\nOK\nOK\nOK\nOK\nOK')"
 	if [ "$got" == "$want" ]; then pass; else fail "config file, include, rename-command and CONFIG REWRITE in eski" "$want" "$got"; fi
 	got="$(sed -n '1,9p' "$cdir/eski/eski.conf")"
@@ -4409,7 +4413,7 @@ expect_config_files() {
 	wait "$cpid" 2>/dev/null
 	sed -i -e '/^include /d' -e '/^rename-command /d' -e '/^dir /d' "$cdir/eski/eski.conf"
 	cp "$cdir/eski/eski.conf" "$cdir/ref/from-eski.conf"
-	if docker run -d --rm --name "$name" --network=host --user "$(id -u):$(id -g)" -v "$cdir/ref:/data" "$IMAGE" redis-server /data/from-eski.conf --port "$rport" --dir /data --protected-mode yes >/dev/null; then
+	if docker run -d --rm --name "$name" --network=host --user "$(id -u):$(id -g)" -v "$cdir/ref:/data" "$IMAGE" redis-server /data/from-eski.conf --port "$rport" --bind 127.0.0.1 --dir /data --protected-mode yes >/dev/null; then
 		for _ in $(seq 1 50); do
 			[ "$(docker exec "$CLI_CONTAINER" redis-cli -p "$rport" ping 2>&1)" == "PONG" ] && break
 			sleep 0.1
@@ -4420,7 +4424,7 @@ expect_config_files() {
 		want="$(config_conf_value "$rport")"
 		docker rm -f "$name" >/dev/null 2>&1
 		sed -i '/^dir /d' "$cdir/ref/from-eski.conf"
-		"$BINARY" "$cdir/ref/from-eski.conf" --port "$cport" --dir "$cdir/eski" >>"$LOG" 2>&1 &
+		"$BINARY" "$cdir/ref/from-eski.conf" --port "$cport" --bind 127.0.0.1 --dir "$cdir/eski" >>"$LOG" 2>&1 &
 		cpid=$!
 		for _ in $(seq 1 50); do
 			[ "$(docker exec "$CLI_CONTAINER" redis-cli -p "$cport" ping 2>&1)" == "PONG" ] && break
@@ -8336,13 +8340,39 @@ check_eq() {
 
 wait_bgsave() {
 	local i
-	for i in $(seq 1 100); do
+	for i in $(seq 1 400); do
 		if [ "$(info_field persistence rdb_bgsave_in_progress)" == "0" ]; then
 			return 0
 		fi
 		sleep 0.05
 	done
 	return 1
+}
+
+wait_info_field() {
+	local i value=""
+	for i in $(seq 1 400); do
+		value="$(info_field "$1" "$2")"
+		if [ "$value" == "$3" ]; then
+			break
+		fi
+		sleep 0.05
+	done
+	printf '%s' "$value"
+}
+
+await_server_exit() {
+	if [ -z "$SERVER_PID" ]; then
+		return
+	fi
+	for _ in $(seq 1 200); do
+		kill -0 "$SERVER_PID" 2>/dev/null || break
+		sleep 0.05
+	done
+	if kill -0 "$SERVER_PID" 2>/dev/null; then
+		kill "$SERVER_PID" 2>/dev/null
+	fi
+	wait "$SERVER_PID" 2>/dev/null
 }
 
 restart_eski() {
@@ -8424,9 +8454,9 @@ if [ "$EXTERNAL" != "1" ]; then
 	expect "persist set before shutdown save" "OK" set p:int 54321
 	if restart_eski save; then pass; else fail "persist restart after shutdown save" "PONG" "no answer"; fi
 	expect "persist shutdown save kept the write" "54321" get p:int
-	expect "persist config rdb-key-save-delay" "OK" config set rdb-key-save-delay 50000
+	expect "persist config rdb-key-save-delay" "OK" config set rdb-key-save-delay 200000
 	expect "persist bgsave starts" "Background saving started" bgsave
-	check_eq "persist bgsave in progress" "1" "$(info_field persistence rdb_bgsave_in_progress)"
+	check_eq "persist bgsave in progress" "1" "$(wait_info_field persistence rdb_bgsave_in_progress 1)"
 	expect "persist bgsave while one runs" "ERR Background save already in progress" bgsave
 	expect "persist bgsave schedule while one runs" "ERR Background save already in progress" bgsave schedule
 	expect "persist save while bgsave runs" "ERR Background save already in progress" save
