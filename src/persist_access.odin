@@ -1395,6 +1395,65 @@ access_load_finish :: proc() -> string {
 	return ""
 }
 
+access_file_probe :: proc(name: string) -> string {
+	pbuf: [PERSIST_PATH_MAX]u8
+	fd, err := linux.open(persist_cstr(name, pbuf[:]), {.CLOEXEC})
+	if err != .NONE {
+		return ""
+	}
+	defer linux.close(fd)
+	r: rdb.Reader
+	rdb.reader_init_file(&r, fd, false)
+	defer rdb.reader_destroy(&r)
+	sr: Seal_File_Reader
+	if refusal := seal_probe_attach(&r, &sr, fd); refusal != "" {
+		return refusal
+	}
+	defer seal_reader_release(&r, &sr)
+	magic, got := rdb.take(&r, 9)
+	if !got || string(magic[:5]) != "REDIS" {
+		return ""
+	}
+	for {
+		t := rdb.get_type(&r)
+		switch t {
+		case rdb.OPCODE_AUX:
+			rdb.get_string(&r, 0)
+			rdb.get_string(&r, 1)
+			if !rdb.ok(&r) {
+				return ""
+			}
+			continue
+		case rdb.OPCODE_MODULE_AUX:
+			id, got_id := access_len(&r)
+			if got_id && id == SEARCH_RDB_MODULE && labels_on {
+				return LABEL_STARTUP_FILE
+			}
+			if !got_id || id != ACCESS_MODULE_ID {
+				return ""
+			}
+			op, got_op := access_len(&r)
+			when_value, got_when := access_len(&r)
+			kind, got_kind := access_get_uint(&r)
+			if !got_op || !got_when || !got_kind || op != rdb.MODULE_OPCODE_UINT || when_value != ACCESS_MODULE_WHEN || kind != ACCESS_RECORD_HEADER {
+				return ""
+			}
+			h: Access_Header
+			defer access_header_destroy(&h)
+			if access_read_header(&r, &h) != "" {
+				return ""
+			}
+			return access_header_refusal(&h, false)
+		case -1:
+			return ""
+		}
+		if labels_on {
+			return LABEL_STARTUP_FILE
+		}
+		return ""
+	}
+}
+
 access_flush_everything :: proc() {
 	if owners_on {
 		doomed := make([dynamic]^Owner_Part, context.temp_allocator)

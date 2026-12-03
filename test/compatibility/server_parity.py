@@ -315,6 +315,97 @@ class ServerParity(unittest.TestCase):
         report = self.client.call('MEMORY', 'DOCTOR').decode()
         self.assertIn(MANY_SCRIPTS + "I'm here to keep you safe, Sam. I want to help you.\n", report)
 
+    def figures_of(self, reply):
+        return {(reply[i].decode() if isinstance(reply[i], bytes) else str(reply[i])): reply[i + 1] for i in range(0, len(reply) - 1, 2)}
+
+    def test_memory_usage_counts_the_slot_the_stored_key_and_the_value(self):
+        self.owned()
+        self.client.call('SET', 'k6abcd', '1')
+        self.client.call('SET', 'k:000000001', 'v' * 32)
+        self.client.call('SET', 'k:000000002', 'v' * 32, 'EX', 100000)
+        self.assertEqual(self.client.call('MEMORY', 'USAGE', 'k6abcd'), 19)
+        self.assertEqual(self.client.call('MEMORY', 'USAGE', 'k:000000001'), 19 + 16 + 32)
+        self.assertEqual(self.client.call('MEMORY', 'USAGE', 'k:000000002'), 19 + 24 + 32)
+
+    def test_used_memory_counts_the_allocator_blocks_of_heap_keys_and_values(self):
+        self.owned()
+        self.client.call('SET', 'k:000000000', '1')
+
+        def counted():
+            figures = info(self.client, 'memory')
+            return int(figures['used_memory']) - int(figures['mem_clients_normal'])
+
+        for key, value in (('k:000000001', 'v' * 5000), ('k' * 5000, '1')):
+            before = counted()
+            self.client.call('SET', key, value)
+            self.assertEqual(counted() - before, self.client.call('MEMORY', 'USAGE', key) - 19)
+        before = counted()
+        self.client.call('JSON.SET', 'k:000000002', '$', '{"name":"user0000001","tags":["alpha","bravo"],"at":{"zip":"00001"}}')
+        self.assertGreater(counted() - before, self.client.call('MEMORY', 'USAGE', 'k:000000002') - 19)
+
+    def test_keys_bytes_per_key_is_the_net_memory_per_key(self):
+        self.owned()
+        self.client.pipeline([('SET', '%06x' % i, '1') for i in range(2000)])
+        stats = self.figures_of(self.client.call('MEMORY', 'STATS'))
+        self.assertEqual(stats['keys.count'], 2000)
+        self.assertGreater(stats['keys.bytes-per-key'], 0)
+        self.assertEqual(stats['keys.bytes-per-key'], (stats['total.allocated'] - stats['startup.allocated']) // 2000)
+
+    def test_json_debug_memory_reports_the_documents_own_bytes(self):
+        self.owned()
+        table_slot_of_an_inline_key = 19
+        document_header = 40
+        tree_chunk_header = 16
+        user = '{"name":"user0000001","age":19,"tags":["alpha","bravo"],"at":{"zip":"00001"}}'
+
+        def own_bytes(key, fixed_part):
+            whole = self.client.call('JSON.DEBUG', 'MEMORY', key)
+            self.assertEqual(whole, self.client.call('MEMORY', 'USAGE', key) - table_slot_of_an_inline_key - fixed_part)
+            return whole
+
+        self.client.call('JSON.SET', 'doc', '$', user)
+        whole = own_bytes('doc', document_header)
+        self.assertEqual(self.client.call('JSON.DEBUG', 'MEMORY', 'doc', '$'), [whole])
+        part = self.client.call('JSON.DEBUG', 'MEMORY', 'doc', '$.tags')[0]
+        self.assertGreater(part, 0)
+        self.assertLess(part, whole)
+        self.client.call('JSON.SET', 'nested', '$', '{"name":"user0000001","rows":[{"n":1},{"n":2}]}')
+        own_bytes('nested', document_header + tree_chunk_header)
+        self.client.call('JSON.SET', 'edited', '$', user)
+        self.assertEqual(own_bytes('edited', document_header), whole)
+        self.assertEqual(self.client.call('JSON.NUMINCRBY', 'edited', '$.age', 1), b'[20]')
+        self.assertGreater(own_bytes('edited', document_header + tree_chunk_header), whole)
+
+    def test_ft_info_sizes_describe_the_index_bytes(self):
+        self.owned()
+        self.client.pipeline([('HSET', 'd:%d' % i, 'body', ' '.join('w%d' % ((i * 7 + j) % 300) for j in range(30)), 'tag', 't%d' % (i % 5))
+                              for i in range(500)])
+        self.assertEqual(self.client.call('FT.CREATE', 'idx', 'ON', 'HASH', 'PREFIX', 1, 'd:', 'SCHEMA', 'body', 'TEXT', 'tag', 'TAG'), 'OK')
+        figures = wait_for(lambda: (lambda f: f if int(f['num_docs']) == 500 and int(f['indexing']) == 0 else None)(
+            self.figures_of(self.client.call('FT.INFO', 'idx'))), timeout=60, label='index built')
+        sizes = [float(figures[name]) for name in ('inverted_sz_mb', 'offset_vectors_sz_mb', 'doc_table_size_mb', 'key_table_size_mb',
+                                                    'tag_overhead_sz_mb', 'text_overhead_sz_mb', 'vector_index_sz_mb')]
+        self.assertGreater(float(figures['inverted_sz_mb']), 0)
+        self.assertGreater(float(figures['doc_table_size_mb']), 0)
+        self.assertLessEqual(sum(sizes), float(figures['total_index_memory_sz_mb']))
+        self.assertAlmostEqual(float(figures['bytes_per_record_avg']) * int(figures['num_records']),
+                               float(figures['inverted_sz_mb']) * 1024 * 1024, delta=64)
+
+    def test_idle_reply_buffer_is_released_before_the_idle_query_buffer(self):
+        self.owned()
+        probe = self.connection()
+        probe.call('CLIENT', 'SETNAME', 'idle-probe')
+
+        def row():
+            for line in self.client.call('CLIENT', 'LIST').splitlines():
+                fields = fields_of(line)
+                if fields.get('name') == 'idle-probe':
+                    return fields
+            raise AssertionError('the probe connection is not listed')
+
+        released = wait_for(lambda: (lambda f: f if f['qbuf-free'] == '0' else None)(row()), timeout=60, label='idle query buffer released')
+        self.assertEqual((released['rbs'], released['rbp']), ('1024', '0'))
+
     def test_human_nodename_character_set(self):
         rejected = set(range(0, 45)) | set(range(58, 65)) | set(range(91, 95)) | set(range(123, 128))
         for code in range(256):

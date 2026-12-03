@@ -1020,6 +1020,21 @@ owner_streams_drop :: proc(e: ^Owner_Entry) {
 	ks.stream = {}
 }
 
+keyspace_owners_totals :: proc() -> Owner_Totals {
+	holding := owner_holding
+	bytes := owner_bytes_total + owner_struct_bytes - owner_global_bytes + ow.table_entries_bytes(&owner_table)
+	for owner, charged in search_owner_charges {
+		bytes += charged
+		if e := owner_entry(owner); e != nil && e.keyspace.parts == 0 {
+			holding += 1
+		}
+	}
+	for _, charged in lua_owner_bytes {
+		bytes += charged
+	}
+	return Owner_Totals{holding = i64(holding), partitions = i64(owner_parts_total), bytes = i64(bytes)}
+}
+
 @(cold)
 owner_note_created :: #force_no_inline proc(db: ^Db, key: []u8) {
 	p := owner_part_of(db)
