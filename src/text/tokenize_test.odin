@@ -22,6 +22,75 @@ collect_tokens :: proc(doc: string, allocator := context.temp_allocator) -> []Ex
 	return out[:]
 }
 
+@(test)
+recorded_tokenization_index :: proc(t: ^testing.T) {
+	f: Fixture
+	fixture_init(&f, .Default)
+	defer fixture_destroy(&f)
+	for doc in RECORDED_TK_DOCS {
+		fixture_run(&f, doc)
+	}
+	expect_strings(t, "tk", dump_terms(&f), without_stems(RECORDED_DUMP_TK[:]))
+	testing.expect_value(t, len(RECORDED_DUMP_TK) - len(without_stems(RECORDED_DUMP_TK[:])), 6)
+}
+
+@(test)
+recorded_stop_word_indexes :: proc(t: ^testing.T) {
+	cases := [?]struct {
+		mode:   Stop_Mode,
+		custom: []string,
+		want:   []string,
+		name:   string,
+	} {
+		{.Default, nil, RECORDED_DUMP_SW[:], "sw"},
+		{.None, nil, RECORDED_DUMP_SW0[:], "sw0"},
+		{.Custom, {"fox", "Dog"}, RECORDED_DUMP_SWC[:], "swc"},
+	}
+	for c in cases {
+		f: Fixture
+		fixture_init(&f, c.mode, c.custom)
+		for doc in RECORDED_SW_DOCS {
+			fixture_run(&f, doc)
+		}
+		expect_strings(t, c.name, dump_terms(&f), without_stems(c.want))
+		fixture_destroy(&f)
+	}
+}
+
+@(test)
+recorded_stem_index_without_stemmer :: proc(t: ^testing.T) {
+	f: Fixture
+	fixture_init(&f, .Default)
+	defer fixture_destroy(&f)
+	for w in RECORDED_STEM_WORDS {
+		fixture_run(&f, w)
+	}
+	expect_strings(t, "st", dump_terms(&f), without_stems(RECORDED_DUMP_ST[:]))
+}
+
+@(test)
+probe_escape_documents :: proc(t: ^testing.T) {
+	for p in PROBE_ESCAPES {
+		f: Fixture
+		fixture_init(&f)
+		fixture_run(&f, p.doc, Field{stem = false})
+		expect_strings(t, p.doc, dump_terms(&f), p.terms)
+		fixture_destroy(&f)
+	}
+	testing.expect_value(t, len(PROBE_ESCAPES), 22)
+}
+
+@(test)
+probe_nul_documents :: proc(t: ^testing.T) {
+	for p in PROBE_NUL {
+		f: Fixture
+		fixture_init(&f)
+		fixture_run(&f, p.doc, Field{stem = false})
+		expect_strings(t, p.doc, dump_terms(&f), p.terms)
+		fixture_destroy(&f)
+	}
+}
+
 long_doc :: proc(name: string) -> string {
 	b := strings.builder_make(context.temp_allocator)
 	strings.write_string(&b, "zz ")
@@ -61,6 +130,36 @@ long_doc :: proc(name: string) -> string {
 	strings.write_string(&b, rest)
 	strings.write_string(&b, " yy")
 	return strings.to_string(b)
+}
+
+@(test)
+probe_long_tokens :: proc(t: ^testing.T) {
+	for p in PROBE_LONG_TOKENS {
+		f: Fixture
+		fixture_init(&f)
+		doc := long_doc(p.name)
+		fixture_run(&f, doc, Field{stem = false})
+		dumped := dump_terms(&f)
+		lengths := make([dynamic]int, 0, 4, context.temp_allocator)
+		for s in dumped {
+			append(&lengths, len(s))
+		}
+		sorted := lengths[:]
+		for i in 1 ..< len(sorted) {
+			for k := i; k > 0 && sorted[k - 1] > sorted[k]; k -= 1 {
+				sorted[k - 1], sorted[k] = sorted[k], sorted[k - 1]
+			}
+		}
+		testing.expectf(t, len(sorted) == len(p.lengths), "%s: dictionary lengths %v, reference %v", p.name, sorted, p.lengths)
+		if len(sorted) == len(p.lengths) {
+			for x, i in sorted {
+				testing.expectf(t, x == p.lengths[i], "%s: dictionary lengths %v, reference %v", p.name, sorted, p.lengths)
+			}
+		}
+		testing.expect_value(t, len(f.terms.list), 3)
+		fixture_destroy(&f)
+	}
+	testing.expect_value(t, len(PROBE_LONG_TOKENS), 13)
 }
 
 @(test)
@@ -118,6 +217,39 @@ token_tails_follow_compaction :: proc(t: ^testing.T) {
 }
 
 @(test)
+byte_class_table :: proc(t: ^testing.T) {
+	separators := 0
+	dropped := 0
+	spaces := 0
+	for b in 0 ..< 256 {
+		c := byte_classes(u8(b))
+		if .Separator in c {
+			separators += 1
+		}
+		if .Dropped in c {
+			dropped += 1
+		}
+		if .Tag_Space in c {
+			spaces += 1
+		}
+		if b >= 0x80 {
+			testing.expect_value(t, c, Classes{.Term})
+		}
+		testing.expectf(t, c != {}, "byte %02x has no class", b)
+	}
+	testing.expect_value(t, separators, len(PROBE_SEPARATORS) - 1)
+	testing.expect_value(t, dropped, len(PROBE_DROPPED) - 1)
+	testing.expect_value(t, spaces, 6)
+	testing.expect(t, is_doc_separator('-'))
+	testing.expect(t, !is_doc_separator('_'))
+	testing.expect(t, is_doc_dropped('\n'))
+	testing.expect(t, is_tag_space('\v'))
+	testing.expect(t, !is_tag_space(0xA0))
+	testing.expect(t, is_query_break('\n'))
+	testing.expect(t, !is_query_break('_'))
+}
+
+@(test)
 wide_scan_matches_scalar :: proc(t: ^testing.T) {
 	r := Rng{0x5CA7_0000_0000_0005}
 	buf := make([]u8, 200)
@@ -151,5 +283,17 @@ wide_scan_matches_scalar :: proc(t: ^testing.T) {
 		one[7] = u8(b)
 		want := scan_plain_scalar(one[:], 0, 16)
 		testing.expect_value(t, scan_plain(one[:], 0, 16), want)
+	}
+}
+
+@(test)
+probe_query_term_breaks :: proc(t: ^testing.T) {
+	for split, b in PROBE_QUERY_SPLITS {
+		if b == 0 {
+			testing.expect(t, split)
+			testing.expect(t, .End in byte_classes(0))
+			continue
+		}
+		testing.expectf(t, is_query_break(u8(b)) == split, "byte %02x: query break %v, reference %v", b, is_query_break(u8(b)), split)
 	}
 }

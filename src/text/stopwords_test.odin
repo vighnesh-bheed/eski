@@ -35,6 +35,33 @@ no_stop_words :: proc(t: ^testing.T) {
 }
 
 @(test)
+probe_custom_stop_lists :: proc(t: ^testing.T) {
+	for p in PROBE_STOP_LISTS {
+		f: Fixture
+		fixture_init(&f, .Custom, p.words)
+		testing.expect(t, stop_words_reported(&f.stop))
+		expect_strings(t, "stopwords_list", stop_words_list(&f.stop), p.list)
+		fixture_run(&f, PROBE_STOP_DOC, Field{stem = false})
+		expect_strings(t, escaped_list(p.words), dump_terms(&f), p.terms)
+		fixture_destroy(&f)
+	}
+	testing.expect_value(t, len(PROBE_STOP_LISTS), 11)
+}
+
+@(test)
+probe_folded_stop_words :: proc(t: ^testing.T) {
+	for p in PROBE_STOP_SINGLE {
+		f: Fixture
+		fixture_init(&f, .Custom, {p.word})
+		list := stop_words_list(&f.stop)
+		testing.expectf(t, len(list) == 1 && list[0] == p.list, "%q: list %v, reference %q", p.word, escaped_list(list), p.list)
+		fixture_run(&f, p.doc, Field{stem = false})
+		expect_strings(t, p.word, dump_terms(&f), p.terms)
+		fixture_destroy(&f)
+	}
+}
+
+@(test)
 stop_words_leave_no_position :: proc(t: ^testing.T) {
 	f: Fixture
 	fixture_init(&f, .Default)
