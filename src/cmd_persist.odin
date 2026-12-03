@@ -360,6 +360,7 @@ persist_table_ok :: #force_inline proc "contextless" (t: ^Table) -> bool {
 }
 
 persist_write_rdb :: proc(w: ^rdb.Writer, aof_base: bool = false) -> bool {
+	persist_seed_written = false
 	rdb.put_header(w, persist_unix_now(), i64(mem_used()), aof_base)
 	lua_libraries_save(w)
 	processed: i64 = 0
@@ -1038,6 +1039,62 @@ persist_apply_access_hint :: proc(e: ^Entry, hint: Access_Hint) {
 persist_skip_expired: bool
 
 @(private = "file")
+persist_seed_found: bool
+
+@(private = "file")
+persist_seed_value: u64
+
+@(private = "file")
+persist_seed_written: bool
+
+VSET_SEED_AUX :: "eski-vset-seed"
+
+persist_seed_parse :: proc "contextless" (text: []u8) -> (seed: u64, good: bool) {
+	if len(text) == 0 || len(text) > 20 || text[0] == '0' {
+		return 0, false
+	}
+	for ch in text {
+		if ch < '0' || ch > '9' {
+			return 0, false
+		}
+		d := u64(ch - '0')
+		if seed > (max(u64) - d) / 10 {
+			return 0, false
+		}
+		seed = seed * 10 + d
+	}
+	return seed, true
+}
+
+persist_seed_digits :: proc "contextless" (out: ^[20]u8, seed: u64) -> []u8 {
+	n := 20
+	v := seed
+	for {
+		n -= 1
+		out[n] = u8('0' + v % 10)
+		v /= 10
+		if v == 0 {
+			break
+		}
+	}
+	return out[n:]
+}
+
+@(private = "file")
+persist_write_seed :: proc(w: ^rdb.Writer) {
+	persist_seed_written = true
+	seed, held := vset_seed_get()
+	if !held || seed == 0 {
+		return
+	}
+	digits: [20]u8
+	rdb.put_aux(w, VSET_SEED_AUX, persist_seed_digits(&digits, seed))
+}
+
+@(private = "file")
+persist_past_aux: bool
+
+@(private = "file")
 persist_load_version :: proc(magic: []u8) -> int {
 	if len(magic) != 9 || string(magic[:5]) != "REDIS" {
 		return -1
@@ -1153,6 +1210,15 @@ persist_load_stream :: proc(r: ^rdb.Reader, merge: bool, preserve_libraries: boo
 			v, vgood := rdb.get_string(r, 1)
 			if !vgood {
 				persist_load_failed(r)
+			}
+			if string(k) == VSET_SEED_AUX {
+				seed, valid := persist_seed_parse(v)
+				if !valid || persist_seed_found {
+					persist_fail_with(r, "the file has an invalid vector set seed field")
+				}
+				persist_seed_found = true
+				persist_seed_value = seed
+				continue
 			}
 			persist_handle_aux(k, v)
 			continue

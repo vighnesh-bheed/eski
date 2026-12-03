@@ -24,6 +24,8 @@ bash tools/build_diagnostics.sh all
 
 Both helpers also accept `release`, `address` or `thread` to prepare one archive. Debug and ordinary builds use the release archives. The Odin bindings select the address or thread archives through `ODIN_SANITIZER_FLAGS` when the matching sanitizer is enabled. The original C diagnostic bridge builds separately under `.build/diagnostics` and dynamically links the system libunwind library. Its cache identity covers preprocessed header contents and the actual linked library. Keep `.build` beside `src` when copying the source into another build directory; the storage test driver preserves this layout automatically.
 
+The compiler's default target for amd64 is x86-64-v2, so every build needs a processor with SSE4.2 and POPCNT. The vector kernels of the vector set type pick a faster path at run time from the processor's CPUID and XGETBV reports: AVX2 when FMA, POPCNT and F16C are also present, then AVX-VNNI and AVX-VNNI-INT8 for 8-bit vectors, and a portable path otherwise. Graph traversal uses the fastest available kernel, while the scores that VSIM reports are computed in one fixed summation order on every path, so they do not depend on the processor.
+
 ## Run and configure
 
 ```sh

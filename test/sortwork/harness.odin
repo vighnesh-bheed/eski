@@ -24,6 +24,7 @@ boot :: proc() {
 	eski.mono_init()
 	eski.config_table_init()
 	eski.config_init()
+	clear(&eski.pst.save_params)
 	eski.commands_init()
 	eski.stats_init()
 	eski.acl_init()

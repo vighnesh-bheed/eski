@@ -55,6 +55,6 @@ The dedicated-machine container exam follows measured improvements. Its frozen d
 
 ## Scope boundary
 
-Eski remains a single-node engine. Lua 5.1 scripts, executable Function libraries and interactive debugging are included through an embedded C runtime. The vector set and search command groups are implemented natively in the engine; the module loading interface, network replication, Sentinel and Cluster remain excluded. WAIT-related replies do not create replica durability. Local transactions, blocking operations and persistence remain part of the engine.
+Eski remains a single-node engine. Lua 5.1 scripts, executable Function libraries and interactive debugging are included through an embedded C runtime. The vector set, search and JSON command groups are implemented natively in the engine; the module loading interface, network replication, Sentinel and Cluster remain excluded. WAIT-related replies do not create replica durability. Local transactions, blocking operations and persistence remain part of the engine.
 
 Distributed placement, routing, failover and managed operation belong to a separate coordination layer, planned in Rust. That layer is not implemented in this repository; the change log in Eski's own format is the node-side base it will build on. Keeping this boundary explicit lets the engine's tests and measurements describe one node's actual guarantees.
