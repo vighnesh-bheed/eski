@@ -448,7 +448,7 @@ freely, subject to the following restrictions:
 
 Odin logarithm implementation
 
-The ln_f64 implementation in core/math/math_basic.odin, used by the histogram configuration through math.ln, carries this notice. It is included here for builds that contain that implementation, including debug and address-sanitized builds.
+The ln_f64 implementation in core/math/math_basic.odin, used by the histogram configuration through math.ln, carries this notice. src/hnsw/index.odin and src/hnsw/rng.odin also reach it through math.ln for the level law of the vector set graph, and src/vmath/project.odin for its Gaussian projection, on values known only at run time, so the implementation is present in every build, the release build included.
 
 Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
 
