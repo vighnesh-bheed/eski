@@ -435,8 +435,12 @@ tx_run :: proc(c: ^Conn, exec_argv: [][]u8) {
 		}
 		stat_cur = &hot.stats
 		t0 := mono_now()
+		settled := compute_settle_ticks
 		cmd.handler(c, args)
-		ticks := mono_now() - t0
+		if labels_on && access_needs_session(cmd, args) && access_holds_push(c) {
+			access_pin_bound(c)
+		}
+		ticks := compute_own_ticks(t0, settled)
 		if ticks < hot.limit_ticks {
 			#no_bounds_check hot.small[(ticks * mono_mul) >> 32] += 1
 			srv.stat_commands += 1
@@ -541,7 +545,10 @@ cmd_watch :: proc(c: ^Conn, argv: [][]u8) {
 		reply_error(c, ERR_WATCH_IN_MULTI)
 		return
 	}
-	if .Dirty_Cas in c.txf {
+	if labels_on {
+		access_watch_note(c)
+	}
+	if .Dirty_Cas in c.txf && !labels_on {
 		reply_ok(c)
 		return
 	}
@@ -777,6 +784,18 @@ watch_expired_since :: proc(c: ^Conn) -> bool {
 		}
 	}
 	return false
+}
+
+tx_dirty_visible :: proc(c: ^Conn) -> bool {
+	if !labels_on || access.top || c.tx == nil {
+		return true
+	}
+	for w in c.tx.watched {
+		if !access_dominates(access.id, w.label) || (owners_on && !ow.sees(access_view_owner(), w.owner)) {
+			return false
+		}
+	}
+	return true
 }
 
 tx_client_fields :: proc(b: ^[dynamic]u8, c: ^Conn) {

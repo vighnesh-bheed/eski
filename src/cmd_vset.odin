@@ -2,6 +2,7 @@ package main
 
 import "base:runtime"
 import "hnsw"
+import lb "label"
 import ow "owner"
 import "vfilter"
 import va "vsetargs"
@@ -1343,6 +1344,16 @@ vset_view_serialized :: proc(obj: rawptr) -> int {
 	return vt.view_serialized_size(&v)
 }
 
+vset_handlers_install :: proc() {
+	for &cmd in vset_commands {
+		if cmd.handler == cmd_vsim {
+			cmd.handler = cmd_vsim_threaded
+		} else if cmd.handler == cmd_vadd {
+			cmd.handler = cmd_vadd_threaded
+		}
+	}
+}
+
 vset_search_request :: proc "contextless" (req: ^va.Vsim_Request) -> vt.Search_Request {
 	return vt.Search_Request {
 		kind        = .Element if req.query == .Element else .Vector,
@@ -1357,6 +1368,118 @@ vset_search_request :: proc "contextless" (req: ^va.Vsim_Request) -> vt.Search_R
 		filter_ef   = int(req.filter_ef),
 		truth       = req.truth,
 	}
+}
+
+cmd_vsim_threaded :: proc(c: ^Conn, argv: [][]u8) {
+	if !vset_thread_ready(c) {
+		cmd_vsim(c, argv)
+		return
+	}
+	req, err := va.parse_vsim(argv[1:], vset_heap())
+	defer va.vsim_request_destroy(&req)
+	if req.nothread || (err.kind != .None && err.stage == .Before_Key) {
+		cmd_vsim(c, argv)
+		return
+	}
+	if labels_on {
+		vsim_threaded_labelled(c, argv, &req, err)
+		return
+	}
+	_, s, wrong := vset_lookup(req.key, true)
+	if s == nil && !wrong {
+		reply_array(c, 0)
+		return
+	}
+	if wrong {
+		reply_wrongtype(c)
+		return
+	}
+	if err.kind != .None && err.stage == .After_Key {
+		vset_reply_parse_error(c, err)
+		return
+	}
+	if checked := vset_query_check(s, &req); checked.err != .None {
+		vset_reply_failure(c, checked)
+		return
+	}
+	if err.kind != .None {
+		vset_reply_parse_error(c, err)
+		return
+	}
+	search := vset_search_request(&req)
+	sc := vset_scratch_get()
+	if vset_search_wide(vt.card(s)) {
+		q, prepared := vt.search_prepare(s, &search, sc)
+		if prepared.err != .None {
+			vset_reply_failure(c, prepared)
+			return
+		}
+		if vset_vsim_submit(c, argv, s, nil, q, &search, req.with_scores, req.with_attribs, sc) {
+			return
+		}
+	}
+	clear(&vset_hits)
+	if failed := vt.search(s, &search, sc, &vset_hits); failed.err != .None {
+		clear(&vset_hits)
+		vset_reply_failure(c, failed)
+		return
+	}
+	vset_reply_hits(c, s, vset_hits[:], req.with_scores, req.with_attribs)
+	clear(&vset_hits)
+	vset_trim()
+}
+
+vsim_threaded_labelled :: proc(c: ^Conn, argv: [][]u8, req: ^va.Vsim_Request, err: va.Error) {
+	s, v, wrong, ok := vset_read_view(c, req.key)
+	if !ok && !wrong {
+		reply_array(c, 0)
+		return
+	}
+	if wrong {
+		reply_wrongtype(c)
+		return
+	}
+	if err.kind != .None && err.stage == .After_Key {
+		vset_reply_parse_error(c, err)
+		return
+	}
+	checked := vt.Failure{}
+	if req.query == .Element {
+		if !vt.view_contains(&v, req.element) {
+			checked = vt.failure(.Element_Not_Found)
+		}
+	} else {
+		checked = vset_query_check(s, req)
+	}
+	if checked.err != .None {
+		vset_reply_failure(c, checked)
+		return
+	}
+	if err.kind != .None {
+		vset_reply_parse_error(c, err)
+		return
+	}
+	search := vset_search_request(req)
+	sc := vset_scratch_get()
+	if vset_search_wide(vt.view_size(&v)) {
+		q, prepared := vt.view_search_prepare(&v, &search, sc)
+		if prepared.err != .None {
+			vset_reply_failure(c, prepared)
+			return
+		}
+		if vset_vsim_submit(c, argv, s, &v, q, &search, req.with_scores, req.with_attribs, sc) {
+			return
+		}
+	}
+	clear(&vset_hits)
+	if failed := vt.view_search(&v, &search, sc, &vset_hits); failed.err != .None {
+		clear(&vset_hits)
+		vset_reply_failure(c, failed)
+		return
+	}
+	vset_reply_named_hits(c, s, vset_hits[:], req.with_scores, req.with_attribs)
+	clear(&vset_hits)
+	vset_trim()
 }
 
 vset_names_cas :: proc "contextless" (argv: [][]u8) -> bool {
@@ -1379,6 +1502,42 @@ vset_add_request :: proc "contextless" (req: ^va.Vadd_Request) -> vt.Add_Request
 		attr     = req.attributes,
 		set_attr = req.set_attributes,
 	}
+}
+
+cmd_vadd_threaded :: proc(c: ^Conn, argv: [][]u8) {
+	if t := vset_commit_take(c); t != nil {
+		vadd_commit(c, argv, t)
+		return
+	}
+	if !vset_thread_ready(c) || !vset_names_cas(argv) {
+		cmd_vadd(c, argv)
+		return
+	}
+	req, err := va.parse_vadd(argv[1:], vset_heap())
+	defer va.vadd_request_destroy(&req)
+	if err.kind != .None || !req.cas {
+		cmd_vadd(c, argv)
+		return
+	}
+	original, found := vset_original_argv(argv)
+	s := vset_probe(req.key) if found else nil
+	if s == nil {
+		cmd_vadd(c, argv)
+		return
+	}
+	add := vset_add_request(&req)
+	label: lb.Id
+	owner: vt.Owner
+	if labels_on {
+		a := label_vt_access()
+		label = a.label
+		owner = a.owner
+	}
+	if !vset_search_wide(vset_cas_visible(s, label, owner)) || !vset_cas_submit(c, original, s, &add, label, owner, vset_scratch_get()) {
+		cmd_vadd(c, argv)
+		return
+	}
+	vset_propagate(c, argv, false)
 }
 
 vadd_commit :: proc(c: ^Conn, argv: [][]u8, t: ^Vset_Cas_Task) {

@@ -367,6 +367,55 @@ access_record_close :: proc(w: ^rdb.Writer) {
 }
 
 @(private = "file")
+access_owner_saved :: proc(e: ^Owner_Entry) -> bool {
+	return e.keyspace.parts > 0 || e.keyspace.quota_set
+}
+
+access_write_header :: proc(w: ^rdb.Writer, mode: Access_Mode) -> bool {
+	blob := make([dynamic]u8, context.temp_allocator)
+	if lb.encode(&label_scheme, &label_table, &blob) != .None {
+		access_save_refused = "the label scheme could not be encoded"
+		return false
+	}
+	access_save_owners = make([dynamic]^Owner_Entry, context.temp_allocator)
+	if mode.owners {
+		for e in owner_table.entries {
+			if e != nil && access_owner_saved(e) {
+				append(&access_save_owners, e)
+			}
+		}
+	}
+	quotas := make([dynamic]Access_Quota, context.temp_allocator)
+	for id, bytes in label_quotas {
+		if bytes > 0 {
+			append(&quotas, Access_Quota{u64(id), u64(bytes)})
+		}
+	}
+	slice.sort_by(quotas[:], proc(a, b: Access_Quota) -> bool {
+		return a.label < b.label
+	})
+	access_record_open(w, ACCESS_RECORD_HEADER)
+	access_put_uint(w, ACCESS_FORMAT_VERSION)
+	access_put_uint(w, access_mode_flags(mode))
+	access_put_text(w, blob[:])
+	access_put_uint(w, u64(len(quotas)))
+	for q in quotas {
+		access_put_uint(w, q.label)
+		access_put_uint(w, q.bytes)
+	}
+	access_put_uint(w, u64(len(access_save_owners)))
+	for e in access_save_owners {
+		access_put_text(w, transmute([]u8)e.text)
+		access_put_uint(w, u64(e.keyspace.quota) if e.keyspace.quota_set else 0)
+	}
+	seed, held := vset_seed_get()
+	access_put_uint(w, access_forget_at_fork)
+	access_put_uint(w, seed if held else 0)
+	access_record_close(w)
+	return !w.failed
+}
+
+@(private = "file")
 access_collect_parts :: proc(dbi: int, out: ^[dynamic]Access_Save_Part) -> (keys: int, expires: int) {
 	clear(out)
 	if dbi < len(label_dbs) {
@@ -670,6 +719,29 @@ access_read_header :: proc(r: ^rdb.Reader, h: ^Access_Header) -> string {
 	return ""
 }
 
+access_header_refusal :: proc(h: ^Access_Header, adopt: bool) -> string {
+	file := access_mode_of_flags(h.flags)
+	if !labels_on {
+		return ACCESS_LABELLED_FILE
+	}
+	server := access_server_mode()
+	if file != server {
+		return access_text("was written with ", access_mode_words(file), " and this server runs with ", access_mode_words(server), "; start the server with the label scheme and owner mode the file was written with")
+	}
+	if msg, _ := label_scheme_merge(&h.scheme, adopt); msg != "" {
+		return msg
+	}
+	if owners_on && label_scheme_reserved(&h.scheme) {
+		return "names a level OWNER or SHARED in its label scheme, which owner mode reserves"
+	}
+	return ""
+}
+
+access_load_begin :: proc() {
+	access_load_free()
+	access_ld.startup = access_load_startup
+}
+
 access_load_free :: proc() {
 	ld := &access_ld
 	access_header_destroy(&ld.header)
@@ -752,6 +824,198 @@ access_dead_find :: proc(owner: u64, name: []u8) -> ^Access_Dead {
 	return d
 }
 
+access_load_module :: proc(r: ^rdb.Reader) -> (msg: string, refusal: bool) {
+	if !labels_on {
+		return ACCESS_LABELLED_FILE, true
+	}
+	when_op, got_op := access_len(r)
+	when_value, got_value := access_len(r)
+	if !got_op || !got_value {
+		return "the file has a malformed labelled record", false
+	}
+	if when_op != rdb.MODULE_OPCODE_UINT || when_value != ACCESS_MODULE_WHEN {
+		return "the file has a labelled record with an unknown placement", false
+	}
+	kind, got_kind := access_get_uint(r)
+	if !got_kind {
+		return "the file has a malformed labelled record", false
+	}
+	ld := &access_ld
+	if kind == ACCESS_RECORD_HEADER {
+		if ld.active {
+			return "the file has a second labelled header", false
+		}
+		return access_load_header(r)
+	}
+	if !ld.active {
+		return "the file has a labelled record before its labelled header", false
+	}
+	switch kind {
+	case ACCESS_RECORD_PARTITION:
+		return access_load_partition(r), false
+	case ACCESS_RECORD_ORDER:
+		return access_load_order(r), false
+	}
+	return access_text("the file has a labelled record of unknown kind ", access_num(kind)), false
+}
+
+@(private = "file")
+access_load_header :: proc(r: ^rdb.Reader) -> (string, bool) {
+	ld := &access_ld
+	h := &ld.header
+	if msg := access_read_header(r, h); msg != "" {
+		return msg, false
+	}
+	if msg := access_header_refusal(h, true); msg != "" {
+		return msg, true
+	}
+	ld.mode = access_mode_of_flags(h.flags)
+	for i in 0 ..< lb.table_count(&h.table) {
+		l, _ := lb.table_label(&h.table, lb.Id(i))
+		id, interned := access_intern(l)
+		if !interned {
+			return "the file has a label table that does not fit the server's label table", false
+		}
+		append(&ld.labels, id)
+	}
+	append(&ld.owners, nil)
+	append(&ld.created, false)
+	for rec in h.owners {
+		existed := owner_lookup(rec.text) != nil
+		e, err := owner_intern(rec.text)
+		if err != .None {
+			return "the file has more owners than the server's owner table holds", false
+		}
+		append(&ld.owners, e)
+		append(&ld.created, !existed)
+	}
+	ld.active = true
+	return "", false
+}
+
+@(private = "file")
+access_load_owner_check :: proc(owner: u64) -> string {
+	ld := &access_ld
+	if owner != 0 && !ld.mode.owners {
+		return "the file has a labelled record that names an owner without owner mode"
+	}
+	if owner >= u64(len(ld.owners)) {
+		return access_text("the file has a labelled record that names owner ", access_num(owner), " beyond its owner table")
+	}
+	return ""
+}
+
+@(private = "file")
+access_load_partition :: proc(r: ^rdb.Reader) -> string {
+	ld := &access_ld
+	label, got_label := access_get_uint(r)
+	owner, got_owner := access_get_uint(r)
+	if !got_label || !got_owner || !access_get_end(r) {
+		return "the file has a malformed partition record"
+	}
+	if ld.db < 0 {
+		return "the file has a partition record outside any database"
+	}
+	if ld.ordered {
+		return "the file has a partition record after the copy order of its database"
+	}
+	if label >= u64(len(ld.labels)) {
+		return access_text("the file has a partition record for label ", access_num(label), " beyond its label table")
+	}
+	if msg := access_load_owner_check(owner); msg != "" {
+		return msg
+	}
+	key := Access_Load_Part{ld.db, label, owner}
+	if key in ld.parts {
+		return access_text("the file has two partition records for label ", access_num(label), " and owner ", access_num(owner), " of the file in one database")
+	}
+	ld.parts[key] = true
+	if owners_on {
+		owner_settle()
+	}
+	ld.in_part = true
+	ld.part_label = label
+	ld.part_owner = owner
+	ld.part = nil
+	return ""
+}
+
+@(private = "file")
+access_load_order :: proc(r: ^rdb.Reader) -> string {
+	ld := &access_ld
+	if ld.db < 0 {
+		return "the file has a copy order outside any database"
+	}
+	if ld.ordered {
+		return "the file has two copy orders for one database"
+	}
+	n, got_n := access_get_uint(r)
+	if !got_n {
+		return "the file has a malformed copy order"
+	}
+	if n > ld.db_keys / 2 {
+		return "the file has a copy order with more entries than its database has copies"
+	}
+	seen := make(map[u64]^Access_Names, context.temp_allocator)
+	marks := make([]u8, (len(ld.labels) + 7) / 8, context.temp_allocator)
+	for _ in 0 ..< n {
+		owner, got_owner := access_get_uint(r)
+		if !got_owner {
+			return "the file has a malformed copy order"
+		}
+		if msg := access_load_owner_check(owner); msg != "" {
+			return msg
+		}
+		name, got_name := access_get_text(r, 1)
+		if !got_name {
+			return "the file has a malformed copy order"
+		}
+		k, got_k := access_get_uint(r)
+		if !got_k {
+			return "the file has a malformed copy order"
+		}
+		if k < 2 || k > u64(len(ld.labels)) {
+			return access_text("the file has a copy order for key ", access_key_text(name), " that does not list two or more copies")
+		}
+		if access_name_has(&seen, owner, name) {
+			return access_text("the file has a copy order that lists key ", access_key_text(name), " twice")
+		}
+		owned := make([]u8, len(name))
+		copy(owned, name)
+		access_name_add(&seen, owner, owned)
+		labels := make([]u64, int(k))
+		append(&ld.orders, Access_Order{owner, owned, labels})
+		for j in 0 ..< int(k) {
+			label, got_label := access_get_uint(r)
+			if !got_label {
+				return "the file has a malformed copy order"
+			}
+			held := Access_Load_Part{ld.db, label, owner}
+			if label >= u64(len(ld.labels)) || held not_in ld.parts {
+				return access_text("the file has a copy order for key ", access_key_text(owned), " that names a partition the file does not hold")
+			}
+			if access_bit_has(marks, int(label)) {
+				return access_text("the file has a copy order for key ", access_key_text(owned), " that lists one copy twice")
+			}
+			access_bit_put(marks, int(label), true)
+			labels[j] = label
+		}
+		for x in labels {
+			access_bit_put(marks, int(x), false)
+		}
+	}
+	if !access_get_end(r) {
+		return "the file has a malformed copy order"
+	}
+	if owners_on {
+		owner_settle()
+	}
+	ld.ordered = true
+	ld.in_part = false
+	ld.part = nil
+	return ""
+}
+
 access_load_select :: proc(dbi: int) -> string {
 	ld := &access_ld
 	if msg := access_load_db_end(); msg != "" {
@@ -769,12 +1033,87 @@ access_load_in_part :: #force_inline proc "contextless" () -> bool {
 	return access_ld.in_part
 }
 
+@(private = "file")
+access_dead_has :: proc(owner: u64, key: []u8, label: u64) -> bool {
+	if len(access_ld.dead) == 0 {
+		return false
+	}
+	d := access_dead_find(owner, key)
+	if d == nil {
+		return false
+	}
+	for x in d.labels {
+		if x == label {
+			return true
+		}
+	}
+	return false
+}
+
+access_load_target :: proc(key: []u8) -> (target: ^Db, msg: string, duplicate: bool) {
+	ld := &access_ld
+	if access_dead_has(ld.part_owner, key, ld.part_label) {
+		return nil, "", true
+	}
+	ld.db_keys += 1
+	if ld.part != nil {
+		if ld.part_owner != 0 {
+			owner_touch(ld.part)
+		}
+		return ld.part, "", false
+	}
+	label := ld.labels[ld.part_label]
+	if ld.part_owner == 0 {
+		p, made := label_part_make(ld.db, label)
+		if !made {
+			return nil, "the file holds more label partitions than label-partitions-max allows", false
+		}
+		ld.part = p
+		return p, "", false
+	}
+	e := ld.owners[ld.part_owner]
+	p, made := owner_part_make(e, ld.db, label)
+	if !made {
+		return nil, "the file holds more owner partitions than owner-partitions-max allows", false
+	}
+	ld.part = owner_db(p)
+	owner_touch(ld.part)
+	return ld.part, "", false
+}
+
+access_load_vset :: proc(r: ^rdb.Reader, key: []u8, id: u64, keep: bool) -> (s: vt.Vset, good: bool) {
+	ld := &access_ld
+	owner := vt.SHARED
+	if ld.part_owner != 0 {
+		owner = vt.Owner(ld.owners[ld.part_owner].number)
+	}
+	label := ld.labels[ld.part_label]
+	if !keep {
+		return nil, vset_rdb_discard_part(r, &ld.vctx, id, ld.db, key, label, owner)
+	}
+	s, _ = vset_rdb_load_part(r, &ld.vctx, id, ld.db, key, label, owner)
+	if s == nil {
+		return nil, false
+	}
+	append(&ld.vsets, Access_Vset{s, owner})
+	return s, true
+}
+
 access_load_presence :: proc(part: ^Db, key: []u8, due: i64, s: vt.Vset) -> (e: ^Entry, created: bool) {
 	if e, created = db_upsert_timed_in(part, key, due); !created {
 		return
 	}
 	entry_object_attach(e, s, .Vectorset, .Raw, 0)
 	return
+}
+
+access_load_vsets_finish :: proc(r: ^rdb.Reader) -> bool {
+	return vset_rdb_load_finish(r, &access_ld.vctx)
+}
+
+access_load_seed :: proc() -> (seed: u64, found: bool) {
+	h := &access_ld.header
+	return h.seed, h.seed != 0
 }
 
 @(private = "file")
@@ -800,6 +1139,35 @@ access_load_vset_charges :: proc(dbi: int) {
 		}
 	}
 	clear(&ld.vsets)
+}
+
+access_load_dead :: proc(key: []u8) -> (duplicate: bool) {
+	ld := &access_ld
+	if ld.part != nil {
+		l := lookup_make(key)
+		if _, i := db_locate_slot(ld.part, &l); i >= 0 {
+			return true
+		}
+	}
+	if access_dead_has(ld.part_owner, key, ld.part_label) {
+		return true
+	}
+	d := access_dead_find(ld.part_owner, key)
+	if d == nil {
+		names, found := ld.dead[ld.part_owner]
+		if !found {
+			names = new(Access_Dead_Names)
+			ld.dead[ld.part_owner] = names
+		}
+		d = new(Access_Dead)
+		d.owner = ld.part_owner
+		d.name = make([]u8, len(key))
+		copy(d.name, key)
+		names^[string(d.name)] = d
+	}
+	append(&d.labels, ld.part_label)
+	ld.db_keys += 1
+	return false
 }
 
 @(private = "file")
@@ -985,6 +1353,45 @@ access_load_db_end :: proc() -> string {
 	ld.in_part = false
 	ld.part = nil
 	ld.ordered = false
+	return ""
+}
+
+access_load_finish :: proc() -> string {
+	ld := &access_ld
+	if !ld.active {
+		return ""
+	}
+	if msg := access_load_db_end(); msg != "" {
+		return msg
+	}
+	h := &ld.header
+	for q in h.quotas {
+		label_quotas[ld.labels[q.label]] = int(q.bytes)
+	}
+	for rec, k in h.owners {
+		e := ld.owners[k + 1]
+		e.keyspace.quota = i64(rec.quota)
+		e.keyspace.quota_set = rec.quota > 0
+	}
+	for k in 1 ..< len(ld.owners) {
+		e := ld.owners[k]
+		ks := &e.keyspace
+		if ld.created[k] && !ld.served && ks.parts == 0 && !ks.quota_set && ks.space == nil && ks.spaces == nil {
+			owner_drop(e.number)
+		}
+	}
+	if h.forget > access_forget_seq {
+		access_forget_seq = h.forget
+	}
+	if aof.loading {
+		access_forget_in_aof = h.forget
+	} else {
+		if ld.startup {
+			access_forget_in_snapshot = h.forget
+		}
+		access_snapshot_used = true
+	}
+	access_load_free()
 	return ""
 }
 

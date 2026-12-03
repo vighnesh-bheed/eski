@@ -152,7 +152,7 @@ memory_state_over :: #force_inline proc "contextless" () -> (over: bool, tofree:
 	if maxmemory_bytes == 0 {
 		return
 	}
-	reported := mem_used()
+	reported := mem_used() + evict_arriving + tx_queued_extra
 	if u64(reported) <= maxmemory_bytes {
 		return
 	}
@@ -167,12 +167,15 @@ memory_state_over_current :: #force_inline proc "contextless" (arriving := 0) ->
 	if maxmemory_bytes == 0 || u64(mem_used_current() + arriving + tx_queued_extra) <= maxmemory_bytes {
 		return false
 	}
-	return memory_state_over_exact()
+	return memory_state_over_exact(arriving)
 }
 
 @(cold)
-memory_state_over_exact :: #force_no_inline proc "contextless" () -> bool {
+memory_state_over_exact :: #force_no_inline proc "contextless" (arriving: int) -> bool {
+	saved := evict_arriving
+	evict_arriving = arriving
 	over, _ := memory_state_over()
+	evict_arriving = saved
 	return over
 }
 
@@ -247,6 +250,9 @@ evict_pick_pool :: proc() -> (db: ^Db, found: bool) {
 			total += keys
 			evict_pool_populate(d, volatile)
 		}
+		if owners_on {
+			total += evict_owner_draws(volatile, total)
+		}
 		if total == 0 {
 			return nil, false
 		}
@@ -272,6 +278,23 @@ evict_pick_pool :: proc() -> (db: ^Db, found: bool) {
 evict_pick_random :: proc() -> (db: ^Db, found: bool) {
 	n := len(db_parts)
 	volatile := evict_volatile()
+	if owners_on {
+		if d := evict_random_owner(volatile); d != nil {
+			key: []u8
+			ok: bool
+			if volatile {
+				ok = db_evict_sample(d, evict_samples[:1], true, .Ttl) == 1
+				key = evict_samples[0].key
+			} else {
+				_, key, ok = db_sample_key(d)
+			}
+			if ok {
+				clear(&evict_key)
+				append(&evict_key, ..key)
+				return d, true
+			}
+		}
+	}
 	for _ in 0 ..< n {
 		evict_next_db = (evict_next_db + 1) % n
 		d := db_parts[evict_next_db]
@@ -296,7 +319,29 @@ evict_pick_random :: proc() -> (db: ^Db, found: bool) {
 }
 
 @(private = "file")
+evict_random_owner :: proc(volatile: bool) -> ^Db {
+	weight := Owner_Weight.Expires if volatile else .Keys
+	if owner_sampler[weight].mass == 0 {
+		return nil
+	}
+	owned := owner_expires_total if volatile else owner_keys_total
+	shared := 0
+	for d in db_parts {
+		shared += d.expires if volatile else db_size_of(d)
+	}
+	if owned <= 0 || int(rng_next() % u64(owned + shared)) >= owned {
+		return nil
+	}
+	p := owner_sampler_pick(weight)
+	return owner_db(p) if p != nil else nil
+}
+
+@(private = "file")
 evict_delete :: proc(db: ^Db) -> int {
+	owned := db.role & DB_ROLE_OWNER != 0
+	if owned {
+		owner_touch(db)
+	}
 	before := mem_used()
 	saved := lazy_set(cfg.lazyfree_lazy_eviction)
 	del_start := latency_start()
@@ -309,6 +354,9 @@ evict_delete :: proc(db: ^Db) -> int {
 	notify_in(.Evicted, "evicted", evict_key[:], db)
 	if aof.feed {
 		aof_propagate_del(db, evict_key[:], cfg.lazyfree_lazy_eviction)
+	}
+	if owned && !label_active {
+		owner_settle()
 	}
 	return freed
 }
@@ -351,6 +399,8 @@ perform_evictions :: proc(arriving := 0) -> Evict_Result {
 @(cold)
 evict_over_limit :: #force_no_inline proc(arriving: int) -> Evict_Result {
 	keyspace_fence()
+	evict_arriving = arriving
+	defer evict_arriving = 0
 	over, tofree := memory_state_over()
 	if !over {
 		return evict_update_metrics(.Ok)

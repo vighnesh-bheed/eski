@@ -1,5 +1,6 @@
 package main
 
+import "base:runtime"
 import "core:sys/linux"
 import ht "hashtype"
 import lb "label"
@@ -162,6 +163,30 @@ label_order_insert :: proc(ld: ^Label_Db, p: ^Db) {
 	inject_at(&ld.order, at, p)
 }
 
+label_swap :: proc(a, b: int) {
+	if label_dbs == nil || a == b {
+		return
+	}
+	owner_swap(a, b)
+	label_dbs[a], label_dbs[b] = label_dbs[b], label_dbs[a]
+	for i in ([2]int{a, b}) {
+		ld := &label_dbs[i]
+		ld.by_id[0] = &dbs[i]
+		ld.sentinel.id = i
+		for p, k in ld.by_id {
+			if p != nil && k > 0 {
+				p.id = i
+			}
+		}
+		for &p in ld.order {
+			if p.label == lb.BOTTOM_ID {
+				p = &dbs[i]
+			}
+		}
+		dbs[i].label = lb.BOTTOM_ID
+	}
+}
+
 label_stream_of :: proc(id: lb.Id) -> ^Label_Stream {
 	if int(id) >= len(label_streams) {
 		resize(&label_streams, int(id) + 1)
@@ -313,6 +338,40 @@ label_spec :: proc(cmd: ^Command, argv: [][]u8) -> ^Cmd_Spec {
 	return memo.spec
 }
 
+label_command_partition :: #force_inline proc(dbi: int, user: bool) -> ^Db {
+	if user {
+		if p := #force_inline owner_space_part(#force_inline owner_space_of(access.owner_entry, dbi), access.id); p != nil {
+			return owner_db(p)
+		}
+	} else if p := label_part(dbi, access.id); p != nil {
+		return p
+	}
+	p := label_dbs[dbi].sentinel
+	p.label = access.id
+	p.owner = access.owner if user else ow.SHARED
+	return p
+}
+
+label_enter_get :: #force_inline proc(c: ^Conn) -> bool {
+	if c.db == nil || label_active || lua_active != nil || .Multi in c.txf || label_stream_owner != -1 || owner_stream_cur != nil || notify_active != {} || aof.feed {
+		return false
+	}
+	if access_counts_hits && .No_Touch not_in c.flags {
+		return false
+	}
+	if len(owner_touched) != 0 || owner_made.p != nil {
+		return false
+	}
+	p := label_command_partition(c.db.id, owner_user())
+	if p.expires != 0 || (p.role & DB_ROLE_OWNER != 0 && !owner_get_settled(p)) {
+		return false
+	}
+	db_cur = p
+	label_active = true
+	label_cmd_writes = false
+	return true
+}
+
 label_own_named :: proc(key: []u8) -> bool {
 	for name in label_own_names {
 		if bytes_eq(name, key) {
@@ -328,6 +387,23 @@ label_in_use_text :: proc(head: string, l: lb.Id, o := ow.SHARED) -> string {
 	access_format(&label_text, l)
 	scope_format(&label_text, ow.Scope{l, o})
 	return string(label_text[:])
+}
+
+label_live_in :: proc(p: ^Db, l: ^Lookup) -> bool {
+	if db_size_of(p) == 0 {
+		return false
+	}
+	t, i := db_locate_slot(p, l)
+	if i < 0 {
+		return false
+	}
+	if p.expires > 0 {
+		exp := slot_deadline(p, t, i)
+		if exp != 0 && exp <= expire_now() {
+			return false
+		}
+	}
+	return true
 }
 
 label_slot_live :: #force_inline proc "contextless" (p: ^Db, t: ^Table, i: int) -> bool {
@@ -346,6 +422,22 @@ label_copy_better :: proc "contextless" (a, b: Label_Copy) -> bool {
 	return a.seq < b.seq
 }
 
+label_scope_part :: proc(dbi: int, reader: lb.Id, o: ow.Owner) -> (own: ^Db, e: ^Owner_Entry) {
+	if owners_on && ow.is_user(o) {
+		e = owner_entry(o)
+		if op := owner_space_part(owner_space_of(e, dbi), reader); op != nil {
+			own = owner_db(op)
+		}
+		return
+	}
+	return label_part(dbi, reader), nil
+}
+
+label_scope_find :: proc(dbi: int) -> ^Db {
+	own, _ := label_scope_part(dbi, access.id, vset_scope_owner())
+	return own
+}
+
 label_entry_foreign :: #force_inline proc "contextless" (e: ^Entry) -> bool {
 	return labels_on && e.db != db_cur
 }
@@ -355,10 +447,134 @@ label_next_seq :: #force_inline proc "contextless" () -> u64 {
 	return label_copy_seq
 }
 
+label_note_created :: proc "contextless" (db: ^Db, key: []u8) {
+	context = runtime.default_context()
+	if db.role & LABEL_ROLE_SENTINEL != 0 {
+		store_fatal("a labelled write reached the empty partition")
+	}
+	if label_dbs == nil {
+		return
+	}
+	if db.role & DB_ROLE_OWNER != 0 {
+		owner_note_created(db, key)
+		return
+	}
+	if owners_on {
+		owner_shared_changed(db.id)
+	}
+	ld := &label_dbs[db.id]
+	if db.role & LABEL_ROLE_ORDERED == 0 {
+		label_order_insert(ld, db)
+	}
+	if len(ld.copies) > 0 {
+		if cp, ok := ld.copies[string(key)]; ok {
+			append(&cp.copies, Label_Copy{db.label, label_next_seq()})
+			return
+		}
+	}
+	if len(ld.order) < 2 {
+		return
+	}
+	l := lookup_make(key)
+	for q in ld.order {
+		if q == db || db_size_of(q) == 0 {
+			continue
+		}
+		_, i := db_locate_slot(q, &l)
+		if i >= 0 {
+			cp := new(Label_Copies)
+			cp.name = make([]u8, len(key))
+			copy(cp.name, key)
+			append(&cp.copies, Label_Copy{q.label, label_next_seq()})
+			append(&cp.copies, Label_Copy{db.label, label_next_seq()})
+			ld.copies[string(cp.name)] = cp
+			return
+		}
+	}
+}
+
+label_note_erased :: proc "contextless" (db: ^Db, key: []u8) {
+	if label_dbs == nil || db.role & LABEL_ROLE_SENTINEL != 0 {
+		return
+	}
+	if db.role & DB_ROLE_OWNER != 0 {
+		context = runtime.default_context()
+		owner_note_erased(db, key)
+		return
+	}
+	if owners_on {
+		owner_shared_changed(db.id)
+	}
+	ld := &label_dbs[db.id]
+	if len(ld.copies) == 0 {
+		return
+	}
+	context = runtime.default_context()
+	cp, ok := ld.copies[string(key)]
+	if !ok {
+		return
+	}
+	for c, k in cp.copies {
+		if c.label == db.label {
+			ordered_remove(&cp.copies, k)
+			break
+		}
+	}
+	if len(cp.copies) <= 1 {
+		delete_key(&ld.copies, string(cp.name))
+		label_copies_free(cp)
+	}
+}
+
+label_copies_find :: proc(db: ^Db, key: []u8) -> ^Label_Copies {
+	if label_dbs == nil || db == nil || db.role & LABEL_ROLE_SENTINEL != 0 {
+		return nil
+	}
+	if db.role & DB_ROLE_OWNER != 0 {
+		s := owner_part_of(db).space
+		if s == nil || s.copies == nil {
+			return nil
+		}
+		return s.copies[string(key)] or_else nil
+	}
+	return label_dbs[db.id].copies[string(key)] or_else nil
+}
+
 label_copies_free :: proc(cp: ^Label_Copies) {
 	delete(cp.copies)
 	delete(cp.name)
 	free(cp)
+}
+
+label_registry_purge :: proc(db: ^Db) {
+	if db.role & DB_ROLE_OWNER != 0 {
+		owner_registry_purge(db)
+		return
+	}
+	if owners_on {
+		owner_shared_changed(db.id)
+	}
+	ld := &label_dbs[db.id]
+	if len(ld.copies) == 0 {
+		return
+	}
+	gone := make([dynamic]string, context.temp_allocator)
+	for name, cp in ld.copies {
+		for c, k in cp.copies {
+			if c.label == db.label {
+				ordered_remove(&cp.copies, k)
+				break
+			}
+		}
+		if len(cp.copies) <= 1 {
+			append(&gone, name)
+		}
+	}
+	for name in gone {
+		cp := ld.copies[name]
+		delete_key(&ld.copies, name)
+		label_copies_free(cp)
+	}
 }
 
 vset_scope_owner :: #force_inline proc "contextless" () -> ow.Owner {
@@ -450,6 +666,24 @@ label_vset_none :: proc() -> Vset_Snap {
 	return Vset_Snap{owner = o, shared = !ow.is_user(o)}
 }
 
+label_vset_release :: proc "contextless" (db: ^Db, obj: rawptr) {
+	context = runtime.default_context()
+	s := vt.Vset(obj)
+	o := db.owner if db.role & DB_ROLE_OWNER != 0 else ow.SHARED
+	before := label_vset_snapshot(s, o)
+	if ow.is_user(o) {
+		vt.remove_scope(s, db.label, vt.Owner(o))
+	} else {
+		vt.remove_label(s, db.label)
+	}
+	if vt.card(s) == 0 {
+		label_vset_settle(db.id, before, nil)
+		vt.destroy(s)
+		return
+	}
+	label_vset_settle(db.id, before, s)
+}
+
 label_vset_alone :: proc(db: ^Db, s: vt.Vset) -> bool {
 	o := db.owner if db.role & DB_ROLE_OWNER != 0 else ow.SHARED
 	if ow.is_user(o) {
@@ -499,6 +733,14 @@ label_vset_detach_key :: proc(db: ^Db, key: []u8) {
 	vp := &t.slots[i].val
 	if kp.small.tag.val_form == FORM_OBJECT && vp.slab.info.type == .Vectorset {
 		label_vset_detach(db, vp)
+	}
+}
+
+label_vset_flush_one :: proc(db: ^Db, vp: ^Val_Handle) {
+	label_vset_detach(db, vp)
+	s := vt.Vset(rawptr(vp.ref.addr))
+	if label_vset_alone(db, s) {
+		db.heap_bytes += vt.memory_usage(s) - vt.charges_total(s)
 	}
 }
 

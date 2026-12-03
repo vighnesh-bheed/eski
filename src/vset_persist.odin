@@ -314,6 +314,57 @@ vset_payload_shape :: proc "contextless" (data: []u8) -> vt.Decode_Error {
 	return .None
 }
 
+vset_restore_refused :: proc(data: []u8) -> string {
+	if pst.loading || aof.loading {
+		return ""
+	}
+	if vset_payload_shape(data) != .None {
+		return ""
+	}
+	need := vt.payload_reserve(data)
+	if maxmemory_bytes != 0 && u64(need) > maxmemory_bytes {
+		return ERR_OOM
+	}
+	if owners_on && owner_user() && access.owner_entry != nil {
+		quota := owner_quota_of(access.owner_entry)
+		if quota > 0 && i64(need) > quota {
+			return ERR_OWNER_QUOTA_OOM
+		}
+	}
+	return ""
+}
+
+vset_payload_decode :: proc(data: []u8, id: u64) -> (s: vt.Vset, err: vt.Decode_Error) {
+	vset_restore_refusal = ""
+	version: u8
+	if version, err = vt.payload_version(data); err != .None {
+		return nil, err
+	}
+	if (id == VSET_RDB_MODULE_ID) != (version == vt.CODEC_VERSION) {
+		return nil, .Bad_Version
+	}
+	if refusal := vset_restore_refused(data); refusal != "" {
+		vset_restore_refusal = refusal
+		return nil, .Too_Large
+	}
+	if labels_on {
+		a := label_vt_access()
+		a.key = data
+		return vt.deserialize_at(data, &a, vset_scratch_get())
+	}
+	rebuild: bool
+	if s, rebuild, err = vt.decode_unbuilt(data, vset_scratch_get()); err != .None {
+		return nil, err
+	}
+	if rebuild {
+		if err = vt.build_graph(s, vset_plain_seed(data), vset_scratch_get()); err != .None {
+			vt.destroy(s)
+			return nil, err
+		}
+	}
+	return s, .None
+}
+
 vset_rdb_value :: proc(r: ^rdb.Reader) -> (data: []u8, good: bool) {
 	opcode := rdb.get_len(r)
 	if !rdb.ok(r) {

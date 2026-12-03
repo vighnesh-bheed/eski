@@ -350,6 +350,107 @@ label_preamble_apply :: proc() -> string {
 	return ""
 }
 
+label_scheme_merge :: proc(file: ^lb.Config, adopt: bool) -> (msg: string, adopted: bool) {
+	words := [Label_Name_Kind]string {
+		.Level       = "level",
+		.Compartment = "compartment",
+		.Trust       = "trust level",
+	}
+	lists: [Label_Name_Kind][dynamic]string
+	grows := false
+	for k in Label_Name_Kind {
+		lists[k] = make([dynamic]string, context.temp_allocator)
+		mine := label_kind_names(&label_scheme, k)
+		theirs := label_kind_names(file, k)
+		for i in 0 ..< min(len(mine), len(theirs)) {
+			a := lb.config_name(file, theirs[i])
+			b := lb.config_name(&label_scheme, mine[i])
+			if a != b {
+				text := make([dynamic]u8, context.temp_allocator)
+				sb_str(&text, "names ")
+				sb_str(&text, words[k])
+				sb_byte(&text, ' ')
+				sb_int(&text, i64(i + 1))
+				sb_byte(&text, ' ')
+				sb_str(&text, a)
+				sb_str(&text, " and the configured scheme names it ")
+				sb_str(&text, b)
+				sb_str(&text, "; configure the file's names, or start without the file")
+				return string(text[:]), false
+			}
+		}
+		for n in mine {
+			append(&lists[k], lb.config_name(&label_scheme, n))
+		}
+		if len(theirs) > len(mine) {
+			grows = true
+			for n in theirs[len(mine):] {
+				append(&lists[k], lb.config_name(file, n))
+			}
+		}
+	}
+	if !grows {
+		return "", false
+	}
+	views: [Label_Name_Kind][]string
+	for k in Label_Name_Kind {
+		views[k] = lists[k][:]
+	}
+	fresh: lb.Config
+	if e := label_build(views, &fresh); e != "" {
+		return concat_temp("has a label scheme this server cannot adopt: ", e), false
+	}
+	if owners_on && label_scheme_reserved(&fresh) {
+		lb.config_destroy(&fresh)
+		return "names a level OWNER or SHARED in its label scheme, which owner mode reserves", false
+	}
+	if !adopt {
+		lb.config_destroy(&fresh)
+		return "", false
+	}
+	before := make([dynamic]u8, context.temp_allocator)
+	after := make([dynamic]u8, context.temp_allocator)
+	for k in Label_Name_Kind {
+		if k != .Level {
+			sb_str(&before, "; ")
+			sb_str(&after, "; ")
+		}
+		label_get_kind(k, &before)
+		for n, i in views[k] {
+			if i > 0 {
+				sb_byte(&after, ',')
+			}
+			sb_str(&after, n)
+		}
+	}
+	kinds := [Label_Name_Kind]string {
+		.Level       = "levels",
+		.Compartment = "compartments",
+		.Trust       = "trust-levels",
+	}
+	for k in Label_Name_Kind {
+		if len(views[k]) == len(label_kind_names(&label_scheme, k)) {
+			continue
+		}
+		was := make([dynamic]u8, context.temp_allocator)
+		now := make([dynamic]u8, context.temp_allocator)
+		label_get_kind(k, &was)
+		for n, i in views[k] {
+			if i > 0 {
+				sb_byte(&now, ',')
+			}
+			sb_str(&now, n)
+		}
+		label_audit(nil, "scheme-adopt", "kind", kinds[k], "before", string(was[:]), "after", string(now[:]))
+	}
+	lb.config_destroy(&label_scheme)
+	label_scheme = fresh
+	label_scheme_labelled = lb.config_labelled(&label_scheme)
+	access_scheme_changed()
+	plog(LOG_WARNING, "The data file extends the configured label scheme, which now reads ", string(after[:]), " instead of ", string(before[:]), "; run CONFIG REWRITE to keep it")
+	return "", true
+}
+
 label_scheme_checkpoint :: proc() {
 	owners_checkpoint = owners_on
 	for k in Label_Name_Kind {

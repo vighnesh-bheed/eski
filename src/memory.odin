@@ -3,6 +3,7 @@ package main
 import "base:intrinsics"
 import "base:runtime"
 import lr "lua_runtime"
+import ow "owner"
 import ht "hashtype"
 import st "settype"
 import zt "zsettype"
@@ -217,11 +218,19 @@ mem_sample :: proc() {
 	mem_sample_ms = srv.now_ms
 }
 
-mem_cron :: proc() {
-	mem_note_peak()
-	if srv.now_ms - mem_sample_ms >= MEM_SAMPLE_MS {
+@(private = "file")
+mem_sample_refresh :: proc() {
+	if labels_on && !access.top {
+		return
+	}
+	age := srv.now_ms - mem_sample_ms
+	if age < 0 || age >= MEM_SAMPLE_MS {
 		mem_sample()
 	}
+}
+
+mem_cron :: proc() {
+	mem_note_peak()
 }
 
 mem_reset_peak :: proc() {
@@ -232,7 +241,24 @@ mem_db_overhead :: proc "contextless" (db: ^Db) -> int {
 	return db.t[0].size + db.t[1].size + db.next.size
 }
 
+mem_db_total_overhead :: proc "contextless" (db: ^Db) -> int {
+	if !labels_on {
+		return mem_db_overhead(db)
+	}
+	total := 0
+	for p in db_parts {
+		if p.id == db.id {
+			total += mem_db_overhead(p)
+		}
+	}
+	if db.id >= 0 && db.id < len(owner_dbs) {
+		total += owner_dbs[db.id].tables
+	}
+	return total
+}
+
 mem_overhead :: proc() -> (mh: Mem_Overhead) {
+	mem_sample_refresh()
 	used := mem_used()
 	mh.total = used
 	mh.startup = mem_startup
@@ -244,7 +270,7 @@ mem_overhead :: proc() -> (mh: Mem_Overhead) {
 	mh.frag_bytes = mem_sample_rss - i64(mem_sample_used)
 	mh.clients = conn_mem + tx_mem_total + client_metadata_total
 	mh.aof = mem_aof_buffer()
-	total := mem_startup + mh.clients + client_registry_memory() + mh.aof + mem_keyspace() + ht.maintenance_metadata() + st.maintenance_metadata() + zt.maintenance_metadata() + intrinsics.atomic_load_explicit(&storage_metadata_owned, .Relaxed) + compute_reserved + keyspace_memory_used() + lua_memory_used() + stat_error_memory() + diagnostics_memory_used()
+	total := mem_startup + mh.clients + client_registry_memory() + mh.aof + mem_keyspace() + ht.maintenance_metadata() + st.maintenance_metadata() + zt.maintenance_metadata() + intrinsics.atomic_load_explicit(&storage_metadata_owned, .Relaxed) + compute_reserved + keyspace_memory_used() + lua_memory_used() + stat_error_memory() + diagnostics_memory_used() + owner_struct_bytes + ow.table_bytes(&owner_table)
 	mh.lut = mem_keyspace()
 	for d in db_parts {
 		mh.keys += db_size_of(d)
@@ -471,7 +497,7 @@ memory_stats :: proc(c: ^Conn) {
 	mh := mem_overhead()
 	ndbs := 0
 	for &d in dbs {
-		if mem_db_overhead(&d) > 0 {
+		if mem_db_total_overhead(&d) > 0 {
 			ndbs += 1
 		}
 	}
@@ -488,7 +514,7 @@ memory_stats :: proc(c: ^Conn) {
 	library_host, _ := lua_library_memory()
 	reply_kv_int(c, "functions.caches", i64(library_host))
 	for &d in dbs {
-		if mem_db_overhead(&d) == 0 {
+		if mem_db_total_overhead(&d) == 0 {
 			continue
 		}
 		clear(&scratch)
@@ -496,7 +522,7 @@ memory_stats :: proc(c: ^Conn) {
 		sb_int(&scratch, i64(d.id))
 		reply_bulk(c, scratch[:])
 		reply_map(c, 2)
-		reply_kv_int(c, "overhead.hashtable.main", i64(mem_db_overhead(&d)))
+		reply_kv_int(c, "overhead.hashtable.main", i64(mem_db_total_overhead(&d)))
 		reply_kv_int(c, "overhead.hashtable.expires", 0)
 	}
 	reply_kv_int(c, "overhead.db.hashtable.lut", i64(mh.lut))

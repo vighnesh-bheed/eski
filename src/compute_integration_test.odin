@@ -45,6 +45,24 @@ lcs_compute_loading_and_exec_fallback :: proc(t: ^testing.T) {
 	c.ps -= {.Tracking}
 	testing.expect_value(t, compute_fallbacks, saved_fallbacks + 2)
 	testing.expect(t, c.compute == nil)
+	for state in 0 ..< 2 {
+		pst.loading = state == 0
+		aof.loading = state == 1
+		before := compute_fallbacks
+		testing.expect(t, lcs_try_compute(&c, args, a, b, cells, Lcs_Want{length = true}))
+		task := c.compute
+		testing.expect(t, task != nil && task.coordinated && task.slot == -1 && len(compute_ready) == 1 && compute_ready[0] == task)
+		testing.expect(t, compute_fallbacks == before + 1 && compute_reserved == 0 && compute_pending == 0)
+		if task != nil {
+			lcs := cast(^Lcs_Task)task
+			testing.expect(t, lcs.table[lcs.cells - 1] > 0)
+		}
+		c.compute = nil
+		compute_ready_run()
+		testing.expect(t, len(compute_ready) == 0 && compute_coordinated == 0 && compute_coordinated_bytes == 0)
+	}
+	pst.loading = false
+	aof.loading = false
 }
 
 @(test)

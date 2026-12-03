@@ -84,6 +84,13 @@ owner_drop :: proc(o: ow.Owner) -> bool {
 	return ow.table_drop(&owner_table, o)
 }
 
+owner_count :: proc() -> int {
+	if !owner_table_ready {
+		return 0
+	}
+	return ow.table_count(&owner_table)
+}
+
 owner_reply_text :: proc(c: ^Conn, o: ow.Owner) {
 	if text, known := owner_text(o); known {
 		reply_bulk_str(c, text)
@@ -105,6 +112,65 @@ owner_reply_pin :: proc(c: ^Conn, o: ow.Owner) {
 		sb_str(&b, text)
 		reply_bulk(c, b[:])
 	}
+}
+
+owners_enabled :: proc() {
+	for c in srv.conns {
+		if c == nil || !access_holds_push(c) {
+			continue
+		}
+		a := access_conn(c)
+		if !a.owner_pinned {
+			a.owner_pinned = true
+			a.pin_owner = ow.SHARED
+		}
+	}
+}
+
+@(private = "file")
+owner_holds :: proc(c: ^Conn, o: ow.Owner) -> bool {
+	a := c.label
+	if a == nil {
+		return false
+	}
+	if a.owner_pinned && a.pin_owner == o {
+		return true
+	}
+	if (.Multi in c.txf || c.blocked != .None) && a.owner == o {
+		return true
+	}
+	if compute_owner_pending(c, o) {
+		return true
+	}
+	if a.watching && a.watched_owner == o {
+		return true
+	}
+	if c.tx != nil {
+		for w in c.tx.watched {
+			if w.owner == o {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file")
+owners_close :: proc(self: ^Conn, o: ow.Owner) -> int {
+	n := 0
+	for c in srv.conns {
+		if c == nil || !owner_holds(c, o) {
+			continue
+		}
+		n += 1
+		c.close_after = true
+		compute_conn_closed(c)
+		block_conn_closed(c)
+		if c != self && !acl_is_doomed(c) {
+			append(&acl_doomed, c)
+		}
+	}
+	return n
 }
 
 @(private = "file")

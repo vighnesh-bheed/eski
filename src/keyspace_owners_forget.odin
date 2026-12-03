@@ -4,6 +4,16 @@ import "base:intrinsics"
 import ow "owner"
 import vt "vsettype"
 
+owner_live_keys :: proc(e: ^Owner_Entry) -> int {
+	keys := e.keyspace.keys
+	for t in owner_touched {
+		if t.p.space.entry == e {
+			keys += db_size_of(owner_db(t.p)) - t.keys
+		}
+	}
+	return keys
+}
+
 owner_presences :: proc(d: ^Db, out: ^[dynamic]vt.Vset) {
 	if d.heap_objs == 0 {
 		return
@@ -34,6 +44,20 @@ owner_presences :: proc(d: ^Db, out: ^[dynamic]vt.Vset) {
 			}
 		}
 	}
+}
+
+owner_elements :: proc(e: ^Owner_Entry) -> int {
+	parts := make([dynamic]^Owner_Part, context.temp_allocator)
+	owner_parts_of(e, &parts)
+	sets := make([dynamic]vt.Vset, context.temp_allocator)
+	for q in parts {
+		owner_presences(owner_db(q), &sets)
+	}
+	n := 0
+	for s in sets {
+		n += vt.owner_card(s, vt.Owner(e.number))
+	}
+	return n
 }
 
 @(private = "file")
