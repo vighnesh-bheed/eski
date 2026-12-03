@@ -86,6 +86,20 @@ Search_Sort_Value :: struct {
 	text:    string,
 }
 
+cmd_ft_search :: proc(c: ^Conn, argv: [][]u8) {
+	reader := search_scope()
+	index := search_query_index(c, string(argv[1]), reader)
+	if index == nil {
+		return
+	}
+	request, error := search_request_parse(argv[3:], on_json = index.spec.on_json)
+	if error != "" {
+		reply_error(c, error)
+		return
+	}
+	search_run(c, index, reader, string(argv[2]), &request)
+}
+
 search_note_dialect :: proc "contextless" (index: ^Search_Index, dialect: int) {
 	if dialect >= 1 && dialect <= 4 {
 		index.dialects += {dialect}
@@ -161,6 +175,123 @@ search_query_view_close :: proc(q: ^Search_Query_View) {
 	if q.empty.allocator.procedure != nil {
 		fi.destroy(&q.empty)
 	}
+}
+
+@(private = "file")
+search_run :: proc(c: ^Conn, index: ^Search_Index, reader: ow.Scope, query: string, request: ^Search_Request) {
+	if request.json_expand {
+		if reason := search_expand_error(c, request.query_options.dialect, index.spec.on_json); reason != "" {
+			reply_error(c, reason)
+			return
+		}
+	}
+	a := context.temp_allocator
+	view: Search_Query_View
+	defer search_query_view_close(&view)
+	if !search_query_view_open(&view, index, reader, request.timeout_ms, request.in_keys) {
+		reply_error(c, SEARCH_OUT_OF_MEMORY)
+		return
+	}
+	if request.has_in_keys && view.state.keys == nil {
+		view.state.keys = make(map[string]bool, 1, a)
+	}
+	when !SEARCH_LIVENESS_AUDIT {
+		if view.state.judged && view.state.keys == nil && !labels_on {
+			view.view.accept = nil
+		}
+	}
+	indexes := view.view.indexes
+	parsed, parse_error := fi.parse(indexes[0], query, request.query_options)
+	defer fq.parsed_destroy(parsed)
+	if parse_error.code != .None {
+		reply_error(c, fq.error_reply(parse_error, a))
+		return
+	}
+	search_note_dialect(index, request.query_options.dialect)
+	search_apply_legacy_filters(&parsed.query, indexes[0], request.filters[:])
+	if len(request.in_fields) > 0 {
+		search_limit_text_fields(parsed, indexes[0], request.in_fields)
+	}
+	knn := search_knn(parsed)
+	if knn != nil && knn.score_alias == "" {
+		knn.score_alias = fmt.tprintf("__%s_score", index.spec.definition.fields[knn.field].name)
+	}
+	if len(view.snapshots) == 0 {
+		if error := search_validate_empty_vectors(parsed, indexes[0]); error.code != .None {
+			reply_error(c, fq.error_reply(error, a))
+			return
+		}
+	}
+	if error := search_snippet_validate(index, request); error != "" {
+		reply_error(c, error)
+		return
+	}
+	sort, sort_error := search_sort_spec(index, request, parsed, knn != nil)
+	if sort_error != "" {
+		reply_error(c, sort_error)
+		return
+	}
+	capped := request.query_options.dialect == 4 && !request.with_count
+	unsorted := capped && knn == nil && !request.has_sort && !search_query_has_text(&parsed.query, parsed.query.root)
+	if unsorted {
+		sort.kind = .Id
+	}
+	options := request.execute_options
+	options.unscored_wildcard = request.has_in_keys
+	window := search_window(request.offset, request.count)
+	if search_ranked_window(&sort, knn != nil, options.scorer_kind) || (knn == nil && window == 0 && !search_order_whole()) {
+		options.limit = window
+	}
+	pick := Search_Pick{sort = &sort, keep = max(int) if search_order_whole() else window, now = view.state.now, source = search_sort_source(&sort)}
+	picking := knn == nil && !(sort.kind == .Score && fi.scorer_needs(options.scorer_kind, .Normalised))
+	scored := options
+	search_plain_options(&options, &view, index, parsed, request, &sort, knn != nil, window)
+	rows, total, truncated, good := search_collect(c, &view, parsed, options, knn, sort.kind == .Id && knn == nil, &pick if picking else nil)
+	if good && view.state.refused {
+		view.state.refused = false
+		pick.source.numbers = nil
+		search_plain_note(.Redone)
+		rows, total, truncated, good = search_collect(c, &view, parsed, scored, knn, sort.kind == .Id && knn == nil, &pick if picking else nil)
+	}
+	if !good {
+		return
+	}
+	ordered := rows[:]
+	if knn != nil {
+		nearest := Search_Sort{kind = .Distance, scoped = labels_on}
+		for &row in ordered {
+			row.sort = {true, row.nearest, ""}
+		}
+		total = int(min(knn.k, u64(len(ordered))))
+		search_rows_first(ordered, total, &nearest, false)
+		ordered = ordered[:total]
+	}
+	if !picking {
+		for &row in ordered {
+			row.sort = search_row_sort_value(&row, sort, view.state.now, &pick.source)
+		}
+		search_rows_first(ordered, min(window, len(ordered)), &sort)
+	}
+	begin := min(request.offset, len(ordered))
+	end := begin + min(request.count, len(ordered) - begin)
+	if view.state.placed {
+		begin, end = 0, len(ordered)
+	}
+	if search_deadline_reached(&view.state) {
+		search_execution_error(c, .Timeout, {})
+		return
+	}
+	if capped {
+		total = min(total, request.count)
+		if unsorted && c.resp < RESP3 && search_reads_no_documents(index, request) {
+			total = min(total, 1)
+		}
+	}
+	if index.uses < max(i64) {
+		index.uses += 1
+	}
+	search_profile_note(c, &parsed.query, end - begin, total, truncated, knn != nil, !request.no_content)
+	search_reply_rows(c, index, request, ordered[begin:end], total, sort, view.state.now, truncated)
 }
 
 search_ranked_window :: proc(sort: ^Search_Sort, knn: bool, scorer: fi.Scorer_Kind) -> bool {

@@ -28,6 +28,12 @@ vset_seed_held: bool
 vset_seed_drawn: proc(seed: u64)
 vset_restore_refusal: string
 
+@(init)
+vset_persist_init :: proc "contextless" () {
+	vt.seed_hook = vset_partition_seed
+	vset_seed_drawn = aof_seed_drawn
+}
+
 vset_seed_get :: proc "contextless" () -> (seed: u64, held: bool) {
 	return vset_seed, vset_seed_held
 }

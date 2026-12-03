@@ -1,5 +1,6 @@
 package main
 
+import "base:runtime"
 import "core:strings"
 import fq "ftquery"
 
@@ -69,6 +70,75 @@ search_profile_node :: proc(q: ^fq.Query, id: fq.Node_Id, count: int, limited: b
 		}
 	}
 	return out
+}
+
+cmd_ft_profile :: proc(c: ^Conn, argv: [][]u8) {
+	search := eq_nocase(argv[2], "search")
+	aggregate := eq_nocase(argv[2], "aggregate")
+	hybrid := eq_nocase(argv[2], "hybrid")
+	if !search && !aggregate && !hybrid {
+		reply_error(c, "No `SEARCH`, `AGGREGATE`, or `HYBRID` provided")
+		return
+	}
+	at := 3
+	limited := eq_nocase(argv[at], "limited")
+	if limited {
+		at += 1
+	}
+	if at >= len(argv) || !eq_nocase(argv[at], "query") {
+		reply_error(c, "The QUERY keyword is expected")
+		return
+	}
+	at += 1
+	if at >= len(argv) {
+		reply_error(c, "ERR wrong number of arguments for 'FT.PROFILE' command")
+		return
+	}
+	if search_query_index(c, string(argv[1]), search_scope()) == nil {
+		return
+	}
+	profile := Search_Profile{iterator = {kind = "EMPTY"}, limited = limited}
+	fake := Conn{fd = -1, db = c.db, user = c.user, resp = c.resp, search_profile = &profile}
+	defer runtime.heap_free(fake.wbuf)
+	args := make([dynamic][]u8, context.temp_allocator)
+	command := "FT.SEARCH" if search else ("FT.AGGREGATE" if aggregate else "FT.HYBRID")
+	append(&args, transmute([]u8)command, argv[1])
+	append(&args, ..argv[at:])
+	started := mono_posix_ns()
+	if search {
+		cmd_ft_search(&fake, args[:])
+	} else if aggregate {
+		cmd_ft_aggregate(&fake, args[:])
+	} else if len(args) < 7 {
+		reply_error(&fake, "SEARCH_SYNTAX Invalid subqueries count: expected an unsigned integer")
+	} else {
+		cmd_ft_hybrid(&fake, args[:])
+	}
+	if fake.wlen == 0 {
+		reply_error(c, "ERR profile reply unavailable")
+		return
+	}
+	payload := fake.wbuf[:fake.wlen]
+	if payload[0] == '-' || hybrid {
+		reply_raw(c, payload)
+		return
+	}
+	if c.resp >= RESP3 {
+		reply_map(c, 2)
+		reply_simple(c, "Results")
+	} else {
+		reply_array(c, 2)
+	}
+	reply_raw(c, payload)
+	if c.resp >= RESP3 {
+		reply_simple(c, "Profile")
+	}
+	reply_map(c, 2)
+	reply_simple(c, "Shards")
+	reply_array(c, 1)
+	search_profile_shard(c, &profile, search, search_profile_elapsed(started))
+	reply_simple(c, "Coordinator")
+	reply_map(c, 0)
 }
 
 search_profile_hybrid :: proc(c: ^Conn, p: ^Search_Profile, elapsed: f64, ordered: bool, merger: string) {

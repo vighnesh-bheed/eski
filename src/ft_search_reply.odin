@@ -139,6 +139,90 @@ search_row_distance :: proc(row: ^Search_Row, name: string) -> (f64, bool) {
 	return 0, false
 }
 
+search_reply_rows :: proc(c: ^Conn, index: ^Search_Index, request: ^Search_Request, rows: []Search_Row, total: int, sort: Search_Sort, now: u64, truncated: bool) {
+	n := int(request.with_scores) + int(request.with_sort_keys) + int(!request.no_content) + int(request.with_payloads)
+	matched: ^Search_Page_View
+	defer if matched != nil {
+		search_query_view_close(&matched.view)
+	}
+	if request.snippet.deferred && !request.no_content && len(rows) != 0 {
+		matched = new(Search_Page_View, context.temp_allocator)
+		if matched == nil {
+			reply_error(c, SEARCH_OUT_OF_MEMORY)
+			return
+		}
+		search_snippet_deadline(request)
+		if !search_snippet_matches(c, matched, index, request, rows) {
+			return
+		}
+	}
+	if c.resp >= RESP3 {
+		reply_map(c, 5)
+		reply_simple(c, "attributes")
+		reply_array(c, 0)
+		reply_simple(c, "format")
+		reply_simple(c, "EXPAND" if request.json_expand else "STRING")
+		reply_simple(c, "results")
+		reply_array(c, len(rows))
+	} else {
+		reply_array(c, 1 + len(rows) * (1 + n))
+		reply_int(c, i64(total))
+	}
+	sources: []FT_Load_Source
+	if index.spec.on_json && !request.no_content && len(rows) != 0 {
+		sources = make([]FT_Load_Source, len(request.return_fields) + 1, context.temp_allocator)
+		sources[len(request.return_fields)] = {json = search_json_source("$"), wanted = true}
+		for field, i in request.return_fields {
+			source, requested := search_json_return_source(index, field.identifier)
+			sources[i] = {json = search_json_source(source), wanted = requested}
+		}
+	}
+	ahead := !index.spec.on_json && (!request.no_content || request.with_payloads) && ft_documents_ahead()
+	for &row, at in rows {
+		if ahead {
+			search_document_ahead(rows, at)
+		}
+		if c.resp >= RESP3 {
+			reply_map(c, 2 + n)
+			reply_simple(c, "id")
+		}
+		reply_bulk_str(c, row.key)
+		if request.with_scores {
+			if c.resp >= RESP3 { reply_simple(c, "score") }
+			search_reply_score(c, row.score, &row.explanation, request.execute_options.explain_scores)
+		}
+		if request.with_payloads {
+			if c.resp >= RESP3 { reply_simple(c, "payload") }
+			if payload, found := search_row_payload(&row, index.spec.definition.payload_field, now, index.spec.on_json); found {
+				reply_bulk_str(c, payload)
+			} else {
+				reply_null(c)
+			}
+		}
+		if request.with_sort_keys {
+			if c.resp >= RESP3 { reply_simple(c, "sortkey") }
+			search_reply_sort_key(c, &row, sort.kind)
+		}
+		if !request.no_content {
+			if c.resp >= RESP3 { reply_simple(c, "extra_attributes") }
+			search_reply_fields(c, index, request, &row, sort, now, sources)
+		}
+		if c.resp >= RESP3 {
+			reply_simple(c, "values")
+			reply_array(c, 0)
+		}
+	}
+	if c.resp >= RESP3 {
+		reply_simple(c, "total_results")
+		reply_int(c, i64(total))
+		reply_simple(c, "warning")
+		reply_array(c, int(truncated))
+		if truncated {
+			reply_simple(c, "Max prefix expansions limit was reached")
+		}
+	}
+}
+
 @(private = "file")
 search_reply_sort_key :: proc(c: ^Conn, row: ^Search_Row, sort: Search_Sort_Kind) {
 	if !row.sort.present || sort == .Id || sort == .Score {

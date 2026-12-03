@@ -2,6 +2,7 @@ package main
 
 import "base:intrinsics"
 import fi "ftindex"
+import ht "hashtype"
 import "numindex"
 
 FT_NUMBER_COLUMN_SHARE :: 32
@@ -202,4 +203,38 @@ ft_pipeline_cells :: proc(pipeline: ^FT_Pipeline, extra: int) -> int {
 
 ft_documents_ahead :: proc "contextless" () -> bool {
 	return !labels_on && !search_order_whole() && len(dbs) != 0
+}
+
+ft_document_ahead :: #force_inline proc(rows: []FT_Row, at: int) {
+	db := &dbs[0]
+	if far := at + 3 * FT_READ_AHEAD; far < len(rows) && !rows[far].doc.resolved {
+		hash := hash_bytes(transmute([]u8)rows[far].doc.key)
+		table_prefetch_home(&db.t[0], hash, false)
+		if db.rehash_idx >= 0 {
+			table_prefetch_home(&db.t[1], hash, false)
+		}
+	}
+	if mid := at + 2 * FT_READ_AHEAD; mid < len(rows) {
+		intrinsics.prefetch_read_data(search_row_document(&rows[mid].doc, false), 3)
+	}
+	if near := at + FT_READ_AHEAD; near < len(rows) {
+		ht.prefetch_fields(ht.Hash(rows[near].doc.document))
+	}
+}
+
+search_document_ahead :: #force_inline proc(rows: []Search_Row, at: int) {
+	db := &dbs[0]
+	if far := at + 3 * FT_READ_AHEAD; far < len(rows) && !rows[far].resolved {
+		hash := hash_bytes(transmute([]u8)rows[far].key)
+		table_prefetch_home(&db.t[0], hash, false)
+		if db.rehash_idx >= 0 {
+			table_prefetch_home(&db.t[1], hash, false)
+		}
+	}
+	if mid := at + 2 * FT_READ_AHEAD; mid < len(rows) {
+		intrinsics.prefetch_read_data(search_row_document(&rows[mid], false), 3)
+	}
+	if near := at + FT_READ_AHEAD; near < len(rows) {
+		ht.prefetch_fields(ht.Hash(rows[near].document))
+	}
 }

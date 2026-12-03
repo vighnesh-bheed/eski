@@ -1512,3 +1512,181 @@ the lack of copyright legally problematic, you have too many
 lawyers.
 
 As usual, this software is provided "as is", without any warranty.
+
+## Unicode Character Database
+
+third_party/unicode/ucd-17.0.0 holds unmodified copies of UnicodeData.txt and SpecialCasing.txt of the Unicode Character Database, version 17.0.0, from https://www.unicode.org/Public/17.0.0/ucd/ , with the licence below as license.txt. src/text/lower_table.odin is generated from those two files by tools/gen_lower_table.py, and proofs/text/verify.py compares the table and its Lean model with them. The data files are published by Unicode, Inc. under the Unicode License v3:
+
+UNICODE LICENSE V3
+
+COPYRIGHT AND PERMISSION NOTICE
+
+Copyright © 1991-2026 Unicode, Inc.
+
+NOTICE TO USER: Carefully read the following legal agreement. BY
+DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
+SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE
+TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT
+DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of data files and any associated documentation (the "Data Files") or
+software and any associated documentation (the "Software") to deal in the
+Data Files or Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, and/or sell
+copies of the Data Files or Software, and to permit persons to whom the
+Data Files or Software are furnished to do so, provided that either (a)
+this copyright and permission notice appear with all copies of the Data
+Files or Software, or (b) this copyright and permission notice appear in
+associated Documentation.
+
+THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
+THIRD PARTY RIGHTS.
+
+IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE
+BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,
+OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA
+FILES OR SOFTWARE.
+
+Except as contained in this notice, the name of a copyright holder shall
+not be used in advertising or otherwise to promote the sale, use or other
+dealings in these Data Files or Software without prior written
+authorization of the copyright holder.
+
+## Snowball English test vocabulary
+
+src/stem_english/testdata/voc.txt and src/stem_english/testdata/output.txt are unmodified copies of english/voc.txt and english/output.txt, the test vocabulary of 42,603 words of the Snowball English stemmer and the stems it expects, from the snowball-data repository of the Snowball project, https://github.com/snowballstem/snowball-data , at commit 4412ee8084eb986d03e9bbd5fc56557ca0d54403 of 4 October 2023. src/stem_english/testdata/COPYING is that repository's COPYING file at the same commit, unmodified; the english directory has no COPYING file of its own. src/stem_english/testdata/reference.txt holds 5,089 lines of a word and its stem: 5,011 of the words are taken from the same voc.txt, 37 from the revision of that file at commit ca1919d397e11f83ea08de2dbb4126679f592ca5 of 28 October 2025 in the same repository, whose COPYING is unchanged, and 41 were written for Eski, and every stem is the reply of the reference server, recorded by black box comparison. src/stem_english/vocabulary_test.odin and src/stem_english/bench_test.odin load the files into the package's tests, and proofs/text/verify.py reads voc.txt and output.txt; no build of the server contains them. The stemmer in src/stem_english/stem.odin is Eski code written from the published description of the Snowball English (Porter2) stemming algorithm and contains no Snowball code. The files are used under the terms of COPYING, reproduced below.
+
+Except where noted otherwise by a COPYING file in the subdirectory, the files
+in this distribution are licensed as follows:
+
+Copyright (c) 2001, Dr Martin Porter
+Copyright (c) 2004,2005, Richard Boulton
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+  1. Redistributions of source code must retain the above copyright notice,
+     this list of conditions and the following disclaimer.
+  2. Redistributions in binary form must reproduce the above copyright notice,
+     this list of conditions and the following disclaimer in the documentation
+     and/or other materials provided with the distribution.
+  3. Neither the name of the Snowball project nor the names of its contributors
+     may be used to endorse or promote products derived from this software
+     without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+## Odin Ed25519 implementation
+
+src/cmd_label.odin verifies the Ed25519 signatures of label tokens with the core:crypto/ed25519 package of the Odin release named in the Odin runtime and standard library section above, so that package is present in every build; proofs/label/arrival_bridge.odin uses it as well. It reaches core:crypto/_edwards25519, core:crypto/sha2 and core:crypto/_subtle, and the field arithmetic of core:crypto/_fiat/field_curve25519/field51.odin and core:crypto/_fiat/field_scalar25519/field64.odin. Those two files state that they are derived primarily from the machine generated Go output of the fiat-crypto project, https://github.com/mit-plv/fiat-crypto , which offers three licences, of which the Odin port chose the BSD 1-Clause License; both carry the first notice below. core:crypto/_subtle/subtle.odin, the constant-time helpers that the group and scalar code calls and that core:crypto itself also imports, carries the second notice. The other files of those packages are under the Odin licence reproduced above.
+
+The BSD 1-Clause License (BSD-1-Clause)
+
+Copyright (c) 2015-2020 the fiat-crypto authors (see the AUTHORS file)
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+    1. Redistributions of source code must retain the above copyright
+       notice, this list of conditions and the following disclaimer.
+
+THIS SOFTWARE IS PROVIDED BY the fiat-crypto authors "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
+THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL Berkeley Software Design,
+Inc. BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Copyright (c) 2016 Thomas Pornin <pornin@bolet.org>
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+  1. Redistributions of source code must retain the above copyright
+     notice, this list of conditions and the following disclaimer.
+
+THIS SOFTWARE IS PROVIDED BY THE AUTHORS “AS IS” AND ANY EXPRESS OR
+IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR ANY
+DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE
+GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
+WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
+THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+## Odin SipHash implementation
+
+src/vset_persist.odin derives the creation seed of a vector set or of one of its partitions from the dataset seed and the set's identity with SipHash-2-4, through the core:crypto/siphash package of the Odin release named in the Odin runtime and standard library section above, so that package is present in every build. Its one file, core:crypto/siphash/siphash.odin, states "Copyright 2022 zhibog" and "Made available under Odin's license", which is the Odin licence reproduced above; it names the SipHash repository of Jean-Philippe Aumasson, https://github.com/veorq/SipHash , and the paper by Jean-Philippe Aumasson and Daniel J. Bernstein, https://www.aumasson.jp/siphash/siphash.pdf , as the description of the algorithm. The package imports core:crypto, core:encoding/endian and core:math/bits, which are under the Odin licence; core:crypto imports core:crypto/_subtle, whose notice is reproduced in the Odin Ed25519 implementation section above.
+
+## Odin AES-GCM, HKDF and HMAC implementation
+
+src/seal/seal.odin seals and opens the data files written under an encryption key with AES-256-GCM, through the core:crypto/aes package, and derives the key id and the key of each file with HKDF-SHA256, through core:crypto/hkdf and core:crypto/hash, of the Odin release named in the Odin runtime and standard library section above, so those packages are present in every build. core:crypto/aes reaches core:crypto/_aes, core:crypto/_aes/ct64 and core:crypto/_aes/hw. The files ct64.odin, ct64_enc.odin, ct64_dec.odin, ct64_keysched.odin and ghash.odin of core:crypto/_aes/ct64, the bitsliced implementation for processors without AES instructions, carry the notice "Copyright (c) 2016 Thomas Pornin" that is reproduced as the second notice of the Odin Ed25519 implementation section above; ct64.odin states that the implementation is derived from the BearSSL ct64 code and distributed under a 1-clause BSD license with permission from the original author. The files ghash_intel.odin and keysched_hw.odin of core:crypto/_aes/hw, the implementation for processors with AES instructions, carry the same terms with the year 2017, reproduced below. core:crypto/hkdf reaches core:crypto/hmac, and both reach core:crypto/hash, whose list of algorithms imports core:crypto/sha2, core:crypto/sha3, core:crypto/sm3, core:crypto/blake2b, core:crypto/blake2s, core:crypto/legacy/keccak, core:crypto/legacy/md5 and core:crypto/legacy/sha1, with core:crypto/_sha3 and core:crypto/_blake2 behind them; Eski calls SHA-256 only. core:crypto/hash/hash.odin and the files of core:crypto/sha3, core:crypto/_sha3, core:crypto/sm3, core:crypto/blake2s, core:crypto/legacy/keccak and core:crypto/legacy/md5 state "Copyright 2021 zhibog" and "Made available under Odin's license", which is the Odin licence reproduced above; the other files of the packages named here are under the Odin licence as well. src/seal/seal_test.odin holds published known-answer values as test data: test cases 13 to 16 of David A. McGrew and John Viega, "The Galois/Counter Mode of Operation (GCM)", and test case 1 of RFC 5869.
+
+Copyright (c) 2017 Thomas Pornin <pornin@bolet.org>
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+  1. Redistributions of source code must retain the above copyright
+     notice, this list of conditions and the following disclaimer.
+
+THIS SOFTWARE IS PROVIDED BY THE AUTHORS “AS IS” AND ANY EXPRESS OR
+IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR ANY
+DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE
+GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
+WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
+THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+## SplitMix64 and xoshiro256** generators
+
+Several Eski procedures draw pseudorandom numbers or mix hash values with the SplitMix64 generator of Guy L. Steele Jr., Doug Lea and Christine H. Flood, "Fast Splittable Pseudorandom Number Generators", OOPSLA 2014, in the form of Sebastiano Vigna's reference program, https://prng.di.unimi.it/splitmix.c : a state advanced by 0x9E3779B97F4A7C15 and an output function with the multipliers 0xBF58476D1CE4E5B9 and 0x94D049BB133111EB and the shifts 30, 27 and 31. In the vector set, label and owner code these are rng_next in src/hnsw/rng.odin, mix64, rand64 and the per-label streams in src/vsettype/random.odin, splitmix64 in src/vmath/project.odin, label_mix in src/keyspace_labels.odin, owner_rand in src/keyspace_owners.odin, label_hash in src/label/table.odin, which uses the first multiplier only, bench/owners/vset/main.odin, the generators of the package tests and the Python and Lean models in proofs/vector; earlier code uses the same generator in src/settype/table.odin, src/memcached.odin, src/memory.odin, src/hll/selftest.odin, src/hdr/model_test.odin and the generators under test. rng_seed and rng_next in src/vmath/project.odin implement xoshiro256** of David Blackman and Sebastiano Vigna, "Scrambled Linear Pseudorandom Number Generators", ACM Transactions on Mathematical Software 47(4), 2021, following its reference program, https://prng.di.unimi.it/xoshiro256starstar.c , seeded through SplitMix64, and rng_gaussian draws normal variates from it with the polar method of Marsaglia and Bray, 1964. Both reference programs carry the terms below, the first written in 2015 by Sebastiano Vigna and the second in 2018 by David Blackman and Sebastiano Vigna.
+
+To the extent possible under law, the author has dedicated all copyright
+and related and neighboring rights to this software to the public domain
+worldwide.
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR
+IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.

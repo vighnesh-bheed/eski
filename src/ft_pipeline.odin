@@ -205,6 +205,98 @@ FT_Hash_Load :: struct {
 	stored: ^fi.Sorted_Column,
 }
 
+ft_pipeline_load :: proc(rows: []FT_Row, step: ^FT_Pipeline_Step, schema: map[string]FT_Column, known: ^map[string]bool, now: u64, on_json := false, dialect := 2, expand := false, cols: ^FT_Columns = nil) {
+	for field in step.fields {
+		known^[field.name] = true
+	}
+	if step.all {
+		known^["*"] = true
+	}
+	sources: []FT_Load_Source
+	if on_json {
+		sources = make([]FT_Load_Source, len(step.fields) + 1, context.temp_allocator)
+		sources[len(step.fields)] = {json = search_json_source("$"), wanted = true}
+		for field, i in step.fields {
+			col, in_schema := schema[field.identifier]
+			source := col.source if in_schema else field.identifier
+			sources[i] = {json = search_json_source(source), wanted = in_schema || search_json_path_requested(source)}
+		}
+	}
+	loads: []FT_Hash_Load
+	if !on_json {
+		loads = make([]FT_Hash_Load, len(step.fields), context.temp_allocator)
+		for field, i in step.fields {
+			col, in_schema := schema[field.identifier]
+			if !in_schema {
+				col = {source = field.identifier}
+			}
+			col.fold = false
+			loads[i].col = col
+			if !step.all {
+				loads[i].stored = ft_stored_column(cols, col)
+				if loads[i].stored == nil {
+					loads[i].column = ft_number_column(cols, rows, col)
+				}
+			}
+		}
+	}
+	ahead := false
+	if !on_json && len(rows) != 0 && ft_documents_ahead() {
+		ahead = step.all
+		for field, i in step.fields {
+			_, found := ft_cell_get(rows[0].cells[:], field.identifier)
+			_, distant := search_row_distance(&rows[0].doc, field.identifier)
+			ahead = ahead || (!found && !distant && loads[i].column == nil && loads[i].stored == nil && loads[i].col.source != "__key")
+		}
+	}
+	for &row, at in rows {
+		if on_json {
+			ft_pipeline_load_json(&row, step, sources, dialect, expand)
+			continue
+		}
+		if ahead {
+			ft_document_ahead(rows, at)
+		}
+		if h := search_row_hash(&row.doc) if step.all else nil; h != nil {
+			it := ht.iterator_live(h, now)
+			for ht.next(&it) {
+				name := ft_hash_value(ht.current_field(&it))
+				if _, found := ft_cell_get(row.cells[:], name); !found {
+					ft_set_cell(&row, name, ft_hash_value(ht.current_value(&it)))
+				}
+			}
+		}
+		for field, i in step.fields {
+			value, found := ft_cell_get(row.cells[:], field.identifier)
+			if !found {
+				if score, available := search_row_distance(&row.doc, field.identifier); available {
+					ft_set_cell(&row, field.name, score)
+					continue
+				}
+				held := false
+				if stored := loads[i].stored; stored != nil {
+					kept, state := ft_stored_value(stored, row.doc.id, false)
+					ft_stored_audit(&row, loads[i].col, now, kept, state)
+					if state == .Held {
+						value, held = kept, true
+					}
+				}
+				if column := loads[i].column; column != nil {
+					if number, present := ft_number_column_value(column, row.doc.id); present {
+						value, held = number, true
+					}
+				}
+				if !held {
+					value = ft_load_value(&row, loads[i].col, now)
+				}
+			}
+			if value != nil {
+				ft_set_cell(&row, field.name, value)
+			}
+		}
+	}
+}
+
 ft_load_reads_documents :: proc(step: ^FT_Pipeline_Step, known: map[string]bool) -> bool {
 	if step.all {
 		return true
@@ -231,6 +323,79 @@ FT_Property_Use :: enum {
 	Group,
 	Reducer,
 	Sort,
+}
+
+ft_pipeline_property :: proc(cols: ^FT_Columns, rows: []FT_Row, name: string, use: FT_Property_Use) -> string {
+	if cols.known[name] {
+		return ""
+	}
+	available := cols.sortable if use == .Expression else cols.schema
+	col, exists := available[name]
+	if exists && !cols.grouped {
+		cols.known[name] = true
+		source := search_json_source(col.source)
+		stored := ft_stored_column(cols, col)
+		column := ft_number_column(cols, rows, col) if stored == nil else nil
+		ahead := stored == nil && column == nil && !cols.on_json && col.source != "__key" && ft_documents_ahead()
+		folds: FT_Fold_Memo
+		memo := &folds if col.fold && !search_order_whole() else nil
+		for &row, at in rows {
+			if stored != nil {
+				kept, state := ft_stored_value(stored, row.doc.id, col.fold)
+				ft_stored_audit(&row, col, cols.now, kept, state)
+				if state == .Held {
+					ft_set_cell(&row, name, kept)
+					continue
+				}
+			}
+			if column != nil {
+				if number, held := ft_number_column_value(column, row.doc.id); held {
+					ft_set_cell(&row, name, number)
+					continue
+				}
+			}
+			if ahead {
+				ft_document_ahead(rows, at)
+			}
+			if cols.on_json {
+				object := search_row_json(&row.doc)
+				if use == .Sort {
+					if value, found := search_json_source_sort_value(object, &source, col.numeric); found {
+						ft_set_cell(&row, name, value)
+					}
+				} else if value, found := search_json_source_projection(object, &source, 2, false); found {
+					ft_set_cell(&row, name, value)
+				}
+				continue
+			}
+			if value := ft_load_value(&row, col, cols.now, memo); value != nil {
+				ft_set_cell(&row, name, value)
+			}
+		}
+		return ""
+	}
+	if cols.known["*"] && name != "__key" && name != "__score" {
+		return ""
+	}
+	if use == .Sort {
+		return ft_error("SEARCH_PROP_NOT_FOUND Property `", name, "` not loaded nor in schema")
+	}
+	if use == .Group {
+		return ft_error("SEARCH_PROP_NOT_FOUND No such property `", name, "`")
+	}
+	return ft_error("SEARCH_PROP_NOT_FOUND Property not loaded nor in pipeline: `", name, "`")
+}
+
+ft_pipeline_expr :: proc(expr: ^FT_Expr, cols: ^FT_Columns, rows: []FT_Row) -> string {
+	if expr.kind == .Property {
+		return ft_pipeline_property(cols, rows, expr.name, .Expression)
+	}
+	for child in expr.args {
+		if err := ft_pipeline_expr(child, cols, rows); err != "" {
+			return err
+		}
+	}
+	return ""
 }
 
 ft_pipeline_project :: proc(rows: []FT_Row, step: ^FT_Pipeline_Step, can_stream: bool) -> ([]FT_Row, string) {
@@ -282,6 +447,37 @@ ft_rows_sort :: proc(rows: []FT_Row, order: []FT_Order) {
 	search_work_note(.Offered, len(rows))
 	search_work_note(.Ordered, len(rows))
 	slice.sort_by_with_data(rows, ft_row_less, &local)
+}
+
+ft_pipeline_prepare_group :: proc(rows: []FT_Row, step: ^FT_Pipeline_Step, cols: ^FT_Columns) -> string {
+	for field in step.fields {
+		if err := ft_pipeline_property(cols, rows, field.name, .Group); err != "" {
+			return err
+		}
+	}
+	for r in step.reducers {
+		if r.descriptor != nil && r.descriptor.property {
+			if err := ft_pipeline_property(cols, rows, r.property, .Reducer); err != "" {
+				return err
+			}
+		}
+		for order in r.order {
+			kind := r.descriptor.order_use if r.descriptor != nil else FT_Property_Use.Sort
+			if err := ft_pipeline_property(cols, rows, order.name, kind); err != "" {
+				return err
+			}
+		}
+		for name in r.fields {
+			if name == "__key" && !cols.grouped {
+				for &row in rows {
+					ft_set_cell(&row, name, row.doc.key)
+				}
+			} else if err := ft_pipeline_property(cols, rows, name, .Reducer); err != "" {
+				return err
+			}
+		}
+	}
+	return ""
 }
 
 FT_Group :: struct {
@@ -418,6 +614,132 @@ ft_collect_finish :: proc(r: ^FT_Reducer, rows: []FT_Row) -> FT_Value {
 		matches += 1
 	}
 	return out[:]
+}
+
+ft_pipeline_run :: proc(index: ^Search_Index, pipeline: ^FT_Pipeline, input: []FT_Row, known: map[string]bool, state: ^Search_Query_State, hybrid: bool, profile: ^Search_Profile = nil, data: ^fi.Index = nil, backing := -1, from := 0) -> (FT_Pipeline_Result, string) {
+	rows := input
+	cols := FT_Columns{known = known, schema = ft_schema_columns(index, false), sortable = ft_schema_columns(index, true), now = state.now, on_json = index.spec.on_json, data = data}
+	backing_count := len(rows) if backing < 0 else backing
+	result := FT_Pipeline_Result{rows = rows, total = backing_count, expand = pipeline.expand}
+	limit := false
+	if from > 0 {
+		grouped := &pipeline.steps[from - 1]
+		cols.known = make(map[string]bool, context.temp_allocator)
+		for field in grouped.fields { cols.known[field.name] = true }
+		for reducer in grouped.reducers { cols.known[reducer.name] = true }
+		cols.grouped = true
+		result.buffered = true
+		result.total = len(rows)
+	}
+	for &step, at in pipeline.steps {
+		if at < from {
+			continue
+		}
+		if search_deadline_reached(state) {
+			return {}, "Timeout limit was reached"
+		}
+		started := mono_posix_ns() if profile != nil else 0
+		if !hybrid && profile == nil && (step.kind == .Load || step.kind == .Apply) && !search_order_whole() {
+			if reach := ft_pipeline_reach(pipeline.steps[at:]); reach < len(rows) {
+				rows = rows[:reach]
+			}
+		}
+		switch step.kind {
+		case .Load:
+			result.loaded = result.loaded || ft_load_reads_documents(&step, cols.known)
+			if !hybrid {
+				ft_pipeline_load(rows, &step, cols.schema, &cols.known, cols.now, cols.on_json, pipeline.search.query_options.dialect, pipeline.expand, &cols)
+			}
+		case .Apply, .Filter:
+			if err := ft_pipeline_expr(step.expr, &cols, rows); err != "" {
+				return {}, err
+			}
+			streaming := true
+			for next in pipeline.steps[at+1:] {
+				if next.kind == .Sort || next.kind == .Group {
+					streaming = false
+					break
+				}
+			}
+			out, err := ft_pipeline_project(rows, &step, streaming)
+			if err != "" {
+				return {}, err
+			}
+			rows = out
+			if step.kind == .Apply {
+				cols.known[step.name] = true
+			}
+			if hybrid || (result.buffered && step.kind == .Filter) {
+				result.total = len(rows)
+			}
+		case .Group:
+			if err := ft_pipeline_prepare_group(rows, &step, &cols); err != "" {
+				return {}, err
+			}
+			out, err := ft_group_rows(rows, &step, state)
+			if err != "" {
+				return {}, err
+			}
+			rows = out
+			cols.known = make(map[string]bool, context.temp_allocator)
+			for field in step.fields { cols.known[field.name] = true }
+			for reducer in step.reducers { cols.known[reducer.name] = true }
+			cols.grouped = true
+			result.buffered = true
+			result.total = len(rows)
+		case .Sort:
+			for order in step.order {
+				if err := ft_pipeline_property(&cols, rows, order.name, .Sort); err != "" {
+					return {}, err
+				}
+			}
+			maximum := step.maximum
+			if maximum <= 0 && len(step.order) != 0 && !hybrid && !ft_pipeline_has_limit(pipeline) {
+				maximum = FT_SORT_DEFAULT_MAX
+			}
+			if len(step.order) != 0 {
+				keep := len(rows)
+				if maximum > 0 {
+					keep = min(keep, maximum)
+				}
+				if at + 1 < len(pipeline.steps) && pipeline.steps[at+1].kind == .Limit {
+					keep = min(keep, search_window(pipeline.steps[at+1].offset, pipeline.steps[at+1].count))
+				}
+				ft_rows_first(rows, keep, step.order)
+				result.buffered = true
+				result.total = len(rows)
+			}
+			if maximum > 0 {
+				rows = rows[:min(maximum, len(rows))]
+				if !(pipeline.count_all.? or_else true) {
+					result.total = len(rows)
+				}
+			}
+		case .Limit:
+			limit = true
+			start := min(step.offset, len(rows))
+			result.skipped += start
+			rows = rows[start:start+min(step.count, len(rows)-start)]
+		}
+		if profile != nil {
+			search_profile_stage(profile, &step, len(rows), started)
+		}
+	}
+	if hybrid && !limit && !pipeline.no_sort {
+		rows = rows[:min(len(rows), 10)]
+	}
+	if !hybrid && !result.buffered {
+		if len(rows) == 0 {
+			result.total = backing_count if limit else 0
+		} else if pipeline.count_all.? or_else result.loaded {
+			result.total = backing_count
+		} else {
+			result.total = result.skipped + 1
+			result.streamed = true
+		}
+	}
+	result.rows = rows
+	return result, ""
 }
 
 ft_reply_value :: proc(c: ^Conn, value: FT_Value) {
