@@ -18,6 +18,36 @@ layout_sizes :: proc(t: ^testing.T) {
 }
 
 @(test)
+recorded_attribute_texts :: proc(t: ^testing.T) {
+	cases := []struct {
+		text:   string,
+		object: bool,
+		fields: int,
+	} {
+		{`{"k":1}`, true, 1},
+		{`{"h":true}`, true, 1},
+		{`{"x":1}`, true, 1},
+		{"not json", false, 0},
+		{"{}", true, 0},
+		{"{bad", true, 0},
+		{"notjson", false, 0},
+		{"{bad json", true, 0},
+		{ATTR_SET_A, true, 6},
+		{ATTR_SET_B, true, 3},
+		{ATTR_SET_C, true, 2},
+	}
+	for c in cases {
+		attribute, err := attribute_make(c.text)
+		defer attribute_destroy(&attribute)
+		testing.expect(t, err == nil)
+		testing.expectf(t, attribute_is_object(attribute) == c.object, "%q object %v", c.text, attribute_is_object(attribute))
+		testing.expectf(t, len(attribute_fields(attribute.blob)) == c.fields, "%q fields %d", c.text, len(attribute_fields(attribute.blob)))
+		testing.expect_value(t, attribute_text(attribute), c.text)
+		testing.expect(t, attribute_size(attribute) >= len(c.text) + ATTRIBUTE_HEADER_SIZE)
+	}
+}
+
+@(test)
 json_member_kinds :: proc(t: ^testing.T) {
 	text := `{"n":2.5,"s":"a\u0062c","t":true,"f":false,"z":null,"o":{"x":1},"arr":[1,"2",true,false,null,[3,[4]],"\u0041"],"e":[],"bad":[1,{"y":4}],"esc":"\n\t\r\b\/\\\"\x"}`
 	attribute, _ := attribute_make(text)
