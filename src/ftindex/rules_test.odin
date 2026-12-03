@@ -3,6 +3,7 @@ package ftindex
 import "core:c/libc"
 import "core:math"
 import "core:slice"
+import "core:strconv"
 import "core:strings"
 import "core:testing"
 import "../numindex"
@@ -13,6 +14,34 @@ g17 :: proc(v: f64) -> string {
 	buf: [64]u8
 	n := libc.snprintf(raw_data(buf[:]), len(buf), "%.17g", v)
 	return strings.clone(string(buf[:n]), context.temp_allocator)
+}
+
+@(test)
+tag_split_reproduces_the_recorded_tag_values :: proc(t: ^testing.T) {
+	pieces: Tag_Pieces
+	tag_pieces_init(&pieces)
+	defer tag_pieces_destroy(&pieces)
+	for g in TAG_GROUPS {
+		seen := make([dynamic]string, context.temp_allocator)
+		for v in g.values {
+			tag_pieces_clear(&pieces)
+			tag_split(&pieces, transmute([]u8)v, g.separator, g.case_sensitive, g.index_empty)
+			for k in 0 ..< tag_piece_count(&pieces) {
+				p := tag_piece(&pieces, k)
+				if !slice.contains(seen[:], p) {
+					append(&seen, strings.clone(p, context.temp_allocator))
+				}
+			}
+		}
+		slice.sort(seen[:])
+		if !testing.expectf(t, len(seen) == len(g.want), "%s: %d values, want %d", g.name, len(seen), len(g.want)) {
+			continue
+		}
+		for s, i in seen {
+			testing.expectf(t, s == g.want[i], "%s: value %d is %q, want %q", g.name, i, s, g.want[i])
+		}
+		free_all(context.temp_allocator)
+	}
 }
 
 @(test)
@@ -39,6 +68,18 @@ tag_split_drops_duplicates_and_honours_index_empty :: proc(t: ^testing.T) {
 }
 
 @(test)
+number_parse_accepts_and_rejects_the_recorded_forms :: proc(t: ^testing.T) {
+	for c in NUMBER_CASES {
+		v, ok := number_parse(c.text)
+		if !testing.expectf(t, ok == c.accepted, "%q accepted %v, want %v", c.text, ok, c.accepted) || !ok {
+			continue
+		}
+		testing.expectf(t, g17(v) == c.stored, "%q stored %s, want %s", c.text, g17(v), c.stored)
+	}
+	free_all(context.temp_allocator)
+}
+
+@(test)
 range_bounds_follow_the_query_flags :: proc(t: ^testing.T) {
 	lo, hi := range_bounds(1, 5, true, false)
 	testing.expect(t, lo.exclusive && !hi.exclusive && lo.value == 1 && hi.value == 5)
@@ -61,6 +102,16 @@ range_bounds_follow_the_query_flags :: proc(t: ^testing.T) {
 	numindex.range_docs(&ix, lo, hi, &docs)
 	testing.expect_value(t, len(docs), 0)
 	free_all(context.temp_allocator)
+}
+
+@(test)
+document_score_reproduces_the_recorded_score_field :: proc(t: ^testing.T) {
+	for c in SCORE_CASES {
+		got := document_score(c.text, true, 0.5)
+		want, _ := strconv.parse_f64(c.want)
+		testing.expectf(t, f64(got) == want, "%q scored %v, want %s", c.text, got, c.want)
+	}
+	testing.expect_value(t, document_score("", false, 0.25), f32(0.25))
 }
 
 term_postings :: proc(t: ^testing.T, ix: ^Index, term: string) -> (frequency: u32, fields: postings.Fields, positions: []u32, found: bool) {

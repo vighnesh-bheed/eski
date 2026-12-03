@@ -1,9 +1,11 @@
 package ftindex
 
+import "core:math"
 import "core:mem"
 import "core:strings"
 import ftq "../ftquery"
 import "../retrieve"
+import "../rrf"
 import "../vmath"
 
 HYBRID_K_DEFAULT :: 10
@@ -150,4 +152,71 @@ vector_branch :: proc(ix: ^Index, vec: ^Hybrid_Vector, opts: ^Execute_Options, o
 	}
 	sort_hits(out[:])
 	return .None, {}
+}
+
+hybrid :: proc(ix: ^Index, text_query: ^ftq.Parsed, vec: Hybrid_Vector, options: Hybrid_Options, allocator := context.allocator) -> (result: Hybrid_Result, err: Error, query_err: ftq.Error) {
+	opts := options
+	result.rows = make([dynamic]Hybrid_Row, allocator)
+	result.allocator = allocator
+	if !view_includes(view_indexes(&opts.text), ix) {
+		return result, .None, {}
+	}
+	window := opts.window if opts.window > 0 else rrf.WINDOW
+	text_opts := opts.text
+	text_opts.unscored_tags = true
+	text_opts.limit = window
+	text, te, tqe := execute(ix, text_query, text_opts, context.allocator)
+	defer result_destroy(&text)
+	if te != .None {
+		return result, te, keep_message(&result, tqe)
+	}
+	result.truncated = text.truncated
+	v := vec
+	hits := make([dynamic]Vector_Hit, context.temp_allocator)
+	ve, vqe := vector_branch(ix, &v, &text_opts, &hits)
+	if ve != .None {
+		return result, ve, keep_message(&result, vqe)
+	}
+	metric := ix.definition.fields[vec.field].vector.metric
+	text_ranked := make([]retrieve.Ranked, min(len(text.hits), window), context.temp_allocator)
+	for h, i in text.hits[:len(text_ranked)] {
+		text_ranked[i] = retrieve.Ranked{doc = h.doc, score = h.score}
+	}
+	vector_ranked := make([]retrieve.Ranked, min(len(hits), window), context.temp_allocator)
+	for h, i in hits[:len(vector_ranked)] {
+		vector_ranked[i] = retrieve.Ranked{doc = h.doc, score = vector_similarity(metric, h.distance)}
+	}
+	params := rrf.params_default()
+	params.window = window
+	if opts.constant > 0 {
+		params.constant = opts.constant
+	}
+	fusion := rrf.fusion(&params)
+	use := opts.fusion if opts.fusion != nil else &fusion
+	fused := make([dynamic]retrieve.Ranked, context.temp_allocator)
+	branches := [2][]retrieve.Ranked{text_ranked, vector_ranked}
+	if retrieve.fuse(use, branches[:], &fused) != .None {
+		return result, .Out_Of_Memory, {}
+	}
+	for x in fused {
+		row := Hybrid_Row{doc = x.doc, score = x.score, text_score = math.nan_f64(), distance = math.nan_f64(), similarity = math.nan_f64()}
+		for t in text_ranked {
+			if t.doc == x.doc {
+				row.text_score = t.score
+				row.in_text = true
+				break
+			}
+		}
+		for h in hits[:len(vector_ranked)] {
+			if h.doc == x.doc {
+				row.distance = h.distance
+				row.similarity = vector_similarity(metric, h.distance)
+				row.in_vector = true
+				break
+			}
+		}
+		append(&result.rows, row)
+	}
+	result.total = len(result.rows)
+	return result, .None, {}
 }

@@ -1,8 +1,10 @@
 package ftindex
 
 import "core:fmt"
+import "core:math"
 import "core:slice"
 import "core:strings"
+import "core:testing"
 import ftq "../ftquery"
 import "../bm25std"
 
@@ -349,4 +351,118 @@ brute_free :: proc(m: ^Brute, values: ^[dynamic][dynamic]Value) {
 		delete(vals)
 	}
 	delete(values^)
+}
+
+@(test)
+executor_agrees_with_a_brute_force_evaluator :: proc(t: ^testing.T) {
+	r := Rng{0xB2_57E}
+	checked := 0
+	for round in 0 ..< 30 {
+		fields := [?]Field {
+			{name = "t", source = "t", kind = .Text, weight = 1, separator = ','},
+			{name = "u", source = "u", kind = .Text, weight = 2, separator = ','},
+			{name = "g", source = "g", kind = .Tag, weight = 1, separator = ','},
+			{name = "n", source = "n", kind = .Numeric, weight = 1, separator = ','},
+		}
+		ix: Index
+		def := definition_default(fields[:])
+		def.stop_mode = .None
+		testing.expect_value(t, init(&ix, def), Error.None)
+		m: Brute
+		kept := make([dynamic][dynamic]Value)
+		keys := [?]string{"k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "k9", "k10", "k11"}
+		for _ in 0 ..< 40 {
+			key := keys[rng_below(&r, len(keys))]
+			op := rng_below(&r, 10)
+			if op < 7 {
+				v, values := brute_doc(&r, key)
+				for &old in m.versions {
+					if old.key == key && old.live {
+						old.live = false
+					}
+				}
+				append(&m.versions, v)
+				append(&kept, values)
+				res, e := add(&ix, key, values[:])
+				testing.expect(t, e == .None && res.outcome == .Indexed)
+			} else if op < 9 {
+				for &old in m.versions {
+					if old.key == key && old.live {
+						old.live = false
+					}
+				}
+				remove(&ix, key)
+			} else {
+				collect(&ix)
+				for &old in m.versions {
+					if !old.live {
+						old.collected = true
+					}
+				}
+			}
+		}
+		docs, total := brute_live(&m)
+		terms := make([dynamic]string, context.temp_allocator)
+		for v in m.versions {
+			if v.collected {
+				continue
+			}
+			for w in v.t {
+				if !slice.contains(terms[:], w) {
+					append(&terms, w)
+				}
+			}
+			for w in v.u {
+				if !slice.contains(terms[:], w) {
+					append(&terms, w)
+				}
+			}
+		}
+		slice.sort(terms[:])
+		for _ in 0 ..< 80 {
+			sb := strings.builder_make(context.temp_allocator)
+			brute_query(&r, &sb, 3)
+			query := strings.to_string(sb)
+			parsed, perr := parse(&ix, query, Query_Options{dialect = 2, verbatim = true})
+			if perr.code != .None {
+				ftq.parsed_destroy(parsed)
+				continue
+			}
+			res, err, _ := execute(&ix, parsed, {})
+			if !testing.expectf(t, err == .None, "%s: %v", query, err) {
+				ftq.parsed_destroy(parsed)
+				result_destroy(&res)
+				continue
+			}
+			ctx := Brute_Ctx{m = &m, q = &parsed.query, docs = docs, avg = f64(total) / f64(docs) if docs > 0 else 0, terms = terms[:]}
+			want := make(map[string]f64, 16, context.temp_allocator)
+			if parsed.query.root != ftq.NO_NODE {
+				for &v in m.versions {
+					if !v.live {
+						continue
+					}
+					if ok, s := brute_eval(&ctx, &v, parsed.query.root); ok {
+						want[v.key] = s
+					}
+				}
+			}
+			testing.expectf(t, res.total == len(want), "round %d %s: %d matches, brute force %d", round, query, res.total, len(want))
+			for h in res.hits {
+				k := doc_key(&ix, h.doc)
+				s, ok := want[k]
+				if !testing.expectf(t, ok, "round %d %s: unexpected %s", round, query, k) {
+					continue
+				}
+				close := s == h.score || math.abs(s - h.score) <= 1e-9 * max(math.abs(s), 1e-300)
+				testing.expectf(t, close, "round %d %s: %s scored %.17g, brute force %.17g", round, query, k, h.score, s)
+				checked += 1
+			}
+			ftq.parsed_destroy(parsed)
+			result_destroy(&res)
+		}
+		destroy(&ix)
+		brute_free(&m, &kept)
+		free_all(context.temp_allocator)
+	}
+	testing.expectf(t, checked > 1000, "only %d hits compared", checked)
 }

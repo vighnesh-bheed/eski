@@ -3,6 +3,7 @@ package ftindex
 import "core:fmt"
 import "core:math"
 import "core:testing"
+import ftq "../ftquery"
 import "../vmath"
 
 random_blob :: proc(r: ^Rng, elem: vmath.Elem, dim: int, zero: bool) -> []u8 {
@@ -151,4 +152,36 @@ flat_source_agrees_with_the_scan_reference :: proc(t: ^testing.T) {
 		}
 	}
 	testing.expectf(t, compared > 5000, "only %d range hits compared", compared)
+}
+
+@(test)
+flat_is_the_default_source_and_reports_the_recorded_blob_error :: proc(t: ^testing.T) {
+	fields := [?]Field {
+		field_default("t", .Text),
+		{name = "v", source = "v", kind = .Vector, weight = 1, separator = ',', vector = {method = .Flat, elem = .F32, metric = .L2, dim = 2}},
+		{name = "s", source = "s", kind = .Vector, weight = 1, separator = ',', vector = {method = .Svs_Vamana, elem = .F32, metric = .L2, dim = 2}},
+	}
+	ix: Index
+	testing.expect_value(t, init(&ix, definition_default(fields[:])), Error.Unsupported)
+	ix2: Index
+	testing.expect_value(t, init(&ix2, definition_default(fields[:2])), Error.None)
+	defer destroy(&ix2)
+	testing.expect(t, ix2.slots[1].vector.add == flat_source_add && ix2.slots[1].vector.nearest == flat_source_nearest)
+	v := [2]f32{1, 0}
+	add(&ix2, "a", []Value{{"t", "hello"}, {"v", string(([^]u8)(&v)[:8])}})
+	bad := [3]f32{1, 2, 3}
+	text, _ := parse(&ix2, "hello", Query_Options{dialect = 2})
+	defer ftq.parsed_destroy(text)
+	res, err, qerr := hybrid(&ix2, text, Hybrid_Vector{field = 1, blob = ([^]u8)(&bad)[:12], k = 2}, {})
+	defer hybrid_result_destroy(&res)
+	testing.expect_value(t, err, Error.Query_Error)
+	testing.expect_value(t, ftq.error_reply(qerr, context.temp_allocator), "SEARCH_QUERY_BAD Error parsing vector similarity query: query vector blob size (12) does not match index's expected size (8).")
+	params := []ftq.Param{{name = "q", value = string(([^]u8)(&bad)[:12])}}
+	knn, _ := parse(&ix2, "*=>[KNN 2 @v $q AS d]", Query_Options{dialect = 2, params = params})
+	defer ftq.parsed_destroy(knn)
+	r2, e2, q2 := execute(&ix2, knn, {})
+	defer result_destroy(&r2)
+	testing.expect_value(t, e2, Error.Query_Error)
+	testing.expect_value(t, ftq.error_reply(q2, context.temp_allocator), "SEARCH_QUERY_BAD Error parsing vector similarity query: query vector blob size (12) does not match index's expected size (8).")
+	free_all(context.temp_allocator)
 }
