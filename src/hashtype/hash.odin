@@ -19,6 +19,9 @@ Hash_Object :: struct {
 	hfe: ^Hfe_Meta,
 	acct: int,
 	encoding: Encoding,
+	using charged: bit_field [7]u8 {
+		chg: int | 56,
+	},
 }
 
 Hash :: ^Hash_Object
@@ -84,10 +87,12 @@ create :: proc "contextless" () -> Hash {
 release_storage :: proc "contextless" (h: Hash) {
 	maintenance_cancel(h)
 	registry_remove(h)
-	if h.encoding == .Hashtable {
-		table_free(h.table)
-	} else {
+	if h.encoding != .Hashtable {
 		lp.lp_free(h.lp)
+	} else if h.table == nil {
+		mem_free(h.lp)
+	} else {
+		table_free(h.table)
 	}
 	h.lp = nil
 	h.table = nil
@@ -127,10 +132,12 @@ memory_usage :: proc "contextless" (h: Hash) -> int {
 		return 0
 	}
 	n := mem_usable_size(h) + mem_usable_size(h.hfe)
-	if h.encoding == .Hashtable {
-		n += table_memory(h.table)
-	} else {
+	if h.encoding != .Hashtable {
 		n += lp.lp_malloc_size(h.lp)
+	} else if h.table == nil {
+		n += mem_usable_size(h.lp)
+	} else {
+		n += table_memory(h.table)
 	}
 	return n
 }
@@ -175,7 +182,7 @@ length_live :: proc(h: Hash, now: u64) -> int {
 	return n
 }
 
-convert :: proc(h: Hash, presize: int = 0) {
+convert :: proc(h: Hash, presize: int = 0, room: int = 0) {
 	if h.encoding == .Hashtable {
 		table_reserve(h.table, max(presize, length(h)))
 		return
@@ -278,7 +285,8 @@ field_strlen :: proc(h: Hash, field: []u8, now: u64, delete_expired := true) -> 
 }
 
 set :: proc(h: Hash, field, value: []u8, keep_ttl := false) -> (updated: bool) {
-	if h.encoding != .Hashtable {
+	packed := h.encoding != .Hashtable
+	if packed {
 		args := [2][]u8{field, value}
 		try_conversion(h, args[:])
 	}

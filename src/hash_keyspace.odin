@@ -118,7 +118,7 @@ object_move :: proc "contextless" (type: Obj_Type, obj: rawptr, from: ^Db, to: ^
 	}
 	h := ht.Hash(obj)
 	hash_move_registry(h, from, to)
-	return h.acct
+	return h.chg if labels_on else h.acct
 }
 
 @(private)

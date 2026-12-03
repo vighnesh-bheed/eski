@@ -170,7 +170,12 @@ key_eq :: #force_inline proc "contextless" (a: [^]u8, b: [^]u8, n: int) -> bool 
 @(private = "file")
 key_matches :: #force_inline proc "contextless" (kh: Key_Handle, s: ^Slab, l: ^Lookup) -> bool #no_bounds_check {
 	if l.small {
-		return kh.bits & KEY_CMP_MASK == l.packed || (kh.small.tag.key_form == FORM_SLAB && int(kh.slab.len) == len(l.key) && runtime.memory_equal(slab_ptr(s, kh.slab.offset), raw_data(l.key), len(l.key)))
+		if kh.bits & KEY_CMP_MASK == l.packed || (kh.small.tag.key_form == FORM_SLAB && int(kh.slab.len) == len(l.key) && runtime.memory_equal(slab_ptr(s, kh.slab.offset), raw_data(l.key), len(l.key))) {
+			return true
+		}
+		if kh.small.tag.key_form != FORM_HEAP {
+			return false
+		}
 	}
 	form := kh.small.tag.key_form
 	n := len(l.key)

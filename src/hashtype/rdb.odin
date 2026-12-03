@@ -12,7 +12,7 @@ rdb_type :: proc "contextless" (h: Hash) -> u8 {
 	case .Listpack_Ex:
 		return rdb.TYPE_HASH_LISTPACK_EX
 	case .Hashtable:
-		if h.table.vol_len > 0 {
+		if h.table != nil && h.table.vol_len > 0 {
 			return rdb.TYPE_HASH_TABLE_EX
 		}
 		return rdb.TYPE_HASH
