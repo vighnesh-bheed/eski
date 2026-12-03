@@ -41,7 +41,7 @@ class Functions(unittest.TestCase):
     def setUp(self):
         self.server = None
         if REFERENCE_PORT is None:
-            self.server = Server(BINARY, workers=0, arguments=('--keyspace-threads', str(WORKERS)))
+            self.server = Server(BINARY, workers=COMPUTE_THREADS, arguments=('--keyspace-threads', str(WORKERS)))
             self.addCleanup(self.server.close)
             self.server.start()
             self.port = self.server.port

@@ -4,7 +4,7 @@ Eski has two independent, opt-in worker paths: keyspace commands and the compute
 
 ## Keyspace workers
 
-Keyspace workers execute eligible string, list, hash, set, sorted-set, geo, stream, bitmap and HyperLogLog commands. This includes string options and TTL operations, atomic multi-key reads/writes and algebra, nonblocking stream/group operations, and COPY, RENAME, MOVE, DUMP and RESTORE. The coordinator still owns command/ACL admission, sockets, replies, statistics, observers and persistence publication.
+Keyspace workers execute eligible string, list, hash, set, sorted-set, geo, stream, bitmap and HyperLogLog commands. This includes string options and TTL operations, atomic multi-key reads/writes and algebra, nonblocking stream/group operations, and COPY, RENAME, MOVE, DUMP and RESTORE. The coordinator owns command and ACL admission, socket lifetimes, replies, statistics, observers and persistence publication.
 
 Enable workers explicitly, starting with a small count and a budget appropriate to the stored values:
 
@@ -54,7 +54,7 @@ The worker budget charges requested bytes for records, copied arguments, immutab
 
 This is not a process-RSS limit. Legacy database objects and independent worker objects can coexist, replies can retain overwritten values, and libc or retired allocation services can retain storage after logical release. Database storage, socket buffers, threads and allocator overhead have additional costs. AOF capture also needs an undo copy and immutable postimage before allowing later owner work; snapshot failure restores worker state and retries the original accepted command once through the coordinator.
 
-Plain worker SET commands retain canonical SET records. Worker hash commands publish canonical translated command effects, including individual `HDEL` records for fields actually expired and absolute `HPEXPIREAT` deadlines for successful field-expiry changes and retained HINCRBYFLOAT field deadlines. Collection reads that only filter expired fields do not create expiry deletions. Other eligible commands may use transaction-grouped `RESTORE ... REPLACE ABSTTL` postimages and explicit deletions. The log therefore need not contain the original command spelling or match coordinator AOF bytes. These representations preserve durable values, absolute TTLs and datatype metadata and have independent replay checks. Normal no-op/dirty accounting still controls propagation; an internal allocation change without a durable mutation is not automatically persisted. Keep normal AOF recovery and rewrite procedures from [persistence](persistence.md).
+Plain worker SET commands retain canonical SET records. Worker APPEND, SETRANGE, SETBIT, BITOP, BITFIELD, PFADD, PFMERGE, LPUSH, RPUSH, LPUSHX, RPUSHX, LPOP, RPOP, LSET, LINSERT, LTRIM, LREM, LMOVE, RPOPLPUSH, LMPOP, SADD, SREM, SMOVE, ZADD, ZINCRBY, ZREM, ZREMRANGEBYRANK, ZREMRANGEBYSCORE, ZREMRANGEBYLEX, ZPOPMIN, ZPOPMAX, ZMPOP, COPY, MOVE, RENAME and RENAMENX commands that change a key are logged as given. Worker hash commands publish canonical translated command effects, including individual `HDEL` records for fields actually expired and absolute `HPEXPIREAT` deadlines for successful field-expiry changes and retained HINCRBYFLOAT field deadlines. Collection reads that only filter expired fields do not create expiry deletions. Other eligible commands may use transaction-grouped `RESTORE ... REPLACE ABSTTL` postimages and explicit deletions of the keys they changed; a key the command only read is not logged. The log therefore need not contain the original command spelling or match coordinator AOF bytes. These representations preserve durable values, absolute TTLs and datatype metadata and have independent replay checks. Normal no-op/dirty accounting still controls propagation; an internal allocation change without a durable mutation is not automatically persisted. Keep normal AOF recovery and rewrite procedures from [persistence](persistence.md).
 
 ### Observation
 
@@ -63,7 +63,7 @@ Plain worker SET commands retain canonical SET records. Worker hash commands pub
 | Field | Meaning |
 | --- | --- |
 | `keyspace_threads_configured` | Startup worker count; zero disables this path. |
-| `keyspace_threads_active` | Existing worker threads, including parked threads. |
+| `keyspace_threads_active` | Existing worker threads, including parked threads. The pool starts its threads when a worker first takes a command or first reads sockets, so this reads 0 until then. |
 | `keyspace_jobs_pending` | Accepted jobs awaiting coordinator completion handling. |
 | `keyspace_memory_used` | Charged pool bytes; excludes separate ticket storage. |
 | `keyspace_records` | Owned key records awaiting reconciliation. |
@@ -71,7 +71,7 @@ Plain worker SET commands retain canonical SET records. Worker hash commands pub
 | `keyspace_jobs_completed` | Handled worker completions, including disconnected clients and retries. |
 | `keyspace_gets`, `keyspace_sets` | Successfully completed worker GET and SET requests. |
 | `keyspace_sync_fallbacks` | Resource/submission failures and failed accepted jobs sent to legacy retry, including a failed coordinator execution against owned records; not every coordinator-routed command, and not a connection paused by the pool or per-connection bound. |
-| `keyspace_inline` | Eligible lone constant-time commands the coordinator executed itself while no job was accepted and unpublished, through the ordinary path or against owned records. |
+| `keyspace_inline` | Eligible commands executed by the coordinator, including lone constant-time commands and the bounded coordinator pipeline turns described above. |
 | `keyspace_barriers` | Reconciliation barriers that encountered owned records or pending jobs. |
 | `keyspace_worker_signals` | Wake signals sent to parked workers. Each owner with newly queued work is signalled at most once per signal point, so a pipeline normally costs one signal per owner rather than one per command. |
 | `keyspace_worker_nanoseconds` | Sum of worker service wall time, not CPU time. |
@@ -138,17 +138,17 @@ An LCS request becomes eligible when its DP table has at least 1,048,576 cells, 
 
 Each connection has at most one pending computation. Its next pipelined command waits until the coordinator handles that completion, so a later SET, SELECT or HELLO cannot overtake LCS. Other connections can continue making progress. Deleting, overwriting or expiring the original keys cannot change the accepted snapshot or free a worker's input storage.
 
-There are at most 64 outstanding jobs across queued, running and completed work awaiting coordinator reclamation. The memory setting bounds their reserved snapshot, workspace and task bytes. It is not a process-RSS limit: the database, connection buffers, synchronous commands and allocator overhead have separate accounting.
+There are at most 64 outstanding jobs on the pool across queued, running and completed work awaiting coordinator reclamation. The memory setting bounds their reserved snapshot, workspace and task bytes; a job the coordinator computes because the pool cannot take it is outside both bounds, and its bytes belong to its connection, which has at most one job. It is not a process-RSS limit: the database, connection buffers, synchronous commands and allocator overhead have separate accounting.
 
 Freed heap workspaces can remain in libc's allocator arenas after `compute_memory_reserved` returns to zero. The reservation cap bounds admitted live requested regions; it does not bound allocator-retained RSS. Compare reservation counters with process RSS and its high-water mark when assessing the allocation and memory tradeoff.
 
-Small requests run synchronously. Eligible requests also use the synchronous path when execution is inside a transaction or loading, when the source connection has client tracking enabled, or when pool startup, queue admission or the reservation limit prevents offloading. These fallbacks preserve the original LCS results and errors, and can consume coordinator time. Tracked sources stay synchronous so a cache invalidation cannot overtake their delayed snapshot reply.
+Small requests run synchronously. Eligible requests also use the synchronous path when execution is inside a transaction or a script or when the source connection has client tracking enabled; tracked sources stay synchronous so a cache invalidation cannot overtake their delayed snapshot reply. When the request would be offloaded and only the state of the whole server prevents it (the queue is full, the job does not fit the reservation limit, the pool is stopped for a fork or did not start, or the server is loading), the coordinator computes it at once but completes it as a job: the reply waits for the next completion pass, a kill or close drops it, and statistics and the slow log entry are recorded then, exactly as for a job a worker finished. Only the request and its connection choose the synchronous path, so a client cannot tell from its replies how busy the pool is. These paths preserve the original LCS results and errors, and can consume coordinator time.
 
 ## Completion and lifecycle
 
 The coordinator validates the connection identity and job token before writing a result. Closing or killing a client cancels its pending job; snapshots and workspace remain owned until the worker acknowledges completion. A reused socket descriptor cannot receive the earlier client's result. CLIENT REPLY OFF/SKIP can suppress the normal reply without leaking the job. Keyspace blocking clients use their existing waiter registry and do not occupy compute workers.
 
-MONITOR records an admitted LCS once at admission, in execution order. Command statistics and slowlog handling occur once when the coordinator completes the deferred command; its elapsed duration includes queueing and completion delay. An already accepted snapshot can finish during CLIENT PAUSE, while later pipelined commands still obey the pause rules. Active computation is distinct from an idle connection.
+MONITOR records an admitted LCS once at admission, in execution order. Command statistics and slowlog handling occur once when the coordinator completes the deferred command. The duration recorded is the job's own work: the accepting command, the computation on a worker or on the coordinator, and writing the reply. Time spent waiting in the queue or while the coordinator serves other connections is not part of it. An already accepted snapshot can finish during CLIENT PAUSE, while later pipelined commands still obey the pause rules. Active computation is distinct from an idle connection.
 
 Before an RDB background save or AOF background rewrite forks, compute admission stops and accepted work finishes; workers are joined before the fork. The parent can resume workers afterward, and the child does not restart them. Shutdown cancels pending work and joins workers before reclaiming their storage. These boundaries can add time to save/rewrite initiation or shutdown; the raw fork timing statistic covers the fork itself. Existing lazy-free and persistence I/O services have their own lifecycle paths.
 
@@ -167,7 +167,7 @@ A first SIGINT or SIGTERM requests orderly coordinator shutdown. A second SIGINT
 | `compute_jobs_submitted` | Cumulative accepted jobs, both those handed to a worker and those the coordinator computed and completed as a job. |
 | `compute_jobs_completed` | Successful computations handled for a valid connection, including deliberately suppressed replies. |
 | `compute_jobs_cancelled` | Cancelled or invalid/disconnected completions reclaimed. |
-| `compute_sync_fallbacks` | Eligible requests with workers configured that took a synchronous fallback. Small requests and disabled mode do not increment it. |
+| `compute_sync_fallbacks` | Eligible requests with workers configured that the coordinator computed, either at once on the synchronous path or as a job the pool could not take. Small requests and disabled mode do not increment it. |
 | `compute_worker_nanoseconds` | Sum of callback elapsed durations. This is wall time in workers, not measured CPU time. |
 
 The counters cover `VSIM` and `VADD CAS` jobs as well as LCS. With labels or owners on, a caller below the top label, or without the operator right in owner mode, reads zero for every counter except the configured thread count, because the numbers would otherwise show how much work other scopes have hidden on the pool. Such a caller reads the configured count as `compute_threads_active` too, because the live count drops while a fork that another scope's write or a save point caused is in progress.

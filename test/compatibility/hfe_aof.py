@@ -87,8 +87,8 @@ OVER_EXPIRED_FIELD = (
 
 class HashExpiryAof(unittest.TestCase):
     def setUp(self):
-        self.server = Server(BINARY, workers=0, arguments=('--keyspace-threads', str(KEYSPACE_THREADS), '--appendonly', 'yes',
-                                                         '--appendfsync', 'always', '--aof-use-rdb-preamble', 'no'),
+        self.server = Server(BINARY, workers=COMPUTE_THREADS, arguments=('--keyspace-threads', str(KEYSPACE_THREADS), '--appendonly', 'yes',
+                                                         '--appendfsync', 'always', '--aof-use-rdb-preamble', 'no') + KEY_ARGUMENTS,
                              queue_ping=KEYSPACE_THREADS > 0)
         self.addCleanup(self.server.close)
         self.server.start()
@@ -298,7 +298,7 @@ class HashExpiryAof(unittest.TestCase):
 
     def test_bounded_hash_retry_and_disjoint_error_do_not_duplicate_trace(self):
         for budget in (16 << 20, (42 << 20) + (256 << 10)):
-            with Server(BINARY, workers=0, arguments=('--keyspace-threads', str(KEYSPACE_THREADS),
+            with Server(BINARY, workers=COMPUTE_THREADS, arguments=('--keyspace-threads', str(KEYSPACE_THREADS),
                         '--keyspace-max-memory', str(budget), '--appendonly', 'yes', '--appendfsync', 'always',
                         '--aof-use-rdb-preamble', 'no') + KEY_ARGUMENTS, queue_ping=KEYSPACE_THREADS > 0) as server:
                 c = server.client()

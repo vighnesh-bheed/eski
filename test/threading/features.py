@@ -2,7 +2,9 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import threading
 import fnmatch
+import os
 from pathlib import Path
+import random
 import signal
 import sys
 import time
@@ -454,7 +456,7 @@ class Features(unittest.TestCase):
         c.call('CLIENT', 'PAUSE', 2000, 'WRITE')
         time.sleep(0.08)
         before = info(c, 'stats')
-        self.assertEqual(self.worker_call('GET', 'live'), b'value')
+        self.assertEqual(self.worker_call('GETRANGE', 'live', 0, -1), b'value')
         submitted = self.submitted()
         self.assertIsNone(c.call_before_ping('GET', 'expired'))
         self.assertIsNone(c.call_before_ping('HGET', 'hash', 'field'))

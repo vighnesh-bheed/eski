@@ -176,7 +176,8 @@ class Replies(unittest.TestCase):
     def setUp(self):
         self.instance = None
         if REFERENCE_PORT is None:
-            self.instance = Server(transport.BINARY, workers=0)
+            self.instance = Server(transport.BINARY, workers=COMPUTE_THREADS,
+                                   arguments=('--keyspace-threads', str(KEYSPACE_THREADS)) if KEYSPACE_THREADS else ())
             self.addCleanup(self.instance.close)
             self.instance.start()
         self.admin = self.connect()
@@ -309,6 +310,8 @@ def main():
     parser.add_argument('--server', type=Path, default=ROOT/'bin/eski')
     parser.add_argument('--reference-port', type=int)
     parser.add_argument('--case', action='append', default=[])
+    parser.add_argument('--keyspace-threads', type=int, default=0)
+    parser.add_argument('--compute-threads', type=int, default=0)
     args = parser.parse_args()
     transport.BINARY = args.server.resolve()
     KEYSPACE_THREADS, COMPUTE_THREADS = args.keyspace_threads, args.compute_threads

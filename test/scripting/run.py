@@ -110,8 +110,9 @@ class Fixture(unittest.TestCase):
         self.client.call('CONFIG', 'SET', name, value)
         self.addCleanup(self.client.call, 'CONFIG', 'SET', name, old)
 
-    def new_server(self, arguments=(), workers=0):
-        instance = Server(BINARY, workers=workers, arguments=arguments)
+    def new_server(self, arguments=(), workers=None):
+        instance = Server(BINARY, workers=COMPUTE_THREADS if workers is None else workers,
+                          arguments=tuple(arguments) if '--keyspace-threads' in arguments else threads() + tuple(arguments))
         self.addCleanup(instance.close)
         return instance.start()
 
@@ -1382,6 +1383,10 @@ class Busy(Fixture):
         self.server.stop()
 
 
+def threads():
+    return ('--keyspace-threads', str(KEYSPACE_THREADS)) if KEYSPACE_THREADS else ()
+
+
 def main(argv=None):
     global BINARY, REFERENCE_PORT, KEYSPACE_THREADS, COMPUTE_THREADS
     parser = argparse.ArgumentParser(description='Original Lua correctness checks; no benchmarks or automatic compilation.')
@@ -1390,6 +1395,8 @@ def main(argv=None):
     parser.add_argument('--case', default='*', help='Class.method glob')
     parser.add_argument('--reference-port', type=int, help='run portable cases against an explicitly isolated localhost reference server')
     parser.add_argument('--timeout', type=int, default=240)
+    parser.add_argument('--keyspace-threads', type=int, default=0)
+    parser.add_argument('--compute-threads', type=int, default=0)
     args = parser.parse_args(argv)
     BINARY = args.server.resolve()
     KEYSPACE_THREADS, COMPUTE_THREADS = args.keyspace_threads, args.compute_threads
