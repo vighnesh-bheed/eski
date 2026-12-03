@@ -216,3 +216,60 @@ value_reply :: proc(v: ^Value, mode: Reply_Mode, options: Format, allocator: mem
 	text, err := serialize(v, options, allocator)
 	return reply_string(text) if err == "" else reply_error(err)
 }
+
+render_reply :: proc(reply: Reply, protocol: int, allocator := context.allocator) -> (string, string) {
+	b: Buffer
+	buffer_init(&b, allocator)
+	defer delete(b.bytes)
+	write_reply(&b, reply, protocol)
+	if b.error != "" {
+		return "", b.error
+	}
+	text, ok := copy_text(string(b.bytes[:]), allocator)
+	return text, "" if ok else OUT_OF_MEMORY
+}
+
+write_reply :: proc(b: ^Buffer, reply: Reply, protocol: int) {
+	switch reply.kind {
+	case .Nil:
+		buffer_add(b, "_\r\n" if protocol == 3 else "$-1\r\n")
+	case .Status, .Error:
+		buffer_byte(b, '+' if reply.kind == .Status else '-')
+		buffer_add(b, reply.text)
+		buffer_add(b, "\r\n")
+	case .String:
+		write_bulk(b, reply.text)
+	case .Integer:
+		buffer_byte(b, ':')
+		buffer_integer(b, reply.integer)
+		buffer_add(b, "\r\n")
+	case .Double:
+		buf: [64]u8
+		text := resp_double(buf[:], reply.double)
+		if protocol == 3 {
+			buffer_byte(b, ',')
+			buffer_add(b, text)
+			buffer_add(b, "\r\n")
+		} else {
+			write_bulk(b, text)
+		}
+	case .Boolean:
+		buffer_add(b, "#t\r\n" if reply.boolean else "#f\r\n")
+	case .Array, .Map:
+		is_map := reply.kind == .Map
+		buffer_byte(b, '%' if is_map else '*')
+		buffer_integer(b, i64(len(reply.items) / (2 if is_map else 1)))
+		buffer_add(b, "\r\n")
+		for child in reply.items {
+			write_reply(b, child, protocol)
+		}
+	}
+}
+
+write_bulk :: proc(b: ^Buffer, text: string) {
+	buffer_byte(b, '$')
+	buffer_integer(b, i64(len(text)))
+	buffer_add(b, "\r\n")
+	buffer_add(b, text)
+	buffer_add(b, "\r\n")
+}

@@ -254,3 +254,21 @@ resp_double :: proc(dst: []u8, n: f64) -> string {
 	count := fpconv.format_double(dst, n)
 	return string(dst[:count])
 }
+
+serialize_path_matches :: proc(matches: []Match, allocator: mem.Allocator) -> (string, bool) {
+	b: Buffer
+	buffer_init(&b, allocator)
+	defer delete(b.bytes)
+	buffer_byte(&b, '[')
+	for match, i in matches {
+		if i != 0 {
+			buffer_byte(&b, ',')
+		}
+		write_value(&b, match.value, {}, 0)
+	}
+	buffer_byte(&b, ']')
+	if b.error != "" {
+		return "", false
+	}
+	return copy_text(string(b.bytes[:]), allocator)
+}
