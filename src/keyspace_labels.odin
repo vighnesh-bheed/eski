@@ -129,6 +129,21 @@ label_mix :: proc "contextless" (x: u64) -> u64 {
 	return z ~ (z >> 31)
 }
 
+label_stream_save :: proc() {
+	dst := &label_server_stream
+	if owner_stream_cur != nil {
+		dst = owner_stream_cur
+	} else if label_stream_owner >= 0 {
+		dst = &label_streams[label_stream_owner]
+	}
+	dst.main = rng_state
+	dst.hash = ht.random_state
+	dst.list = lp.random_state
+	dst.set = st.set_random_state
+	dst.zset = zt.sl_rng
+	dst.ready = true
+}
+
 label_stream_put :: proc(s: ^Label_Stream) {
 	rng_state = s.main
 	ht.random_state = s.hash

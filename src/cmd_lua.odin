@@ -34,6 +34,8 @@ Lua_Invocation :: struct {
 	argv: [][]u8,
 	function: bool,
 	db: ^Db,
+	outer_db: ^Db,
+	outer_db_expired: bool,
 	allow_oom: bool,
 	loading: bool,
 	propagation: i32,
@@ -643,6 +645,7 @@ lua_invoke :: proc(client: ^Conn, argv: [][]u8, numkeys: int, text: []u8, readon
 		run.debug.child = debug_child
 	}
 	saved_stat, saved_db, saved_touch, saved_ps, saved_deny := stat_cur, db_cur, store_no_touch, ps_exec, deny_blocking
+	run.outer_db = saved_db
 	lua_active = &run
 	ps_exec, deny_blocking = client, true
 	owned_effect_group := aof.feed && !aof.in_tx
