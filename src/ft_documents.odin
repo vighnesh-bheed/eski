@@ -46,6 +46,23 @@ search_text_number :: proc(bytes: []u8) -> (f64, bool) {
 	return fi.number_parse(string(bytes))
 }
 
+search_row_document :: proc(row: ^Search_Row, on_json: bool) -> rawptr {
+	if !row.resolved || search_order_whole() {
+		row.document = search_document_exact(row.scope, row.key, on_json)
+		row.resolved = true
+		search_work_note(.Documents)
+	}
+	return row.document
+}
+
+search_row_hash :: proc(row: ^Search_Row) -> ht.Hash {
+	return ht.Hash(search_row_document(row, false))
+}
+
+search_row_json :: proc(row: ^Search_Row) -> ^Json_Object {
+	return cast(^Json_Object)search_row_document(row, true)
+}
+
 Search_Json_Source :: struct {
 	text:     string,
 	path:     jsondoc.Path,

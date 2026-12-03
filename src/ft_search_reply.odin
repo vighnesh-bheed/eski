@@ -5,6 +5,7 @@ import fi "ftindex"
 import ht "hashtype"
 import lp "listpack"
 import "retrieve"
+import "text"
 import zt "zsettype"
 
 @(private = "file")
@@ -14,6 +15,60 @@ search_reply_clean_error :: proc(s: string) -> string {
 		buf[i] = ' ' if c == '\r' || c == '\n' else c
 	}
 	return string(buf)
+}
+
+search_row_sort_value :: proc(row: ^Search_Row, spec: Search_Sort, now: u64, source: ^Search_Json_Source) -> Search_Sort_Value {
+	switch spec.kind {
+	case .Score:
+		return {true, row.score, ""}
+	case .Id:
+		return {}
+	case .Distance:
+		if value, found := search_row_distance(row, spec.field); found {
+			return {true, value, ""}
+		}
+	case .Numeric, .Text:
+		if spec.on_json {
+			if value, ok := search_json_source_sort_value(search_row_json(row), source, spec.kind == .Numeric); ok {
+				if spec.kind == .Numeric {
+					return {true, value.(f64), ""}
+				}
+				return {true, 0, value.(string)}
+			}
+			return {}
+		}
+		if spec.kind == .Numeric && source != nil && source.numbers != nil {
+			if value, held := search_number_column_value(source.numbers, row.id); held {
+				return {true, value, ""}
+			}
+		}
+		h := search_row_hash(row)
+		if h == nil {
+			return {}
+		}
+		field, state := ht.get(h, transmute([]u8)spec.field, now, false)
+		if .Live not_in state {
+			return {}
+		}
+		if spec.kind == .Numeric {
+			v, ok := search_hash_number(field)
+			return {ok, v, ""}
+		}
+		numeric: [lp.DECIMAL_BUFFER_BYTES]u8
+		bytes := ht.value_bytes(field, &numeric)
+		if spec.fold_text {
+			folded := make([dynamic]u8, 0, len(bytes), context.temp_allocator)
+			text.fold(bytes, nil, &folded)
+			return {true, 0, string(folded[:])}
+		}
+		if field.is_int {
+			owned := make([]u8, len(bytes), context.temp_allocator)
+			copy(owned, bytes)
+			return {true, 0, string(owned)}
+		}
+		return {true, 0, string(bytes)}
+	}
+	return {}
 }
 
 search_row_before :: proc(a, b: Search_Row, ctx: rawptr) -> bool {

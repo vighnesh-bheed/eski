@@ -162,6 +162,17 @@ ft_value_same :: proc(left, right: FT_Value) -> bool {
 	return false
 }
 
+ft_stored_audit :: proc(row: ^FT_Row, col: FT_Column, now: u64, value: FT_Value, state: FT_Stored_State) {
+	when SEARCH_LIVENESS_AUDIT {
+		if state != .Held {
+			return
+		}
+		if !ft_value_same(value, ft_load_value(row, col, now)) {
+			store_fatal("search store audit: a value held by the index differs from the stored document")
+		}
+	}
+}
+
 ft_pipeline_cells :: proc(pipeline: ^FT_Pipeline, extra: int) -> int {
 	n := extra + int(pipeline.add_scores)
 	count: for &step in pipeline.steps {

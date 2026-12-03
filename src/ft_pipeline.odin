@@ -7,6 +7,7 @@ import "core:strings"
 import fi "ftindex"
 import ht "hashtype"
 import lp "listpack"
+import "text"
 
 FT_Row :: struct {
 	doc: Search_Row,
@@ -134,6 +135,58 @@ FT_Fold_Memo :: struct {
 FT_Group_Memo :: struct {
 	text:  string,
 	group: int,
+}
+
+ft_load_value :: proc(row: ^FT_Row, col: FT_Column, now: u64, memo: ^FT_Fold_Memo = nil) -> FT_Value {
+	if col.source == "__key" {
+		return row.doc.key
+	}
+	h := search_row_hash(&row.doc)
+	if h == nil {
+		return nil
+	}
+	search_work_note(.Fields)
+	value, status := ht.get(h, transmute([]u8)col.source, now, false)
+	if .Live not_in status {
+		return nil
+	}
+	if col.numeric {
+		if n, ok := search_hash_number(value); ok {
+			return n
+		}
+		return nil
+	}
+	buf: [lp.DECIMAL_BUFFER_BYTES]u8
+	bytes := ht.value_bytes(value, &buf)
+	if col.fold {
+		slot := -1
+		if memo != nil && !value.is_int && len(bytes) > 0 && len(bytes) <= FT_FOLD_MEMO_BYTES {
+			mixed := u32(2166136261)
+			for b in bytes {
+				mixed = (mixed ~ u32(b)) * 16777619
+			}
+			slot = int(mixed & (FT_MEMO_SLOTS - 1))
+			if memo.raw[slot] == string(bytes) {
+				return memo.folded[slot]
+			}
+			if memo.raw[slot] != "" {
+				slot = int((mixed >> FT_MEMO_SHIFT) & (FT_MEMO_SLOTS - 1))
+				if memo.raw[slot] == string(bytes) {
+					return memo.folded[slot]
+				}
+			}
+		}
+		folded := make([dynamic]u8, 0, len(bytes), context.temp_allocator)
+		text.fold(bytes, nil, &folded)
+		if slot >= 0 {
+			memo.raw[slot], memo.folded[slot] = string(bytes), string(folded[:])
+		}
+		return string(folded[:])
+	}
+	if value.is_int {
+		return strings.clone(string(bytes), context.temp_allocator)
+	}
+	return string(bytes)
 }
 
 FT_Hash_Load :: struct {
