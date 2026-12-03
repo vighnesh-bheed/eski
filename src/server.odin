@@ -382,6 +382,9 @@ server_relisten :: proc() -> bool {
 }
 
 epoll_set :: proc(fd: linux.Fd, op: linux.EPoll_Ctl_Opcode, want_out: bool, id: i64) -> linux.Errno {
+	when sysclock.SIMULATION {
+		return .NONE
+	}
 	ev := linux.EPoll_Event {
 		events = {.IN, .OUT} if want_out else {.IN},
 		data = {u64 = u64(u32(fd)) | u64(u32(id)) << 32},
@@ -568,7 +571,11 @@ conn_close :: proc(c: ^Conn) {
 		access_conn_closed(c)
 	}
 	transport_connection_close(c)
-	linux.close(c.fd)
+	when sysclock.SIMULATION {
+		simulation_transport.close(c.fd)
+	} else {
+		linux.close(c.fd)
+	}
 	if int(c.fd) < len(srv.conns) {
 		srv.conns[c.fd] = nil
 	}

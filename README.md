@@ -230,7 +230,7 @@ The running executable registers **237 top-level commands** and **333 commands i
 
 ## Direction and licence
 
-Every command group of a single node is implemented and verified as described above. Eski is now growing into a single-node memory engine for AI applications: vector sets, the search interface that the LangChain and LlamaIndex integrations use, full-text and hybrid retrieval, and simulation testing of durability, each built on foundations proven in isolation first. [ROADMAP.md](ROADMAP.md) gives the order, what each milestone adds and the evidence that closes it. Distributed management is outside this node and belongs to a separate layer.
+Eski provides [vector sets](docs/vector-sets.md), [JSON documents](docs/json.md) and [full-text, vector and hybrid search](docs/search.md) over hashes and JSON. The search guide describes the tested redisvl, LangChain Redis and LlamaIndex Redis flows and how to rerun them. The [simulation runner](docs/simulation.md) exercises deterministic I/O and runs native AOF restart checks. Combined search and JSON qualification and long simulation runs remain ahead. Distributed management belongs to a separate layer. [Roadmap](ROADMAP.md)
 
 Eski is licensed under [Apache-2.0](LICENSE). Third-party components retain their own terms, recorded in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
