@@ -5,6 +5,7 @@ import "base:intrinsics"
 import "hll"
 import "core:math"
 import "core:slice"
+import "core:strings"
 import fi "ftindex"
 
 FT_Reducer_Kind :: enum u8 {
@@ -44,6 +45,23 @@ FT_Reducer_Descriptor :: struct {
 	finish:    FT_Reducer_Finish_Proc,
 }
 
+@(private = "file")
+ft_reducer_builtin := [13]FT_Reducer_Descriptor {
+	{name = "COUNT", id = .Count, order_use = .Sort, parse = ft_count_parse, row = ft_count_row, finish = ft_count_finish},
+	{name = "SUM", id = .Sum, property = true, order_use = .Sort, value = ft_sum_value, finish = ft_sum_finish},
+	{name = "AVG", id = .Avg, property = true, order_use = .Sort, value = ft_sum_value, finish = ft_avg_finish},
+	{name = "MIN", id = .Min, property = true, order_use = .Sort, value = ft_min_value, finish = ft_min_finish},
+	{name = "MAX", id = .Max, property = true, order_use = .Sort, value = ft_max_value, finish = ft_max_finish},
+	{name = "COUNT_DISTINCT", id = .Count_Distinct, property = true, order_use = .Sort, value = ft_distinct_value, finish = ft_distinct_finish},
+	{name = "COUNT_DISTINCTISH", id = .Count_Distinctish, property = true, order_use = .Sort, value = ft_distinctish_value, finish = ft_distinctish_finish},
+	{name = "TOLIST", id = .To_List, property = true, order_use = .Sort, value = ft_tolist_value, finish = ft_values_finish},
+	{name = "FIRST_VALUE", id = .First_Value, property = true, order_use = .Reducer, parse = ft_first_value_parse, row = ft_first_value_row, finish = ft_first_value_finish},
+	{name = "STDDEV", id = .Stddev, property = true, order_use = .Sort, value = ft_stddev_value, finish = ft_stddev_finish},
+	{name = "QUANTILE", id = .Quantile, property = true, order_use = .Sort, parse = ft_quantile_parse, value = ft_quantile_value, finish = ft_quantile_finish},
+	{name = "RANDOM_SAMPLE", id = .Random_Sample, property = true, order_use = .Sort, parse = ft_random_sample_parse, value = ft_random_sample_value, finish = ft_values_finish},
+	{name = "COLLECT", id = .Collect, nests = true, order_use = .Sort, parse = ft_collect_parse, row = ft_collect_row, finish = ft_collect_reduce_finish},
+}
+
 FT_REDUCERS_EXTRA :: 8
 
 @(private = "file")
@@ -51,6 +69,44 @@ ft_reducer_extra: [FT_REDUCERS_EXTRA]FT_Reducer_Descriptor
 
 @(private = "file")
 ft_reducer_extra_count: int
+
+ft_reducer_named :: proc "contextless" (upper: string) -> ^FT_Reducer_Descriptor {
+	for &d in ft_reducer_builtin {
+		if upper == d.name {
+			return &d
+		}
+	}
+	for &d in ft_reducer_extra[:ft_reducer_extra_count] {
+		if upper == d.name {
+			return &d
+		}
+	}
+	return nil
+}
+
+ft_reducer_descriptor :: proc "contextless" (id: FT_Reducer_Kind) -> ^FT_Reducer_Descriptor {
+	for &d in ft_reducer_builtin {
+		if d.id == id {
+			return &d
+		}
+	}
+	for &d in ft_reducer_extra[:ft_reducer_extra_count] {
+		if d.id == id {
+			return &d
+		}
+	}
+	return nil
+}
+
+ft_reducer_register :: proc "contextless" (d: FT_Reducer_Descriptor) -> bool {
+	if d.name == "" || d.id == .Unknown || d.finish == nil || (d.row == nil && d.value == nil) || (!d.property && d.row == nil) ||
+	   ft_reducer_extra_count == FT_REDUCERS_EXTRA || ft_reducer_descriptor(d.id) != nil || ft_reducer_named(d.name) != nil {
+		return false
+	}
+	ft_reducer_extra[ft_reducer_extra_count] = d
+	ft_reducer_extra_count += 1
+	return true
+}
 
 ft_reducer_unregister :: proc "contextless" (id: FT_Reducer_Kind) -> bool {
 	for i in 0 ..< ft_reducer_extra_count {
@@ -79,6 +135,54 @@ FT_Reducer :: struct {
 }
 
 FT_Object :: distinct []FT_Cell
+
+ft_reducer_parse :: proc(args: [][]u8, at: ^int) -> (FT_Reducer, string) {
+	if at^ == len(args) {
+		return {}, ft_argument_error("REDUCE", SEARCH_MISSING_ARGUMENT)
+	}
+	original := ft_token(args[at^])
+	name := strings.to_upper(original, context.temp_allocator)
+	at^ += 1
+	r: FT_Reducer
+	r.descriptor = ft_reducer_named(name)
+	params, err := search_counted_args(args, at, "REDUCE", context.temp_allocator)
+	if err != "" {
+		return {}, err
+	}
+	if r.descriptor == nil {
+		return {}, ft_error("SEARCH_REDUCER_NOT_FOUND No such reducer: ", original)
+	}
+	r.kind = r.descriptor.id
+	if at^ + 1 < len(args) && eq_nocase(args[at^], "as") {
+		r.name = ft_token(args[at^+1])
+		at^ += 2
+	} else {
+		key := make([dynamic]u8, context.temp_allocator)
+		append(&key, "__generated_alias")
+		append(&key, ..transmute([]u8)strings.to_lower(name, context.temp_allocator))
+		for arg, i in params {
+			if i != 0 {
+				append(&key, ',')
+			}
+			lower := strings.to_lower(ft_property(ft_token(arg)), context.temp_allocator)
+			append(&key, ..transmute([]u8)lower)
+		}
+		r.name = string(key[:])
+	}
+	d := r.descriptor
+	if d.property {
+		if len(params) == 0 {
+			return {}, ft_error("SEARCH_PARSE_ARGS Missing arguments for ", name)
+		}
+		r.property = ft_property(ft_token(params[0]))
+	}
+	if d.parse != nil {
+		if parse_error := d.parse(&r, params); parse_error != "" {
+			return {}, parse_error
+		}
+	}
+	return r, ""
+}
 
 @(private = "file")
 ft_count_parse :: proc(r: ^FT_Reducer, params: [][]u8) -> string {
@@ -364,6 +468,25 @@ ft_collect_row :: proc(r: ^FT_Reducer, state: ^FT_Reduction, row: ^FT_Row, value
 }
 
 @(private = "file")
+ft_first_value_row :: proc(r: ^FT_Reducer, state: ^FT_Reduction, row: ^FT_Row, value: FT_Value) {
+	best: FT_Value
+	better := state.count == 0
+	if len(r.order) != 0 {
+		best, _ = ft_cell_get(row.cells[:], r.order[0].name)
+		if best != nil && state.sort == nil {
+			better = true
+		} else if best != nil {
+			cmp := ft_compare(best, state.sort)
+			better = cmp > 0 if r.order[0].desc else cmp < 0
+		}
+	}
+	if better {
+		state.value, state.sort = value, best
+	}
+	state.count += 1
+}
+
+@(private = "file")
 ft_reduce_key :: proc(r: ^FT_Reducer, value: FT_Value) -> []u8 {
 	if cap(r.scratch) == 0 {
 		r.scratch = make([dynamic]u8, 0, 64, context.temp_allocator)
@@ -371,6 +494,44 @@ ft_reduce_key :: proc(r: ^FT_Reducer, value: FT_Value) -> []u8 {
 	clear(&r.scratch)
 	ft_group_value_key(&r.scratch, value)
 	return r.scratch[:]
+}
+
+@(private = "file")
+ft_reduce_distinct :: proc(r: ^FT_Reducer, state: ^FT_Reduction, value: FT_Value, keep: bool) {
+	if bits, numeric := ft_number_key(value); numeric && !search_order_whole() {
+		if added, good := ft_number_set_add(&state.numbers, bits); good {
+			if added && keep {
+				if state.values == nil {
+					state.values = make([dynamic]FT_Value, context.temp_allocator)
+				}
+				append(&state.values, value)
+			}
+			return
+		}
+	}
+	if state.seen == nil {
+		state.seen = make(map[string]bool, context.temp_allocator)
+	}
+	key := string(ft_reduce_key(r, value))
+	if key not_in state.seen {
+		state.seen[strings.clone(key, context.temp_allocator)] = true
+		if keep {
+			if state.values == nil {
+				state.values = make([dynamic]FT_Value, context.temp_allocator)
+			}
+			append(&state.values, value)
+		}
+	}
+}
+
+@(private = "file")
+ft_distinct_value :: proc(r: ^FT_Reducer, state: ^FT_Reduction, value: FT_Value) {
+	ft_reduce_distinct(r, state, value, false)
+}
+
+@(private = "file")
+ft_tolist_value :: proc(r: ^FT_Reducer, state: ^FT_Reduction, value: FT_Value) {
+	ft_reduce_distinct(r, state, value, true)
 }
 
 @(private = "file")
@@ -405,6 +566,60 @@ ft_random_sample_value :: proc(r: ^FT_Reducer, state: ^FT_Reduction, value: FT_V
 		if at < r.size {
 			state.values[at] = value
 		}
+	}
+}
+
+@(private = "file")
+ft_reduce_number :: proc(state: ^FT_Reduction, value: FT_Value) -> (f64, bool) {
+	n, ok := ft_number(value)
+	if !ok || math.is_nan(n) {
+		return 0, false
+	}
+	state.count += 1
+	return n, true
+}
+
+@(private = "file")
+ft_sum_value :: proc(r: ^FT_Reducer, state: ^FT_Reduction, value: FT_Value) {
+	if n, ok := ft_reduce_number(state, value); ok {
+		state.sum += n
+	}
+}
+
+@(private = "file")
+ft_min_value :: proc(r: ^FT_Reducer, state: ^FT_Reduction, value: FT_Value) {
+	if n, ok := ft_reduce_number(state, value); ok {
+		if current, live := state.value.(f64); !live || n < current {
+			state.value = n
+		}
+	}
+}
+
+@(private = "file")
+ft_max_value :: proc(r: ^FT_Reducer, state: ^FT_Reduction, value: FT_Value) {
+	if n, ok := ft_reduce_number(state, value); ok {
+		if current, live := state.value.(f64); !live || n > current {
+			state.value = n
+		}
+	}
+}
+
+@(private = "file")
+ft_stddev_value :: proc(r: ^FT_Reducer, state: ^FT_Reduction, value: FT_Value) {
+	if n, ok := ft_reduce_number(state, value); ok {
+		delta := n - state.mean
+		state.mean += delta / f64(state.count)
+		state.m2 += delta * (n - state.mean)
+	}
+}
+
+@(private = "file")
+ft_quantile_value :: proc(r: ^FT_Reducer, state: ^FT_Reduction, value: FT_Value) {
+	if n, ok := ft_reduce_number(state, value); ok {
+		if state.samples == nil {
+			state.samples = make([dynamic]f64, context.temp_allocator)
+		}
+		append(&state.samples, n)
 	}
 }
 
@@ -465,6 +680,11 @@ ft_quantile_finish :: proc(r: ^FT_Reducer, state: ^FT_Reduction) -> FT_Value {
 	if len(state.samples) == 0 { return math.nan_f64() }
 	slice.sort(state.samples[:])
 	return state.samples[clamp(int(math.ceil(r.fraction * f64(len(state.samples)))) - 1, 0, len(state.samples)-1)]
+}
+
+@(private = "file")
+ft_collect_reduce_finish :: proc(r: ^FT_Reducer, state: ^FT_Reduction) -> FT_Value {
+	return ft_collect_finish(r, state.collect[:])
 }
 
 ft_approx_distinct :: proc(registers: ^[1024]u8) -> f64 {

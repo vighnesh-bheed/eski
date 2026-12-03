@@ -1,6 +1,7 @@
 package main
 
 import "core:strings"
+import fi "ftindex"
 
 FT_AGGREGATE_LIMIT :: 2_147_483_648
 FT_CURSOR_COUNT :: 1000
@@ -114,6 +115,236 @@ ft_pipeline_has_limit :: proc(pipeline: ^FT_Pipeline) -> bool {
 		}
 	}
 	return false
+}
+
+ft_pipeline_parse :: proc(args: [][]u8, hybrid: bool, out: ^FT_Pipeline, hybrid_request: ^FT_Hybrid_Request = nil, on_json := false) -> string {
+	a := context.temp_allocator
+	ft_config_search_options(&out.search)
+	out.steps = make([dynamic]FT_Pipeline_Step, a)
+	projected := false
+	has_params := false
+	collect_depth := 0
+	for at := 0; at < len(args); {
+		position := at
+		token := strings.to_upper(ft_token(args[at]), a)
+		at += 1
+		switch token {
+		case "LOAD":
+			if projected && !hybrid {
+				return "SEARCH_QUERY_BAD LOAD cannot be applied after projectors or reducers"
+			}
+			step := FT_Pipeline_Step{kind = .Load}
+			if at < len(args) && ft_token(args[at]) == "*" {
+				step.all = true
+				at += 1
+			} else {
+				fields, err := search_counted_args(args, &at, "LOAD", a)
+				if err != "" {
+					return err
+				}
+				if hybrid && len(fields) == 0 {
+					return "SEARCH_PARSE_ARGS Bad arguments for LOAD: Expected number of fields or `*`"
+				}
+				step.fields, err = ft_load_fields(fields)
+				if err != "" {
+					return err
+				}
+			}
+			append(&out.steps, step)
+		case "APPLY", "FILTER":
+			if at == len(args) {
+				return ft_argument_error(token, SEARCH_MISSING_ARGUMENT)
+			}
+			step := FT_Pipeline_Step{kind = .Apply if token == "APPLY" else .Filter}
+			expr := ft_token(args[at])
+			at += 1
+			if step.kind == .Apply {
+				projected = true
+				step.name = expr
+				if at < len(args) && eq_nocase(args[at], "as") {
+					if at + 1 == len(args) {
+						return "SEARCH_PARSE_ARGS APPLY requires an AS alias"
+					}
+					step.name = ft_token(args[at+1])
+					at += 2
+				}
+			}
+			err: string
+			step.expr, err = ft_expr_parse(expr)
+			if err != "" {
+				return err
+			}
+			out.search.execute_options.track_matches = out.search.execute_options.track_matches || ft_expr_tracks_matches(step.expr)
+			append(&out.steps, step)
+		case "GROUPBY":
+			projected = true
+			step := FT_Pipeline_Step{kind = .Group}
+			fields, err := search_counted_args(args, &at, token, a)
+			if err != "" {
+				return err
+			}
+			step.fields = make([]Search_Return_Field, len(fields), a)
+			for field, i in fields {
+				name := ft_token(field)
+				if len(name) == 0 || name[0] != '@' {
+					return ft_error("SEARCH_PARSE_ARGS Bad arguments for GROUPBY: Unknown property `", name, "`. Did you mean `@", name, "`?")
+				}
+				name = ft_property(name)
+				step.fields[i] = {name, name}
+			}
+			reducers := make([dynamic]FT_Reducer, a)
+			collect := false
+			for at < len(args) && eq_nocase(args[at], "reduce") {
+				at += 1
+				reducer, reducer_error := ft_reducer_parse(args, &at)
+				if reducer_error != "" {
+					return reducer_error
+				}
+				collect = collect || reducer.descriptor.nests
+				append(&reducers, reducer)
+			}
+			collect_depth += int(collect)
+			if collect_depth > 32 {
+				return "SEARCH_PARSE_ARGS Aggregation nesting limit exceeded"
+			}
+			step.reducers = reducers[:]
+			append(&out.steps, step)
+		case "SORTBY":
+			if out.sorted {
+				return "SEARCH_PARSE_ARGS Multiple SORTBY steps are not allowed. Sort multiple fields in a single step"
+			}
+			out.sorted = true
+			step := FT_Pipeline_Step{kind = .Sort}
+			tokens, err := search_counted_args(args, &at, token, a)
+			if err != "" {
+				return err
+			}
+			if step.order, err = ft_sort_fields(tokens); err != "" {
+				return err
+			}
+			if at < len(args) && eq_nocase(args[at], "max") {
+				at += 1
+				if at == len(args) {
+					return ft_argument_error("MAX", SEARCH_MISSING_ARGUMENT)
+				}
+				value, ok := search_number(args[at])
+				if !ok {
+					return ft_argument_error("MAX", SEARCH_INVALID_ARGUMENT)
+				}
+				if value < 0 || value > FT_AGGREGATE_LIMIT {
+					return ft_argument_error("MAX", SEARCH_ARGUMENT_BOUNDS)
+				}
+				step.maximum = int(value)
+				at += 1
+			}
+			append(&out.steps, step)
+		case "LIMIT":
+			off, take, err := ft_aggregate_limit(args[at:], hybrid)
+			if err != "" {
+				return err
+			}
+			at += 2
+			append(&out.steps, FT_Pipeline_Step{kind = .Limit, offset = off, count = take})
+		case "WITHCURSOR":
+			if err := ft_cursor_options(args, &at, &out.cursor); err != "" {
+				return err
+			}
+		case "PARAMS":
+			pairs, err := search_counted_args(args, &at, token, a)
+			if err != "" {
+				return err
+			}
+			if has_params {
+				return "SEARCH_ADD_ARGS Multiple PARAMS are not allowed. Parameters can be defined only once"
+			}
+			has_params = true
+			out.search.query_options.params, err = search_params(pairs, a)
+			if err != "" {
+				return err
+			}
+		case "INKEYS":
+			if hybrid || !on_json {
+				return ft_unknown_argument(args, position)
+			}
+			keys, err := search_counted_args(args, &at, token, a)
+			if err != "" {
+				return err
+			}
+			out.search.has_in_keys = true
+			out.search.in_keys = keys
+		case "DIALECT":
+			if hybrid {
+				return FT_HYBRID_DIALECT_ERROR
+			}
+			if at == len(args) {
+				return "SEARCH_PARSE_ARGS Need an argument for DIALECT"
+			}
+			value, ok := search_number(args[at])
+			if !ok || value < 1 || value > 4 {
+				return "SEARCH_PARSE_ARGS DIALECT requires a non negative integer >=1 and <= 4"
+			}
+			out.search.query_options.dialect = int(value)
+			at += 1
+		case "TIMEOUT":
+			if at == len(args) {
+				return "SEARCH_PARSE_ARGS Need argument for TIMEOUT"
+			}
+			value, ok := search_number(args[at])
+			if !ok || value < 0 {
+				return "SEARCH_PARSE_ARGS TIMEOUT requires a non negative integer"
+			}
+			out.search.timeout_ms = value
+			at += 1
+		case "WITHCOUNT", "WITHOUTCOUNT":
+			if len(out.steps) > 0 {
+				if out.steps[len(out.steps)-1].kind != .Sort {
+					return ft_unknown_argument(args, position)
+				}
+			}
+			out.count_all = token == "WITHCOUNT"
+		case "COMBINE", "EXPLAINSCORE":
+			if !hybrid {
+				return ft_unknown_argument(args, position)
+			}
+			if token == "EXPLAINSCORE" {
+				hybrid_request.explain = true
+			} else if err := ft_hybrid_combine(args, &at, hybrid_request); err != "" {
+				return err
+			}
+		case "NOSORT":
+			if !hybrid {
+				return ft_unknown_argument(args, position)
+			}
+			out.no_sort = true
+		case "ADDSCORES", "VERBATIM", "NOSTOPWORDS", "SCORER", "LANGUAGE", "FORMAT":
+			if hybrid || (len(out.steps) != 0 && !(on_json && token == "FORMAT")) {
+				if hybrid {
+					return ft_error("SEARCH_PARSE_ARGS ", ft_token(args[position]), ": Unknown argument")
+				}
+				return ft_unknown_argument(args, position)
+			}
+			err := ft_pipeline_search_option(out, token, args, &at)
+			if err != "" {
+				return err
+			}
+		case:
+			if hybrid {
+				return ft_error("SEARCH_PARSE_ARGS ", ft_token(args[position]), ": Unknown argument")
+			}
+			return ft_unknown_argument(args, position)
+		}
+	}
+	if out.no_sort && out.sorted {
+		return "SEARCH_PARSE_ARGS NOSORT is not allowed with SORTBY"
+	}
+	if out.scorer != "" {
+		kind, ok := fi.scorer_kind(out.scorer)
+		if !ok {
+			return ft_error("SEARCH_QUERY_BAD No such scorer ", out.scorer)
+		}
+		out.search.execute_options.scorer_kind = kind
+	}
+	return ""
 }
 
 ft_pipeline_search_option :: proc(out: ^FT_Pipeline, token: string, args: [][]u8, at: ^int) -> string {
