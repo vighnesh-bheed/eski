@@ -560,6 +560,31 @@ index_bytes :: proc "contextless" (s: Vset) -> int {
 	return s.lab.owners.index.bytes
 }
 
+has_scope :: proc "contextless" (s: Vset, l: lbl.Id, o: Owner) -> bool {
+	return part_at_scope(s, l, o) != nil
+}
+
+scope_card :: proc "contextless" (s: Vset, l: lbl.Id, o: Owner) -> int {
+	p := part_at_scope(s, l, o)
+	return 0 if p == nil else p.count
+}
+
+scope_memory :: proc "contextless" (s: Vset, l: lbl.Id, o: Owner) -> int {
+	if o == SHARED {
+		return label_memory(s, l)
+	}
+	scope := owner_scope(s, o)
+	p := scope_part_at(scope, l)
+	if p == nil {
+		return 0
+	}
+	n := part_footprint(s, p)
+	if scope.parts[0] == p {
+		n += scope_overhead(scope)
+	}
+	return n
+}
+
 owner_memory :: proc "contextless" (s: Vset, o: Owner) -> int {
 	scope := owner_scope(s, o)
 	if scope == nil {
@@ -570,6 +595,35 @@ owner_memory :: proc "contextless" (s: Vset, o: Owner) -> int {
 		n += part_footprint(s, scope.parts[i])
 	}
 	return n
+}
+
+owner_card :: proc "contextless" (s: Vset, o: Owner) -> int {
+	scope := owner_scope(s, o)
+	if scope == nil {
+		return 0
+	}
+	n := 0
+	for i in 0 ..< scope.part_len {
+		n += scope.parts[i].count
+	}
+	return n
+}
+
+owner_labels :: proc(s: Vset, o: Owner, out: ^[dynamic]lbl.Id) {
+	scope := owner_scope(s, o)
+	if scope == nil {
+		return
+	}
+	for i in 0 ..< scope.part_len {
+		append(out, scope.parts[i].label)
+	}
+}
+
+owner_count :: proc "contextless" (s: Vset) -> int {
+	if s == nil || s.lab == nil || s.lab.owners == nil {
+		return 0
+	}
+	return int(s.lab.owners.slot_len)
 }
 
 remove_scope :: proc(s: Vset, l: lbl.Id, o: Owner) -> (removed: int, ch: Change) {
@@ -663,6 +717,43 @@ owner_part_move :: proc(src: Vset, dst: Vset, p: ^Part_Head, dscope: ^Owner_Scop
 		owner_scope_drop(src, sscope)
 	}
 	return .None
+}
+
+split_scope :: proc(s: Vset, l: lbl.Id, o: Owner) -> (out: Vset, ch: Change, err: Error) {
+	write_fence(s)
+	if o == SHARED {
+		return split_label(s, l)
+	}
+	if s == nil || s.lab == nil {
+		return nil, ch, .Invalid_Parameter
+	}
+	p := part_at_scope(s, l, o)
+	if p == nil {
+		return nil, ch, .Element_Not_Found
+	}
+	if out, err = split_target(s); err != .None {
+		return nil, ch, err
+	}
+	didx: ^Owner_Index
+	if didx, err = owners_attach(out); err != .None {
+		destroy(out)
+		return nil, ch, err
+	}
+	dscope: ^Owner_Scope
+	if dscope, err = owner_scope_make(out, didx, o); err != .None {
+		destroy(out)
+		return nil, ch, err
+	}
+	if err = owner_part_move(s, out, p, dscope); err != .None {
+		destroy(out)
+		return nil, ch, err
+	}
+	owners_trim(s)
+	out.version = 0
+	ch.found = true
+	ch.label_gone = true
+	ch.emptied = s.lab.total == 0
+	return out, ch, .None
 }
 
 owners_clash :: proc "contextless" (dst: Vset, src: Vset) -> bool {

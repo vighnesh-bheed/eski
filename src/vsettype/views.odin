@@ -1,6 +1,7 @@
 package vsettype
 
 import "../hnsw"
+import "../rax"
 import "../vmath"
 
 Raw_Embedding :: struct {
@@ -88,6 +89,42 @@ lex_compare :: proc "contextless" (a: []u8, b: []u8) -> int {
 		return 0
 	}
 	return -1 if len(a) < len(b) else 1
+}
+
+lex_range :: proc(s: Vset, start: Lex_Bound, end: Lex_Bound, count: int, out: ^[dynamic]u32) {
+	if s == nil || s.lab != nil || count == 0 || start.kind == .Max || end.kind == .Min {
+		return
+	}
+	it: rax.Iterator
+	rax.start(&it, s.names)
+	defer rax.stop(&it)
+	switch start.kind {
+	case .Min, .Max:
+		rax.seek(&it, "^")
+	case .Inclusive:
+		rax.seek(&it, ">=", start.value)
+	case .Exclusive:
+		rax.seek(&it, ">", start.value)
+	}
+	taken := 0
+	for rax.next(&it) {
+		key := rax.key(&it)
+		#partial switch end.kind {
+		case .Inclusive:
+			if lex_compare(key, end.value) > 0 {
+				return
+			}
+		case .Exclusive:
+			if lex_compare(key, end.value) >= 0 {
+				return
+			}
+		}
+		append(out, u32(uintptr(it.data) - 1))
+		taken += 1
+		if count > 0 && taken >= count {
+			return
+		}
+	}
 }
 
 Element_Iterator :: struct {

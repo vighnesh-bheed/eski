@@ -371,6 +371,11 @@ find :: proc "contextless" (s: Vset, name: []u8) -> (slot: u32, ok: bool) {
 	return u32(uintptr(v) - 1), true
 }
 
+contains :: proc "contextless" (s: Vset, name: []u8) -> bool {
+	_, ok := find(s, name)
+	return ok
+}
+
 grow_capacity :: #force_inline proc "contextless" (cap: int) -> int {
 	if cap < 16 {
 		return max(1, cap * 2)
