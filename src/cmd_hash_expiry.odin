@@ -299,3 +299,21 @@ hash_tick :: proc "contextless" () {
 		quiet = 0 if expired == FIELD_SWEEP_BATCH else quiet + 1
 	}
 }
+
+hash_expire_partition :: proc(db: ^Db, now: u64) -> int {
+	clear(&hash_expired)
+	expired := ht.active_expire(db.hreg, now, FIELD_SWEEP_BATCH, &hash_expired)
+	stat_expired_subkeys += i64(expired)
+	for item in hash_expired {
+		if item.emptied {
+			hash_drop_emptied(db, item.h, item.key)
+		} else {
+			hash_sync(db, item.h)
+			key := hash_key_ref_bytes(item.key)
+			search_hash_changed(db, key, item.h)
+			notify_in(.Hash, "hexpired", key, db)
+			signal_key_expired(key, db)
+		}
+	}
+	return expired
+}

@@ -1,7 +1,9 @@
 package main
 
+import "base:runtime"
 import fi "ftindex"
 import "rax"
+import "roaring"
 import td "termdict"
 import "text"
 import "vmath"
@@ -73,6 +75,50 @@ search_dictionary_real :: proc(d: ^td.Dictionary) -> int {
 		}
 	}
 	return bytes
+}
+
+@(private = "file")
+search_map_real :: proc(m: ^$M/map[$K]$V) -> int {
+	return vt.usable_size(rawptr(runtime.map_data(transmute(runtime.Raw_Map)m^)))
+}
+
+@(private = "file")
+search_part_measured :: proc(part: ^Search_Partition) -> (b: Search_Bytes) {
+	ix := &part.data
+	b[.Inverted] = vt.usable_size(raw_data(ix.lists))
+	for l in ix.lists {
+		if l != nil {
+			b[.Inverted] += vt.usable_size(l) + vt.usable_size(raw_data(l.blocks)) + vt.usable_size(raw_data(l.data)) + vt.usable_size(raw_data(l.tail))
+		}
+	}
+	b[.Keys] = search_map_real(&ix.docs.keys)
+	for key in ix.docs.keys {
+		b[.Keys] += vt.usable_size(raw_data(key))
+	}
+	b[.Documents] = vt.usable_size(raw_data(ix.docs.pages)) + roaring.bytes_used(&ix.docs.live) + roaring.bytes_used(&ix.docs.deleted)
+	for page in ix.docs.pages {
+		b[.Documents] += vt.usable_size(page)
+	}
+	b[.Text] = search_dictionary_real(&ix.terms) + vt.usable_size(raw_data(ix.term_fields)) + vt.usable_size(raw_data(ix.stats.terms))
+	for page in ix.docs.pages {
+		if page == nil {
+			continue
+		}
+		for &d in page.docs {
+			if d.aux != nil {
+				b[.Text] += vt.usable_size(d.aux)
+			}
+		}
+	}
+	for &slot in ix.slots {
+		if slot.tag != nil {
+			b[.Tag] += vt.usable_size(slot.tag) + search_dictionary_real(&slot.tag.values.values) + vt.usable_size(raw_data(slot.tag.values.bitmaps)) + vt.usable_size(raw_data(slot.tag.stats.terms))
+			for &bitmap in slot.tag.values.bitmaps {
+				b[.Tag] += roaring.bytes_used(&bitmap)
+			}
+		}
+	}
+	return
 }
 
 @(private = "file")

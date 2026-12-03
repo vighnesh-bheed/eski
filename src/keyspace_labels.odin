@@ -423,6 +423,64 @@ label_copy_better :: proc "contextless" (a, b: Label_Copy) -> bool {
 	return a.seq < b.seq
 }
 
+label_locate_other :: proc(dbi: int, key: []u8, l: ^Lookup, reader: lb.Id, vis: ^lb.Visibility, note_skipped := true) -> (p: ^Db, t: ^Table, i: int) {
+	ld := &label_dbs[dbi]
+	if len(ld.copies) > 0 {
+		if cp, ok := ld.copies[string(key)]; ok {
+			floor: Label_Copy
+			bounded := false
+			for {
+				best := -1
+				for c, k in cp.copies {
+					if c.label == reader || !lb.visible(vis, c.label) {
+						continue
+					}
+					if bounded && !label_copy_better(floor, c) {
+						continue
+					}
+					if best < 0 || label_copy_better(c, cp.copies[best]) {
+						best = k
+					}
+				}
+				if best < 0 {
+					break
+				}
+				q := label_part(dbi, cp.copies[best].label)
+				if q != nil {
+					tt, ii := db_locate_slot(q, l)
+					if ii >= 0 {
+						if label_slot_live(q, tt, ii) {
+							return q, tt, ii
+						}
+						if note_skipped {
+							aof_note_skipped(q, tt, ii)
+						}
+					}
+				}
+				floor = cp.copies[best]
+				bounded = true
+			}
+			return nil, nil, -1
+		}
+	}
+	for q in ld.order {
+		if q.label == reader || db_size_of(q) == 0 || !lb.visible(vis, q.label) {
+			continue
+		}
+		tt, ii := db_locate_slot(q, l)
+		if ii >= 0 {
+			if label_slot_live(q, tt, ii) {
+				return q, tt, ii
+			}
+			if note_skipped {
+				aof_note_skipped(q, tt, ii)
+			}
+			return nil, nil, -1
+		}
+	}
+	return nil, nil, -1
+}
+
 label_scope_part :: proc(dbi: int, reader: lb.Id, o: ow.Owner) -> (own: ^Db, e: ^Owner_Entry) {
 	if owners_on && ow.is_user(o) {
 		e = owner_entry(o)
@@ -437,6 +495,26 @@ label_scope_part :: proc(dbi: int, reader: lb.Id, o: ow.Owner) -> (own: ^Db, e: 
 label_scope_find :: proc(dbi: int) -> ^Db {
 	own, _ := label_scope_part(dbi, access.id, vset_scope_owner())
 	return own
+}
+
+label_resolve :: proc(dbi: int, key: []u8, reader: lb.Id, vis: ^lb.Visibility, o := ow.SHARED, note_skipped := true) -> (p: ^Db, t: ^Table, i: int) {
+	l := lookup_make(key)
+	own, e := label_scope_part(dbi, reader, o)
+	if own != nil && db_size_of(own) > 0 {
+		tt, ii := db_locate_slot(own, &l)
+		if ii >= 0 {
+			if label_slot_live(own, tt, ii) {
+				return own, tt, ii
+			}
+			if note_skipped {
+				aof_note_skipped(own, tt, ii)
+			}
+		}
+	}
+	if owners_on && ow.is_user(o) {
+		return owner_locate_other(dbi, key, &l, reader, e, vis, note_skipped)
+	}
+	return label_locate_other(dbi, key, &l, reader, vis, note_skipped)
 }
 
 label_entry_foreign :: #force_inline proc "contextless" (e: ^Entry) -> bool {

@@ -1,5 +1,7 @@
 package main
 
+import "base:runtime"
+import dt "doctable"
 import ow "owner"
 
 SEARCH_LIVENESS_AUDIT :: #config(SEARCH_LIVENESS_AUDIT, false)
@@ -82,6 +84,81 @@ due_down :: proc "contextless" (h: []Search_Due, from: int) #no_bounds_check {
 		k = child
 	}
 	h[k] = x
+}
+
+@(private = "file")
+search_due_rebuild :: proc(part: ^Search_Partition, db: ^Db) {
+	clear(&part.due)
+	if db.expires > 0 {
+		for name, id in part.data.docs.keys {
+			if at := search_key_due(db, name); at != 0 {
+				if _, err := append(&part.due, Search_Due{at, id}); err != nil {
+					store_fatal("out of memory")
+				}
+			}
+		}
+	}
+	for start := len(part.due) / 2 - 1; start >= 0; start -= 1 {
+		due_down(part.due[:], start)
+	}
+	if keep := 2 * (len(part.due) + SEARCH_DUE_SLACK); cap(part.due) > 2 * keep {
+		shrink(&part.due, keep)
+	}
+	search_live_note(.Rebuilt)
+}
+
+@(private = "file")
+search_due_push :: proc(part: ^Search_Partition, db: ^Db, id: u32, at: i64) {
+	if part.due.allocator.procedure == nil {
+		part.due.allocator = runtime.heap_allocator()
+	}
+	if len(part.due) >= 2 * dt.count(&part.data.docs) + SEARCH_DUE_SLACK {
+		search_due_rebuild(part, db)
+	}
+	if _, err := append(&part.due, Search_Due{at, id}); err != nil {
+		store_fatal("out of memory")
+	}
+	due_up(part.due[:], len(part.due) - 1)
+	search_live_note(.Pushed)
+}
+
+search_due_destroy :: proc(part: ^Search_Partition) {
+	delete(part.due)
+	part.due = nil
+}
+
+search_due_added :: proc(part: ^Search_Partition, id: u32, name: string) {
+	if labels_on || part.real.root == nil {
+		return
+	}
+	db := search_scope_db(part.scope)
+	if db == nil || db.expires == 0 {
+		return
+	}
+	if at := search_key_due(db, name); at != 0 {
+		search_due_push(part, db, id, at)
+	}
+}
+
+when ODIN_TEST {
+	@(private = "file")
+	search_hook_counted :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
+		#partial switch mode {
+		case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+			search_live_work[.Allocated] += 1
+		}
+		heap := runtime.heap_allocator()
+		return heap.procedure(heap.data, mode, size, alignment, old_memory, old_size, loc)
+	}
+}
+
+@(private = "file")
+search_hook_context :: proc "contextless" () -> runtime.Context {
+	c := runtime.default_context()
+	when ODIN_TEST {
+		c.allocator = runtime.Allocator{search_hook_counted, nil}
+	}
+	return c
 }
 
 search_candidate_live :: proc(state: ^Search_Query_State, scope: ow.Scope, key: string) -> bool {

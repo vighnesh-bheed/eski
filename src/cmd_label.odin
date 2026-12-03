@@ -590,6 +590,19 @@ label_as_parse :: proc(c: ^Conn, args: [][]u8, out: ^lb.Label, ctx: ^^Label_Cont
 	return i, ""
 }
 
+label_as_inner :: proc(c: ^Conn, args: [][]u8) -> ([][]u8, bool) {
+	if len(args) < 2 || !eq_nocase(args[1], "as") {
+		return args, true
+	}
+	if wrap := lookup_command(args[0]); wrap == nil || wrap.handler != cmd_label {
+		return args, true
+	}
+	l: lb.Label
+	x: ^Label_Context
+	used, msg := label_as_parse(c, args, &l, &x, true)
+	return args[used:], msg == ""
+}
+
 @(private = "file")
 label_as_owner_only :: proc(c: ^Conn, args: [][]u8, at: int, out: ^lb.Label, ctx: ^^Label_Context, probe := false) -> (used: int, msg: string) {
 	i := at
@@ -720,6 +733,62 @@ label_session :: proc(c: ^Conn, argv: [][]u8) {
 	a.session = l
 	a.explicit = true
 	reply_ok(c)
+}
+
+cmd_label :: proc(c: ^Conn, argv: [][]u8) {
+	sub := argv[1]
+	switch {
+	case eq_nocase(sub, "help"):
+		c.last_cmd = "label|help"
+		if len(argv) != 2 {
+			reply_wrong_args(c, "label|help")
+			return
+		}
+		lines := label_owner_help_lines[:] if owners_on else label_help_lines[:]
+		reply_array(c, len(lines))
+		for line in lines {
+			reply_simple(c, line)
+		}
+		return
+	case eq_nocase(sub, "as"):
+		c.last_cmd = "label|as"
+		if len(argv) < 4 {
+			reply_wrong_args(c, "label|as")
+			return
+		}
+	case eq_nocase(sub, "session"):
+		c.last_cmd = "label|session"
+		if len(argv) < 3 {
+			reply_wrong_args(c, "label|session")
+			return
+		}
+	case eq_nocase(sub, "whoami"):
+		c.last_cmd = "label|whoami"
+		if len(argv) != 2 {
+			reply_wrong_args(c, "label|whoami")
+			return
+		}
+	case label_key_subcommand(sub) != "":
+		c.last_cmd = label_key_subcommand(sub)
+	case:
+		c.last_cmd = "NULL"
+		reply_unknown_subcommand(c, sub, "LABEL")
+		return
+	}
+	if !labels_on {
+		reply_error(c, ERR_LABELS_OFF)
+		return
+	}
+	switch {
+	case eq_nocase(sub, "as"):
+		reply_error(c, ERR_LABEL_NESTED)
+	case eq_nocase(sub, "session"):
+		label_session(c, argv)
+	case eq_nocase(sub, "whoami"):
+		label_whoami(c)
+	case:
+		label_key_command(c, argv)
+	}
 }
 
 @(private = "file")

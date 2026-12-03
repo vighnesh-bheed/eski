@@ -9,7 +9,9 @@ import "core:sys/linux"
 import "core:thread"
 import ht "hashtype"
 import ks "keyspace"
+import lb "label"
 import lt "listtype"
+import ow "owner"
 import "rdb"
 import rx "rax"
 import "seal"
@@ -447,6 +449,63 @@ aof_make_dir :: proc() -> bool {
 		return false
 	}
 	return true
+}
+
+@(private = "file")
+aof_tighten_fd :: proc(fd: linux.Fd, mode: linux.Mode) {
+	sb: linux.Stat
+	if linux.fstat(fd, &sb) != .NONE {
+		return
+	}
+	loose := linux.Mode{.IXOTH, .IWOTH, .IROTH, .IXGRP, .IWGRP, .IRGRP}
+	if sb.mode & loose != {} {
+		linux.fchmod(fd, mode)
+	}
+}
+
+aof_private_modes :: proc() {
+	if !aof_private() {
+		return
+	}
+	buf: [PERSIST_PATH_MAX]u8
+	dfd, err := linux.open(persist_cstr(aof.dirname, buf[:]), {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+	if err != .NONE {
+		return
+	}
+	defer linux.close(dfd)
+	aof_tighten_fd(dfd, aof_mode_dir())
+	mname: [dynamic]u8
+	defer delete(mname)
+	aof_manifest_name(&mname)
+	names := make([dynamic]string, context.temp_allocator)
+	chunk: [4096]u8
+	for {
+		n, derr := linux.getdents(dfd, chunk[:])
+		if derr != .NONE || n <= 0 {
+			break
+		}
+		offset := 0
+		for d in linux.dirent_iterate_buf(chunk[:n], &offset) {
+			name := linux.dirent_name(d)
+			temporary := len(name) > len("temp-") && name[:5] == "temp-"
+			if name == string(mname[:]) || name == aof.filename || temporary || aof_is_log_file_name(name) {
+				copied := make([]u8, len(name), context.temp_allocator)
+				copy(copied, name)
+				append(&names, string(copied))
+			}
+		}
+	}
+	for name in names {
+		fd, ferr := linux.open(aof_cpath(name, buf[:]), {.NOFOLLOW, .NONBLOCK, .CLOEXEC})
+		if ferr != .NONE {
+			continue
+		}
+		sb: linux.Stat
+		if linux.fstat(fd, &sb) == .NONE && linux.S_ISREG(sb.mode) {
+			aof_tighten_fd(fd, aof_mode_file())
+		}
+		linux.close(fd)
+	}
 }
 
 aof_fsync_dir :: proc() {
@@ -1251,8 +1310,281 @@ aof_stage_argv :: proc(dbid: int, argv: [][]u8) {
 	aof_put_argv(&aof.stage, argv)
 }
 
+AOF_MARKER :: "ESKI-ACCESS"
+
+AOF_MARKER_VERSION :: "1"
+
+AOF_SEED_RECORD :: "ESKI-VSET-SEED"
+
+AOF_MARKER_LOWER :: "eski-access"
+
+AOF_SEED_LOWER :: "eski-vset-seed"
+
+Aof_Word :: enum u8 {
+	None,
+	Shared,
+	User,
+}
+
+Aof_Head :: struct {
+	label: lb.Id,
+	word:  Aof_Word,
+	owner: ow.Owner,
+}
+
+@(private = "file")
+Aof_Skip :: struct {
+	dbi:  int,
+	head: Aof_Head,
+	from: int,
+	to:   int,
+}
+
+@(private = "file")
+aof_skips: [dynamic]Aof_Skip
+
+@(private = "file")
+aof_skip_keys: [dynamic]u8
+
+@(private = "file")
+aof_cmd_operator: bool
+
+@(private = "file")
+aof_dels: [dynamic]Aof_Skip
+
+@(private = "file")
+aof_del_keys: [dynamic]u8
+
+aof_head_command :: proc() -> Aof_Head {
+	h := Aof_Head{label = access.id}
+	if !owners_on {
+		return h
+	}
+	switch {
+	case owner_user():
+		h.word = .User
+		h.owner = access.owner
+	case access.top && !access.owner_named:
+		h.word = .None
+	case:
+		h.word = .Shared
+	}
+	return h
+}
+
+aof_head_part :: proc(db: ^Db) -> Aof_Head {
+	h := Aof_Head{label = db.label}
+	if !owners_on {
+		return h
+	}
+	if db.role & DB_ROLE_OWNER != 0 {
+		h.word = .User
+		h.owner = db.owner
+	} else {
+		h.word = .Shared
+	}
+	return h
+}
+
+aof_head_words :: proc "contextless" (h: Aof_Head) -> int {
+	switch h.word {
+	case .User:
+		return 5
+	case .Shared:
+		return 4
+	case .None:
+	}
+	return 3
+}
+
+aof_put_head :: proc(b: ^[dynamic]u8, h: Aof_Head) {
+	l, known := lb.table_label(&label_table, h.label)
+	text, ok := lb.format(&label_scheme, l, context.temp_allocator)
+	if !known || !ok {
+		store_fatal("a log record names a label the scheme cannot write")
+	}
+	append(b, "$5\r\nLABEL\r\n$2\r\nAS\r\n")
+	aof_put_str(b, text)
+	switch h.word {
+	case .User:
+		owner, found := owner_text(h.owner)
+		if !found {
+			store_fatal("a log record names an owner that is not interned")
+		}
+		append(b, "$5\r\nOWNER\r\n")
+		aof_put_str(b, owner)
+	case .Shared:
+		append(b, "$6\r\nSHARED\r\n")
+	case .None:
+	}
+}
+
+aof_note_skipped :: proc(p: ^Db, t: ^Table, i: int) {
+	if !aof.feed || !labels_on || p == nil || t == nil || i < 0 || p.role & LABEL_ROLE_SENTINEL != 0 {
+		return
+	}
+	key := key_bytes(&t.slots[i].key, &p.slab)
+	head := aof_head_part(p)
+	for s in aof_skips {
+		if s.dbi == p.id && s.head == head && bytes_eq(aof_skip_keys[s.from:s.to], key) {
+			return
+		}
+	}
+	from := len(aof_skip_keys)
+	append(&aof_skip_keys, ..key)
+	append(&aof_skips, Aof_Skip{p.id, head, from, len(aof_skip_keys)})
+}
+
+aof_skips_reset :: proc() {
+	clear(&aof_skips)
+	clear(&aof_skip_keys)
+	if cap(aof_skip_keys) > 1 << 16 {
+		delete(aof_skip_keys)
+		aof_skip_keys = nil
+	}
+}
+
+@(private = "file")
+aof_dels_reset :: proc() {
+	clear(&aof_dels)
+	clear(&aof_del_keys)
+	if cap(aof_del_keys) > 1 << 16 {
+		delete(aof_del_keys)
+		aof_del_keys = nil
+	}
+}
+
+@(private = "file")
+aof_emit_del_noted :: proc(db: ^Db, key: []u8) {
+	aof_emit_del(db, key)
+	if !aof.in_cmd && !aof.in_tx {
+		return
+	}
+	from := len(aof_del_keys)
+	append(&aof_del_keys, ..key)
+	append(&aof_dels, Aof_Skip{db.id, aof_head_part(db), from, len(aof_del_keys)})
+}
+
+@(private = "file")
+aof_del_pending :: proc(db: ^Db, key: []u8) -> bool {
+	if !aof.in_cmd && !aof.in_tx {
+		return false
+	}
+	head := aof_head_part(db)
+	for s in aof_dels {
+		if s.dbi == db.id && s.head == head && bytes_eq(aof_del_keys[s.from:s.to], key) {
+			return true
+		}
+	}
+	return false
+}
+
+aof_key_expired :: proc(db: ^Db, key: []u8) {
+	if !aof.feed || db == nil || (labels_on && db.role & LABEL_ROLE_SENTINEL != 0) {
+		return
+	}
+	if aof.in_cmd || aof.in_tx {
+		head := aof_head_part(db)
+		for &s in aof_dels {
+			if s.dbi == db.id && s.head == head && bytes_eq(aof_del_keys[s.from:s.to], key) {
+				s.dbi = -1
+				return
+			}
+		}
+	}
+	aof_emit_del(db, key)
+}
+
+aof_load_expired :: proc(dbi: int, key: []u8) {
+	if !aof.feed {
+		return
+	}
+	h: Aof_Head
+	if labels_on {
+		ld := &access_ld
+		if !ld.active || ld.part_label >= u64(len(ld.labels)) {
+			return
+		}
+		h.label = ld.labels[ld.part_label]
+		if owners_on {
+			switch {
+			case ld.part_owner == 0:
+				h.word = .Shared
+			case ld.part_owner < u64(len(ld.owners)) && ld.owners[ld.part_owner] != nil:
+				h.word = .User
+				h.owner = ld.owners[ld.part_owner].number
+			case:
+				return
+			}
+		}
+		b := aof_sink_plain(ld.db, 2 + aof_head_words(h))
+		aof_put_head(b, h)
+		append(b, "$3\r\nDEL\r\n")
+		aof_put_arg(b, key)
+		return
+	}
+	b := aof_sink_plain(dbi, 2)
+	append(b, "$3\r\nDEL\r\n")
+	aof_put_arg(b, key)
+}
+
+@(private = "file")
+aof_skips_flush :: proc() {
+	if len(aof_skips) == 0 {
+		return
+	}
+	for s in aof_skips {
+		b := aof_sink_plain(s.dbi, 2 + aof_head_words(s.head))
+		aof_put_head(b, s.head)
+		append(b, "$3\r\nDEL\r\n")
+		aof_put_arg(b, aof_skip_keys[s.from:s.to])
+	}
+	aof_skips_reset()
+}
+
+@(private = "file")
+aof_operator_command :: proc(cmd: ^Command, argv: [][]u8) -> bool {
+	h := cmd.handler
+	switch {
+	case h == cmd_function, h == cmd_swapdb, h == cmd_owners, h == cmd_config:
+		return true
+	case h == cmd_label:
+		return len(argv) >= 2 && eq_nocase(argv[1], "quota")
+	}
+	return false
+}
+
 @(private = "file")
 aof_sink :: proc(dbid: int, nargs: int) -> ^[dynamic]u8 {
+	if labels_on {
+		return aof_sink_labelled(dbid, nargs, nil)
+	}
+	return aof_sink_plain(dbid, nargs)
+}
+
+@(private = "file")
+aof_sink_part :: proc(db: ^Db, nargs: int) -> ^[dynamic]u8 {
+	if labels_on {
+		return aof_sink_labelled(db.id, nargs, db)
+	}
+	return aof_sink_plain(db.id, nargs)
+}
+
+@(private = "file")
+@(cold)
+aof_sink_labelled :: #force_no_inline proc(dbid: int, nargs: int, part: ^Db) -> ^[dynamic]u8 {
+	aof_skips_flush()
+	if part == nil && aof_cmd_operator {
+		return aof_sink_plain(dbid, nargs)
+	}
+	head := aof_head_part(part) if part != nil else aof_head_command()
+	b := aof_sink_plain(dbid, nargs + aof_head_words(head))
+	aof_put_head(b, head)
+	return b
+}
+
+@(private = "file")
+aof_sink_plain :: proc(dbid: int, nargs: int) -> ^[dynamic]u8 {
 	if aof.in_cmd || aof.in_tx {
 		aof_stage_begin(dbid, nargs)
 		return &aof.stage
@@ -4370,6 +4702,174 @@ aof_open_new_incr_for_rewrite :: proc() -> bool {
 	return true
 }
 
+aof_scheme_changed :: proc(c: ^Conn, name: string, value: string) {
+	if !aof.feed || !labels_on || aof.loading {
+		return
+	}
+	aof_cmd_operator = true
+	aof_emit(c, aof_bytes("CONFIG"), aof_bytes("SET"), aof_bytes(name), aof_bytes(value))
+}
+
+@(private = "file")
+aof_manifest_found: bool
+
+@(private = "file")
+aof_listed :: proc(m: ^Aof_Manifest, name: string) -> bool {
+	if m.has_base && string(m.base.name[:]) == name {
+		return true
+	}
+	for f in m.incr {
+		if string(f.name[:]) == name {
+			return true
+		}
+	}
+	for f in m.history {
+		if string(f.name[:]) == name {
+			return true
+		}
+	}
+	return false
+}
+
+aof_is_log_file_name :: proc(name: string) -> bool {
+	prefix := aof.filename
+	if len(name) <= len(prefix) + 1 || name[:len(prefix)] != prefix || name[len(prefix)] != '.' {
+		return false
+	}
+	rest := name[len(prefix) + 1:]
+	digits := 0
+	for digits < len(rest) && rest[digits] >= '0' && rest[digits] <= '9' {
+		digits += 1
+	}
+	if digits == 0 || digits > 18 || digits >= len(rest) || rest[digits] != '.' {
+		return false
+	}
+	tail := rest[digits + 1:]
+	return tail == "base.rdb" || tail == "base.aof" || tail == "incr.aof"
+}
+
+@(private = "file")
+aof_cleanup_stale :: proc() {
+	if !(labels_on || seal_on) || !aof_manifest_found || !aof_dir_exists() {
+		return
+	}
+	buf: [PERSIST_PATH_MAX]u8
+	dfd, err := linux.open(persist_cstr(aof.dirname, buf[:]), {.DIRECTORY, .CLOEXEC})
+	if err != .NONE {
+		return
+	}
+	defer linux.close(dfd)
+	mname: [dynamic]u8
+	defer delete(mname)
+	aof_manifest_name(&mname)
+	stale := make([dynamic]string, context.temp_allocator)
+	chunk: [4096]u8
+	for {
+		n, derr := linux.getdents(dfd, chunk[:])
+		if derr != .NONE || n <= 0 {
+			break
+		}
+		offset := 0
+		for d in linux.dirent_iterate_buf(chunk[:n], &offset) {
+			name := linux.dirent_name(d)
+			if name == "." || name == ".." || name == string(mname[:]) || aof_listed(&aof.manifest, name) {
+				continue
+			}
+			temporary := len(name) > len("temp-") && name[:5] == "temp-"
+			if temporary || aof_is_log_file_name(name) {
+				copied := make([]u8, len(name), context.temp_allocator)
+				copy(copied, name)
+				append(&stale, string(copied))
+			}
+		}
+	}
+	for name in stale {
+		if linux.unlink(aof_cpath(name, buf[:])) == .NONE {
+			plog(LOG_NOTICE, "Removed the stale append-only file ", name)
+		}
+	}
+}
+
+aof_rewrite_sync :: proc() -> bool {
+	keyspace_fence()
+	if pst.loading || aof.loading || aof.state == .Disabled || !aof.started {
+		return false
+	}
+	if aof_in_exec() {
+		plog(LOG_WARNING, "AOF rewrite refused: a transaction is running, so the records it has already staged would be written after a base that holds them")
+		return false
+	}
+	if labels_on && !aof.preamble {
+		plog(LOG_WARNING, "AOF rewrite refused: ", LABEL_AOF_BASE)
+		return false
+	}
+	if aof_rewriting() {
+		aof_kill_child()
+	}
+	if !aof_make_dir() {
+		aof.last_rewrite_err = true
+		return false
+	}
+	seeding := aof.state == .Awaiting_Base
+	if seeding && !aof_open_new_incr_for_rewrite() {
+		aof.last_rewrite_err = true
+		return false
+	}
+	if !seeding {
+		aof_flush(true)
+		if len(aof.buf) > 0 {
+			plog(LOG_WARNING, "Can't start the AOF rewrite while the AOF buffer can't be written: ", errno_text(aof.write_errno))
+			aof.last_rewrite_err = true
+			return false
+		}
+	}
+	aof.rewrite_preamble = aof.preamble
+	aof.rewrite_state = aof.state
+	aof.forget_at_start = access_forget_seq
+	if labels_on || access_save_forced {
+		access_prepare_save()
+	}
+	pid := linux.getpid()
+	tbuf: [64]u8
+	tmp := aof_temp_base_name(tbuf[:], pid, true)
+	cbuf: [80]u8
+	if seal_on {
+		aof_seal_base_salt = seal_salt()
+	}
+	if !aof_write_base_to(persist_cstr(tmp, cbuf[:]), aof.rewrite_preamble) {
+		aof_rewrite_failed()
+		aof_feed_refresh()
+		persist_update_gate()
+		return false
+	}
+	aof.stat_rewrites += 1
+	if !(aof_install_rewrite(pid) if seeding else aof_install_sync(pid)) {
+		aof_remove_temp_base(pid)
+		aof_rewrite_failed()
+		aof_feed_refresh()
+		persist_update_gate()
+		return false
+	}
+	aof.failures = 0
+	aof.last_rewrite_err = false
+	aof_retry_at = 0
+	aof_retry_reported = false
+	aof_private_modes()
+	access_aof_rewritten(aof.forget_at_start)
+	aof_forget_confirm()
+	plog(LOG_NOTICE, "Synchronous AOF rewrite finished successfully")
+	aof_feed_refresh()
+	persist_update_gate()
+	return true
+}
+
+aof_rewrite_for_mode :: proc(mode: Access_Mode) -> bool {
+	access_save_forced = true
+	access_save_forced_mode = mode
+	defer access_save_forced = false
+	return aof_rewrite_sync()
+}
+
 aof_remove_temp_base :: proc(pid: linux.Pid) {
 	tbuf: [64]u8
 	name := aof_temp_base_name(tbuf[:], pid, true)
@@ -4482,6 +4982,117 @@ aof_delete_history :: proc() {
 	for f in names {
 		plog(LOG_NOTICE, "Removing the history file ", string(f.name[:]), " in the background")
 		aof_bio_unlink(string(f.name[:]))
+		if owners_on {
+			awaited: [dynamic]u8
+			append(&awaited, ..f.name[:])
+			append(&aof_awaited, awaited)
+		}
+	}
+}
+
+aof_awaited: [dynamic][dynamic]u8
+
+aof_forget_confirm :: proc() {
+	if len(aof_awaited) > 0 {
+		idle := intrinsics.atomic_load_explicit(&aof_bio_jobs_pending, .Acquire) == 0
+		kept := 0
+		for &name in aof_awaited {
+			if aof_file_exists(string(name[:])) {
+				if idle {
+					buf: [PERSIST_PATH_MAX]u8
+					linux.unlink(aof_cpath(string(name[:]), buf[:]))
+				}
+				aof_awaited[kept] = name
+				kept += 1
+				continue
+			}
+			delete(name)
+		}
+		resize(&aof_awaited, kept)
+	}
+	if owners_on && aof.state == .Enabled && !aof_rewriting() && access_forget_in_aof > access_forget_aof_confirmed {
+		aof_unlisted_unlink()
+	}
+	if access_forget_in_aof <= access_forget_aof_confirmed || len(aof.manifest.history) > 0 || len(aof_awaited) > 0 {
+		return
+	}
+	access_forget_aof_confirmed = access_forget_in_aof
+}
+
+@(private = "file")
+aof_unlisted_unlink :: proc() {
+	buf: [PERSIST_PATH_MAX]u8
+	dfd, err := linux.open(persist_cstr(aof.dirname, buf[:]), {.DIRECTORY, .CLOEXEC})
+	if err != .NONE {
+		return
+	}
+	defer linux.close(dfd)
+	mname: [dynamic]u8
+	defer delete(mname)
+	aof_manifest_name(&mname)
+	stale := make([dynamic]string, context.temp_allocator)
+	chunk: [4096]u8
+	for {
+		n, derr := linux.getdents(dfd, chunk[:])
+		if derr != .NONE || n <= 0 {
+			break
+		}
+		offset := 0
+		for d in linux.dirent_iterate_buf(chunk[:n], &offset) {
+			name := linux.dirent_name(d)
+			if name == "." || name == ".." || name == string(mname[:]) || aof_listed(&aof.manifest, name) {
+				continue
+			}
+			temporary := len(name) > len("temp-") && name[:5] == "temp-"
+			if temporary || aof_is_log_file_name(name) {
+				copied := make([]u8, len(name), context.temp_allocator)
+				copy(copied, name)
+				append(&stale, string(copied))
+			}
+		}
+	}
+	next: for name in stale {
+		for w in aof_awaited {
+			if string(w[:]) == name {
+				continue next
+			}
+		}
+		plog(LOG_NOTICE, "Removing the unlisted append-only file ", name, " in the background, because a forget is not yet covered")
+		aof_bio_unlink(name)
+		awaited: [dynamic]u8
+		append(&awaited, ..transmute([]u8)name)
+		append(&aof_awaited, awaited)
+	}
+}
+
+aof_log_files_present :: proc() -> bool {
+	buf: [PERSIST_PATH_MAX]u8
+	sb: linux.Stat
+	if linux.stat(persist_cstr(aof.filename, buf[:]), &sb) == .NONE && linux.S_ISREG(sb.mode) {
+		return true
+	}
+	dfd, err := linux.open(persist_cstr(aof.dirname, buf[:]), {.DIRECTORY, .CLOEXEC})
+	if err != .NONE {
+		return false
+	}
+	defer linux.close(dfd)
+	mname: [dynamic]u8
+	defer delete(mname)
+	aof_manifest_name(&mname)
+	chunk: [4096]u8
+	for {
+		n, derr := linux.getdents(dfd, chunk[:])
+		if derr != .NONE || n <= 0 {
+			return false
+		}
+		offset := 0
+		for d in linux.dirent_iterate_buf(chunk[:n], &offset) {
+			name := linux.dirent_name(d)
+			temporary := len(name) > len("temp-") && name[:5] == "temp-"
+			if name == string(mname[:]) || name == aof.filename || temporary || aof_is_log_file_name(name) {
+				return true
+			}
+		}
 	}
 }
 
