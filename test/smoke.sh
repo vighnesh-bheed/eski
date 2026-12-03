@@ -4598,6 +4598,12 @@ def run(proto):
     module = set(names_of(j.cmd("COMMAND", "LIST", "FILTERBY", "MODULE", "vectorset")))
     check(len(module) == 13, "resp%d COMMAND LIST FILTERBY MODULE vectorset lists %d commands" % (proto, len(module)))
     search = set(names_of(j.cmd("COMMAND", "LIST", "FILTERBY", "MODULE", "search")))
+    check(search == {"FT.AGGREGATE", "FT.ALIASADD", "FT.ALIASDEL", "FT.ALIASUPDATE", "FT.ALTER",
+                     "FT.CONFIG", "FT.CONFIG|GET", "FT.CONFIG|HELP", "FT.CONFIG|SET",
+                     "FT.CREATE", "FT.CURSOR", "FT.CURSOR|DEL", "FT.CURSOR|GC", "FT.CURSOR|READ", "FT.DROPINDEX",
+                     "FT.EXPLAIN", "FT.EXPLAINCLI", "FT.HYBRID", "FT.INFO", "FT.PROFILE", "FT.SEARCH",
+                     "FT.TAGVALS", "FT._LIST"},
+          "resp%d COMMAND LIST FILTERBY MODULE search returned %s" % (proto, sorted(search)))
     json_commands = set(names_of(j.cmd("COMMAND", "LIST", "FILTERBY", "MODULE", "ReJSON")))
     check(json_commands == {"json." + n for n in ("arrappend", "arrindex", "arrinsert", "arrlen", "arrpop", "arrtrim",
                              "clear", "debug", "del", "forget", "get", "merge", "mget", "mset",

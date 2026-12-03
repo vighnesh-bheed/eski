@@ -340,6 +340,17 @@ val_release :: proc "contextless" (db: ^Db, kp: ^Key_Handle, vp: ^Val_Handle) {
 		mem_free(bs.data)
 		mem_free(bs)
 	case FORM_OBJECT:
+		kind := vp.slab.info.type
+		if (kind == .Hash || kind == .Json) && search_active_in(db) {
+			search_document_changed(db, key_bytes(kp, &db.slab), nil, kind == .Json)
+		}
+		if labels_on && vp.slab.info.type == .Vectorset {
+			label_vset_release(db, rawptr(vp.ref.addr))
+			db.heap_objs -= 1
+			kp.small.tag.val_form = FORM_NONE
+			vp.bits &= u64(0xFF) << TALLY_SHIFT
+			return
+		}
 		n: int
 		held := 0
 		if labels_on {
@@ -499,6 +510,11 @@ key_restore :: proc "contextless" (db: ^Db, kp: ^Key_Handle, at: u64) {
 }
 
 key_set_deadline :: proc "contextless" (db: ^Db, kp: ^Key_Handle, vp: ^Val_Handle, at: i64) {
+	if at != 0 && kp.small.tag.val_form == FORM_OBJECT && search_active_in(db) {
+		if type := vp.slab.info.type; type == .Hash || type == .Json {
+			search_deadline_written(db, key_bytes(kp, &db.slab), type == .Json, at)
+		}
+	}
 	if key_timed(kp^) {
 		if at != 0 {
 			key_deadline_ptr(kp^, &db.slab)^ = u64(at)
@@ -1428,6 +1444,9 @@ db_find_in :: proc(db: ^Db, key: []u8) -> ^Entry #no_bounds_check {
 	l := lookup_make(key)
 	t, i := db_locate(db, &l)
 	if i < 0 {
+		if labels_on {
+			return label_find_miss(db, key, &l)
+		}
 		return nil
 	}
 	if db.expires > 0 {
@@ -1436,6 +1455,9 @@ db_find_in :: proc(db: ^Db, key: []u8) -> ^Entry #no_bounds_check {
 			if !expiry_deletion_paused() {
 				db_erase_expired(db, t, i)
 				key_expired_event(key, db)
+			}
+			if labels_on {
+				return label_find_miss(db, key, &l)
 			}
 			return nil
 		}
@@ -1753,6 +1775,9 @@ db_rename :: proc(src: []u8, dst: []u8) -> bool #no_bounds_check {
 	e.kp.small.tag.val_form = vform
 	e.mp.stamp = stamp
 	entry_set_expire(e, due)
+	if vform == FORM_OBJECT && (vh.slab.info.type == .Hash || vh.slab.info.type == .Json) {
+		search_document_renamed(db, src, dst, rawptr(vh.ref.addr), vh.slab.info.type == .Json)
+	}
 	return true
 }
 
@@ -1822,6 +1847,14 @@ db_move :: proc(src: ^Db, dst: ^Db, key: []u8) -> bool #no_bounds_check {
 	e.kp.small.tag.val_form = form
 	e.mp.stamp = stamp
 	entry_set_expire(e, due)
+	if form == FORM_OBJECT && (vh.slab.info.type == .Hash || vh.slab.info.type == .Json) {
+		on_json := vh.slab.info.type == .Json
+		search_document_changed(src, key, nil, on_json)
+		search_document_changed(dst, key, rawptr(vh.ref.addr), on_json)
+	}
+	if labels_on {
+		label_note_erased(src, key)
+	}
 	db_erase(src, t, i)
 	db_maybe_shrink(src)
 	return true
@@ -1859,6 +1892,12 @@ db_swap :: proc(a: int, b: int) {
 	y.sctx.owner = y
 	x.zctx.owner = x
 	y.zctx.owner = y
+	if labels_on {
+		label_swap(a, b)
+	}
+	if a == 0 || b == 0 {
+		search_rebuild_db0()
+	}
 }
 
 db_flush :: proc() {
@@ -1872,7 +1911,11 @@ db_flush_all :: proc(lazy: bool = false) {
 }
 
 db_flush_in :: proc(db: ^Db, lazy: bool = false) {
+	search_part_flush(db)
 	vset_quiesce_all()
+	if labels_on {
+		label_flush_prepare(db)
+	}
 	mc_meta_on_flush(db)
 	hash_registry_flush(db)
 	if db.sctx != nil {

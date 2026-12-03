@@ -1,6 +1,8 @@
 package main
 
+import dt "doctable"
 import fi "ftindex"
+import fq "ftquery"
 
 FT_Direct_Status :: enum u8 {
 	Declined,
@@ -263,6 +265,125 @@ ft_direct_group :: proc(groups: ^[dynamic]FT_Group, step: ^FT_Pipeline_Step, val
 }
 
 @(private = "file")
+ft_direct_audit :: proc(data: ^fi.Index, id: u32, col: FT_Column, now: u64, value: FT_Value, state: FT_Stored_State) {
+	when SEARCH_LIVENESS_AUDIT {
+		doc := dt.get(&data.docs, id)
+		if doc == nil {
+			store_fatal("search store audit: a hit is not a live document")
+		}
+		row := FT_Row{doc = Search_Row{key = doc.key, scope = search_db_scope(&dbs[0]), id = id}}
+		ft_stored_audit(&row, col, now, value, state)
+	}
+}
+
+@(private = "file")
+ft_direct_groups :: proc(plan: ^FT_Direct, data: ^fi.Index, hits: []fi.Hit, state: ^Search_Query_State) -> (rows: []FT_Row, err: string, fine: bool) {
+	a := context.temp_allocator
+	step := plan.step
+	column := plan.column
+	groups := make([dynamic]FT_Group, a)
+	buckets := make(map[string]int, a)
+	of := make([]i32, len(column.entries), a)
+	cells := make([]FT_Cell, plan.visible, a)
+	ft_direct_note(.Grouped)
+	ft_direct_note(.Hits, len(hits))
+	for hit in hits {
+		if search_deadline_sampled(state) {
+			return nil, "Timeout limit was reached", true
+		}
+		if plan.filter != nil {
+			decided, passes := false, false
+			if plan.quick.column != nil {
+				bits := fi.sorted_number(plan.quick.column, hit.doc)
+				if bits == fi.SORTED_NUMBER_UNKNOWN || bits == fi.SORTED_NUMBER_ABSENT {
+					return nil, "", false
+				}
+				left, right := transmute(f64)bits, plan.quick.limit
+				ft_direct_audit(data, hit.doc, plan.quick.col, state.now, left, .Held)
+				if plan.quick.swapped {
+					left, right = right, left
+				}
+				#partial switch plan.quick.kind {
+				case .Less:
+					passes = left < right
+				case .Greater:
+					passes = left > right
+				case .At_Most:
+					passes = left <= right
+				case .At_Least:
+					passes = left >= right
+				case .Equal:
+					passes = left == right
+				case .Unequal:
+					passes = left != right
+				}
+				decided = true
+				ft_direct_note(.Quick)
+			}
+			if !decided {
+				filled := 0
+				for &binding in plan.bound[:plan.visible] {
+					value, kept := ft_stored_value(binding.column, hit.doc, binding.fold)
+					if kept != .Held {
+						return nil, "", false
+					}
+					ft_direct_audit(data, hit.doc, binding.col, state.now, value, kept)
+					cells[filled] = {binding.name, value}
+					filled += 1
+				}
+				verdict, failure := ft_expr_eval(plan.filter, cells[:filled], nil)
+				if failure != "" {
+					return nil, failure, true
+				}
+				passes = ft_truth(verdict)
+			}
+			if !passes {
+				continue
+			}
+			ft_direct_note(.Passed)
+		}
+		held := fi.sorted_text(column, hit.doc)
+		if held == fi.SORTED_UNKNOWN || held == fi.SORTED_ABSENT {
+			return nil, "", false
+		}
+		when SEARCH_LIVENESS_AUDIT {
+			shown, how := ft_stored_value(column, hit.doc, plan.fold)
+			ft_direct_audit(data, hit.doc, plan.col, state.now, shown, how)
+		}
+		e := int(held - fi.SORTED_FIRST)
+		if e >= len(of) {
+			return nil, "", false
+		}
+		if of[e] == 0 {
+			entry := &column.entries[e]
+			printed := entry.folded if plan.fold else entry.raw
+			at, seen := buckets[printed]
+			if !seen {
+				at = ft_direct_group(&groups, step, printed)
+				buckets[printed] = at
+			}
+			of[e] = i32(at + 1)
+		}
+		id := int(of[e]) - 1
+		reductions := groups[id].reductions
+		for &reducer, i in step.reducers {
+			wanted := plan.reducers[i]
+			if wanted.column == nil {
+				reducer.descriptor.row(&reducer, &reductions[i], nil, nil)
+				continue
+			}
+			value, kept := ft_stored_value(wanted.column, hit.doc, wanted.fold)
+			if kept != .Held {
+				return nil, "", false
+			}
+			ft_direct_audit(data, hit.doc, wanted.col, state.now, value, kept)
+			reducer.descriptor.value(&reducer, &reductions[i], value)
+		}
+	}
+	return ft_groups_finish(groups[:], step), "", true
+}
+
+@(private = "file")
 ft_direct_counts :: proc(plan: ^FT_Direct, state: ^Search_Query_State) -> (rows: []FT_Row, err: string, fine: bool) {
 	a := context.temp_allocator
 	step := plan.step
@@ -330,4 +451,83 @@ ft_direct_counts :: proc(plan: ^FT_Direct, state: ^Search_Query_State) -> (rows:
 		}
 	}
 	return ft_groups_finish(groups[:], step), "", true
+}
+
+ft_direct_run :: proc(c: ^Conn, index: ^Search_Index, view: ^Search_Query_View, pipeline: ^FT_Pipeline, parsed: ^fq.Parsed, options: fi.Execute_Options, data: ^fi.Index, plan: ^FT_Direct) -> (result: FT_Pipeline_Result, truncated: bool, status: FT_Direct_Status) {
+	opts := options
+	opts.view = &view.view
+	opts.builtin_patterns = true
+	state := &view.state
+	rows: []FT_Row
+	err: string
+	done := false
+	if plan.counting && plan.prefix == 0 && parsed.query.root != fq.NO_NODE && fq.node_get(&parsed.query, parsed.query.root).kind == .Wildcard {
+		probe := opts
+		probe.limit = 0
+		counted, problem, query_error := fi.execute(data, parsed, probe)
+		if problem == .None && search_deadline_reached(state) {
+			problem = .Timeout
+		}
+		if problem != .None {
+			search_execution_error(c, problem, query_error)
+			fi.result_destroy(&counted)
+			return {}, false, .Replied
+		}
+		whole := len(counted.hits) == 0 && counted.total == dt.count(&data.docs) && fi.sorted_complete(data, plan.column)
+		truncated = counted.truncated
+		fi.result_destroy(&counted)
+		if whole {
+			rows, err, done = ft_direct_counts(plan, state)
+			when SEARCH_LIVENESS_AUDIT {
+				if done && err == "" {
+					every, trouble, _ := fi.execute(data, parsed, opts)
+					if trouble != .None {
+						store_fatal("search store audit: the query could not be run again")
+					}
+					search_hits_by_id(every.hits[:])
+					again, refusal, settled := ft_direct_groups(plan, data, every.hits[:], state)
+					matches := settled && refusal == "" && len(again) == len(rows)
+					for at := 0; matches && at < len(rows); at += 1 {
+						matches = len(again[at].cells) == len(rows[at].cells)
+						for cell, k in rows[at].cells {
+							matches = matches && again[at].cells[k].name == cell.name && ft_value_same(again[at].cells[k].value, cell.value)
+						}
+					}
+					fi.result_destroy(&every)
+					if !matches && !search_deadline_reached(state) {
+						store_fatal("search store audit: counts from the dictionary differ from the counts over the documents")
+					}
+				}
+			}
+		}
+	}
+	if !done {
+		found, problem, query_error := fi.execute(data, parsed, opts)
+		if problem == .None && search_deadline_reached(state) {
+			problem = .Timeout
+		}
+		if problem != .None {
+			search_execution_error(c, problem, query_error)
+			fi.result_destroy(&found)
+			return {}, false, .Replied
+		}
+		truncated = found.truncated
+		search_hits_by_id(found.hits[:])
+		fine: bool
+		rows, err, fine = ft_direct_groups(plan, data, found.hits[:], state)
+		fi.result_destroy(&found)
+		if !fine {
+			return {}, false, .Declined
+		}
+	}
+	if err != "" {
+		reply_error(c, err)
+		return {}, false, .Replied
+	}
+	out, failure := ft_pipeline_run(index, pipeline, rows, nil, state, false, nil, nil, -1, plan.prefix + 1)
+	if failure != "" {
+		reply_error(c, failure)
+		return {}, false, .Replied
+	}
+	return out, truncated, .Ready
 }

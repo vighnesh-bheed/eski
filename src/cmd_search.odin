@@ -10,6 +10,32 @@ ERR_SEARCH_UNKNOWN :: "SEARCH_ARG_UNRECOGNIZED Unknown argument"
 ERR_SEARCH_UNBUILDABLE :: "SEARCH_QUERY_BAD Invalid index schema"
 ERR_SEARCH_PERMISSIONS :: "NOPERM User does not have the required permissions to query the index"
 
+@(private = "file")
+search_commands := [?]Command{
+	{"FT.AGGREGATE", cmd_ft_aggregate, -3},
+	{"FT.CURSOR", cmd_ft_cursor, -2},
+	{"FT.EXPLAIN", cmd_ft_explain, -3},
+	{"FT.EXPLAINCLI", cmd_ft_explaincli, -3},
+	{"FT.HYBRID", cmd_ft_hybrid, -7},
+	{"FT.ALIASADD", cmd_ft_aliasadd, 3},
+	{"FT.ALIASDEL", cmd_ft_aliasdel, 2},
+	{"FT.ALIASUPDATE", cmd_ft_aliasupdate, 3},
+	{"FT.ALTER", cmd_ft_alter, -6},
+	{"FT.CONFIG", cmd_ft_config, -2},
+	{"FT.CREATE", cmd_ft_create, -5},
+	{"FT.DROPINDEX", cmd_ft_dropindex, -2},
+	{"FT.INFO", cmd_ft_info, 2},
+	{"FT.PROFILE", cmd_ft_profile, -5},
+	{"FT.SEARCH", cmd_ft_search, -3},
+	{"FT.TAGVALS", cmd_ft_tagvals, 3},
+	{"FT._LIST", cmd_ft_list, -1},
+}
+
+@(init)
+register_search_commands :: proc "contextless" () {
+	register_module_commands(search_commands[:])
+}
+
 search_metadata_command :: #force_inline proc "contextless" (cmd: ^Command) -> bool {
 	return cmd.handler == cmd_ft_create || cmd.handler == cmd_ft_dropindex ||
 		cmd.handler == cmd_ft_alter || cmd.handler == cmd_ft_aliasadd ||
