@@ -1,6 +1,7 @@
 package ftquery
 
 import "core:mem"
+import "core:strings"
 
 Test_Field :: struct {
 	name:    string,
@@ -72,4 +73,50 @@ latin_lower :: proc(user: rawptr, text: string, allocator: mem.Allocator) -> str
 		}
 	}
 	return string(out)
+}
+
+table_expand :: proc(user: rawptr, term: string, language: string, allocator: mem.Allocator) -> []string {
+	for s in TEST_STEMS {
+		if s.language == language && s.term == term {
+			out := make([]string, len(s.forms), allocator)
+			copy(out, s.forms)
+			return out
+		}
+	}
+	out := make([]string, 1, allocator)
+	out[0] = strings.concatenate({"+", term}, allocator)
+	return out
+}
+
+TEST_HOOKS :: Hooks {
+	normalize = latin_lower,
+	expand    = table_expand,
+}
+
+run_case :: proc(c: Test_Case, allocator := context.allocator) -> (got: string, is_error: bool, ok: bool) {
+	schema, found := test_schema(c.index, allocator)
+	if !found {
+		return "", false, false
+	}
+	defer delete(schema.fields, allocator)
+	opts := Options {
+		dialect       = c.dialect,
+		verbatim      = c.verbatim,
+		language      = c.language,
+		params        = c.params,
+		hooks         = TEST_HOOKS,
+		check_vectors = true,
+	}
+	parsed, err := parse(c.query, &schema, opts, allocator)
+	defer parsed_destroy(parsed)
+	if err.code != .None {
+		return error_reply(err, allocator), true, true
+	}
+	if c.lines {
+		lines, text := explain_lines(&parsed.query, &schema, allocator)
+		defer delete(text, allocator)
+		defer delete(lines, allocator)
+		return strings.join(lines, "\n", allocator), false, true
+	}
+	return explain(&parsed.query, &schema, allocator), false, true
 }
