@@ -137,6 +137,7 @@
   "src/keyspace_stream.odin": "cdaf986f3a96c58e651b9fc9b49dd28fb2f969e7aa962417bb9f6a3cd557c07f",
   "src/keyspace_zset.odin": "b93f76ac23b1c22536577b1050b81e9ae374715e5be379cd69515ea3a9d0b831",
   "src/keyspec.odin": "85bcddc78a2b01f388d1f0cb221a437299114fb83068e74ac5bba6546370dd51",
+  "src/label_scheme.odin": "dffb6a290e47231608edaa390b83675a4d7b1df27ea6655aaee068331287b895",
   "src/latency.odin": "95b03fde5f22450cfab1c2f85c4b995908b5a8487355404a404ab19d634045db",
   "src/lazyfree.odin": "fcc703f694012f2ceb87b02ce02129fb817f1c9f82c17d30eaaec97701d976ec",
   "src/ldfloat/addition_test.odin": "e8357d53031ea03ebf7c74ff11cefd9afe9132b6d5b0726b269be54d4eaf1fd8",

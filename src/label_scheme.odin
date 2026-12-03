@@ -2,6 +2,7 @@ package main
 
 import "core:sys/linux"
 import lb "label"
+import lr "lua_runtime"
 
 LABEL_SCHEME_MEMCACHED :: "a label scheme needs the memcached endpoint off, because its requests carry no label"
 OWNERS_RESERVED_LEVEL :: "owner mode needs a label scheme without a level named OWNER or SHARED"
@@ -334,6 +335,61 @@ label_trusts_get :: proc(b: ^[dynamic]u8) {
 
 label_trusts_rewrite :: proc(rs: ^Rewrite_State, cf: ^Config) {
 	label_rewrite_kind(.Trust, rs, cf)
+}
+
+label_scheme_apply :: proc() -> string {
+	labelled := lb.config_labelled(&label_scheme)
+	guarded := labelled || owners_wanted
+	if guarded && change_log_dir != "" {
+		return CHANGE_LOG_PROTECTION
+	}
+	if label_scheme_runtime && guarded && mc_port != 0 {
+		return LABEL_SCHEME_MEMCACHED if labelled else OWNERS_MEMCACHED
+	}
+	if label_scheme_runtime && labelled && !label_scheme_labelled && label_keys_held() {
+		return LABEL_SCHEME_KEYS
+	}
+	if label_scheme_runtime && owners_wanted && !owners_on && label_keys_held() {
+		return OWNERS_KEYS
+	}
+	if label_scheme_runtime && owners_wanted && owners_reserved() {
+		return OWNERS_LEVEL_RESERVED if owners_on else OWNERS_RESERVED_LEVEL
+	}
+	wanted := Access_Mode{labelled, owners_wanted} if guarded else Access_Mode{}
+	if aof.loading && wanted != access_server_mode() {
+		return LABEL_SCHEME_LOGGED
+	}
+	if !aof.loading {
+		if label_scheme_runtime && guarded && wanted != access_server_mode() && label_snapshots_on() && !access_save_empty(wanted) {
+			return LABEL_SCHEME_SNAPSHOT
+		}
+		if label_scheme_runtime && guarded && wanted != access_server_mode() && label_aof_running() && !aof_rewrite_for_mode(wanted) {
+			return LABEL_SCHEME_LOG
+		}
+		if label_scheme_runtime && guarded && labels_on && wanted == access_server_mode() && (label_snapshots_on() || access_snapshot_used) && !access_save_scheme() {
+			return LABEL_SCHEME_RESAVE
+		}
+		if label_scheme_runtime && guarded && labels_on && wanted == access_server_mode() && label_aof_running() && !aof_rewrite_sync() {
+			return LABEL_SCHEME_LOG
+		}
+	}
+	was := labels_on
+	was_owners := owners_on
+	labels_on = guarded
+	owners_on = owners_wanted
+	label_scheme_labelled = labelled
+	access_scheme_changed()
+	if guarded {
+		keyspace_labels_enable()
+		if !was {
+			lr.enable_access()
+			access_watch_adopt()
+		}
+	}
+	if owners_on && !was_owners {
+		owners_enabled()
+	}
+	return ""
 }
 
 @(private = "file")
