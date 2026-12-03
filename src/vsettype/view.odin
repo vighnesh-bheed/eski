@@ -1,7 +1,9 @@
 package vsettype
 
 import "core:math"
+import "core:slice"
 import "../hnsw"
+import lbl "../label"
 import "../rax"
 import "../vmath"
 
@@ -15,6 +17,15 @@ View_Part :: struct {
 	pos:    []u32,
 	base:   int,
 	size:   int,
+}
+
+View :: struct {
+	set:    Vset,
+	access: Access,
+	parts:  []View_Part,
+	size:   int,
+	attrs:  int,
+	scope:  ^Owner_Scope,
 }
 
 Own_View :: struct {
@@ -59,6 +70,241 @@ view_part_less :: #force_inline proc "contextless" (a: ^Access, x: ^View_Part, y
 	return scope_order_less(a, Scope{label = x.part.label, owner = x.part.owner}, Scope{label = y.part.label, owner = y.part.owner})
 }
 
+view_open :: proc(s: Vset, a: ^Access, sc: ^Scratch) -> (v: View, err: Error) {
+	v.set = s
+	v.access = a^
+	clear(&sc.view_parts)
+	clear(&sc.shadows)
+	clear(&sc.shadow_slots)
+	clear(&sc.shadow_pos)
+	if s == nil {
+		return v, .None
+	}
+	if !access_valid(a) {
+		return v, .Invalid_Parameter
+	}
+	if s.lab == nil {
+		if s.count > 0 && sees(a, lbl.BOTTOM_ID) {
+			if _, e := append(&sc.view_parts, View_Part{part = &s.core}); e != nil {
+				return v, .Out_Of_Memory
+			}
+		}
+	} else {
+		lab := s.lab
+		scope := owner_scope(s, a.owner) if a.owner != SHARED else nil
+		v.scope = scope
+		if scope != nil {
+			compact := 0
+			for i in 0 ..< scope.part_len {
+				if p := scope.parts[i]; p.kind == .Compact && sees(a, p.label) {
+					compact += 1
+				}
+			}
+			if resize(&sc.proxies, compact) != nil {
+				return v, .Out_Of_Memory
+			}
+		}
+		for i in 0 ..< lab.sorted_len {
+			p := lab.sorted[i]
+			if sees(a, p.label) {
+				if _, e := append(&sc.view_parts, View_Part{part = p}); e != nil {
+					return v, .Out_Of_Memory
+				}
+			}
+		}
+		if scope != nil {
+			k := 0
+			for i in 0 ..< scope.part_len {
+				p := scope.parts[i]
+				if !sees(a, p.label) {
+					continue
+				}
+				full := part_full(p)
+				if full == nil {
+					full = &sc.proxies[k]
+					k += 1
+					proxy_fill(s, full, (^Compact_Block)(p))
+				}
+				if _, e := append(&sc.view_parts, View_Part{part = full}); e != nil {
+					return v, .Out_Of_Memory
+				}
+			}
+		}
+		parts := sc.view_parts[:]
+		for i in 1 ..< len(parts) {
+			x := parts[i]
+			j := i
+			for j > 0 && view_part_less(a, &x, &parts[j - 1]) {
+				parts[j] = parts[j - 1]
+				j -= 1
+			}
+			parts[j] = x
+		}
+		if len(parts) > 1 && (lab.multi_len > 0 || scope != nil) {
+			if err = view_shadows(s, a, sc, scope); err != .None {
+				return v, err
+			}
+		}
+	}
+	parts := sc.view_parts[:]
+	base := 0
+	attrs := 0
+	for &vp in parts {
+		vp.base = base
+		vp.size = vp.part.count - len(vp.shadow)
+		base += vp.size
+		attrs += int(vp.part.attributes)
+	}
+	for sh in sc.shadows {
+		if sh.attr {
+			attrs -= 1
+		}
+	}
+	v.parts = parts
+	v.size = base
+	v.attrs = attrs
+	return v, .None
+}
+
+view_of :: proc "contextless" (sc: ^Scratch, id: u32) -> i32 {
+	if id < OWNER_PART_BASE {
+		return sc.part_view[id] if int(id) < len(sc.part_view) else -1
+	}
+	for ov in sc.own_view {
+		if ov.id == id {
+			return ov.view
+		}
+	}
+	return -1
+}
+
+shadow_copies :: proc(s: Vset, a: ^Access, sc: ^Scratch, own: []Ref, shared: []Ref) -> Error {
+	visible := 0
+	for r in own {
+		if view_of(sc, r.part) >= 0 {
+			visible += 1
+		}
+	}
+	for r in shared {
+		if view_of(sc, r.part) >= 0 {
+			visible += 1
+		}
+	}
+	if visible < 2 {
+		return .None
+	}
+	parts := sc.view_parts[:]
+	in_own, best := resolve_scoped(a, s, own, shared)
+	for list, side in ([2][]Ref{own, shared}) {
+		for r, i in list {
+			vi := view_of(sc, r.part)
+			if vi < 0 || (i == best && in_own == (side == 0)) {
+				continue
+			}
+			p := parts[vi].part
+			el := &p.elements[r.slot]
+			if _, err := append(&sc.shadows, Shadow{view = u32(vi), slot = r.slot, pos = el.pos, attr = el.attr.blob != nil}); err != nil {
+				return .Out_Of_Memory
+			}
+		}
+	}
+	return .None
+}
+
+owner_scan_due :: proc "contextless" (s: Vset, scope: ^Owner_Scope) -> bool {
+	return scope.seen_shared != s.lab.owners.shared_gen || scope.collide
+}
+
+view_shadows :: proc(s: Vset, a: ^Access, sc: ^Scratch, scope: ^Owner_Scope) -> Error {
+	lab := s.lab
+	parts := sc.view_parts[:]
+	if resize(&sc.part_view, int(lab.id_high)) != nil {
+		return .Out_Of_Memory
+	}
+	for &x in sc.part_view {
+		x = -1
+	}
+	clear(&sc.own_view)
+	for vp, i in parts {
+		if vp.part.owner == SHARED {
+			sc.part_view[vp.part.id] = i32(i)
+		} else if _, err := append(&sc.own_view, Own_View{id = vp.part.id, view = i32(i)}); err != nil {
+			return .Out_Of_Memory
+		}
+	}
+	scan := scope != nil && owner_scan_due(s, scope)
+	for m in 0 ..< lab.multi_len {
+		c := lab.multis[m]
+		e := copies_entries(c)[:c.count]
+		if scan {
+			if _, mine := rax.find(scope.names, ref_name(s, e[0])); mine {
+				continue
+			}
+		}
+		if err := shadow_copies(s, a, sc, nil, e); err != .None {
+			return err
+		}
+	}
+	if scope != nil {
+		if scan {
+			collide := false
+			it: rax.Iterator
+			rax.start(&it, scope.names)
+			defer rax.stop(&it)
+			rax.seek(&it, "^")
+			for rax.next(&it) {
+				one, other: Ref
+				own := name_decode(it.data, &one)
+				shared := names_lookup(s, rax.key(&it), &other)
+				if shared != nil {
+					collide = true
+				}
+				if len(own) + len(shared) < 2 {
+					continue
+				}
+				if err := shadow_copies(s, a, sc, own, shared); err != .None {
+					return err
+				}
+			}
+			scope.collide = collide
+			scope.seen_shared = lab.owners.shared_gen
+		} else {
+			for m in 0 ..< scope.multi_len {
+				c := scope.multis[m]
+				if err := shadow_copies(s, a, sc, copies_entries(c)[:c.count], nil); err != .None {
+					return err
+				}
+			}
+		}
+	}
+	if len(sc.shadows) == 0 {
+		return .None
+	}
+	slice.sort_by(sc.shadows[:], shadow_less)
+	n := len(sc.shadows)
+	if resize(&sc.shadow_slots, n) != nil || resize(&sc.shadow_pos, n) != nil {
+		return .Out_Of_Memory
+	}
+	for sh, i in sc.shadows {
+		sc.shadow_slots[i] = sh.slot
+		sc.shadow_pos[i] = sh.pos
+	}
+	start := 0
+	for start < n {
+		vi := sc.shadows[start].view
+		end := start
+		for end < n && sc.shadows[end].view == vi {
+			end += 1
+		}
+		parts[vi].shadow = sc.shadow_slots[start:end]
+		pos := sc.shadow_pos[start:end]
+		slice.sort(pos)
+		parts[vi].pos = pos
+		start = end
+	}
+	return .None
+}
+
 slot_shadowed :: proc "contextless" (shadow: []u32, slot: u32) -> bool {
 	lo, hi := 0, len(shadow)
 	for lo < hi {
@@ -70,6 +316,43 @@ slot_shadowed :: proc "contextless" (shadow: []u32, slot: u32) -> bool {
 		}
 	}
 	return lo < len(shadow) && shadow[lo] == slot
+}
+
+view_part_of :: proc "contextless" (v: ^View, id: u32) -> ^View_Part {
+	for &vp in v.parts {
+		if vp.part.id == id {
+			return &vp
+		}
+	}
+	return nil
+}
+
+view_find :: proc "contextless" (v: ^View, name: []u8) -> (r: Ref, ok: bool) {
+	if v.size == 0 {
+		return REF_NONE, false
+	}
+	one, mine: Ref
+	shared := names_lookup(v.set, name, &one)
+	own: []Ref
+	if v.scope != nil {
+		own = tree_lookup(v.scope.names, name, &mine)
+	}
+	if shared == nil && own == nil {
+		return REF_NONE, false
+	}
+	in_own, i := resolve_scoped(&v.access, v.set, own, shared)
+	if i < 0 {
+		return REF_NONE, false
+	}
+	r = own[i] if in_own else shared[i]
+	if view_part_of(v, r.part) == nil {
+		return REF_NONE, false
+	}
+	return r, true
+}
+
+ref_name :: proc "contextless" (s: Vset, r: Ref) -> []u8 {
+	return part_element_name(ref_part(s, r), r.slot)
 }
 
 hit_ref :: #force_inline proc "contextless" (h: Hit) -> Ref {

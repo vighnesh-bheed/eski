@@ -33,6 +33,22 @@ part_maybe_graduate :: proc(s: Vset, p: ^Part_Head, sc: ^Scratch) {
 	}
 }
 
+part_maybe_flatten :: proc(s: Vset, p: ^Part_Head) {
+	if p.mode == .Graph && p.count <= shrink_limit {
+		if p.owner != SHARED {
+			owner_flatten(s, p)
+		} else {
+			part_flatten(s, (^Partition)(p))
+			tally_levels_refresh(p)
+		}
+	}
+}
+
+part_flatten :: proc(s: Vset, p: ^Partition) {
+	part_graph_reset(s, p, p.graph.rng, p.graph.node_uid)
+	p.mode = .Flat
+}
+
 part_graduate :: proc(s: Vset, p: ^Partition, sc: ^Scratch) -> Error {
 	g := &p.graph
 	rng := g.rng
