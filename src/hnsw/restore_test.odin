@@ -166,3 +166,87 @@ restore_first_link :: proc(ix: ^Index, layer: int) -> (a: u32, b: u32, ok: bool)
 	}
 	return
 }
+
+@(test)
+restore_check_finds_each_fault :: proc(t: ^testing.T) {
+	breakers := []Restore_Breaker {
+		{"a reserved slot", .Level, proc(ix: ^Index) -> bool {
+				a, _, ok := restore_first_link(ix, 0)
+				ix.levels[a] = LEVEL_RESERVED
+				return ok
+			}},
+		{"a link beyond the slots", .Link_Range, proc(ix: ^Index) -> bool {
+				a, _, ok := restore_first_link(ix, 0)
+				list_put(ix, list_get(ix, a, 0), 0, u32(ix.slots))
+				return ok
+			}},
+		{"a link to itself", .Link_Self, proc(ix: ^Index) -> bool {
+				a, _, ok := restore_first_link(ix, 0)
+				list_put(ix, list_get(ix, a, 0), 0, a)
+				return ok
+			}},
+		{"a repeated link", .Link_Repeat, proc(ix: ^Index) -> bool {
+				a, b, ok := restore_first_link(ix, 0)
+				list_put(ix, list_get(ix, a, 0), 1, b)
+				return ok
+			}},
+		{"a link to a free slot", .Link_Target, proc(ix: ^Index) -> bool {
+				a, _, ok := restore_first_link(ix, 0)
+				list_put(ix, list_get(ix, a, 0), 0, ix.free_head)
+				return ok && ix.free_head != NONE
+			}},
+		{"a one way link", .Asymmetric, proc(ix: ^Index) -> bool {
+				a, b, ok := restore_first_link(ix, 0)
+				return ok && list_remove(ix, b, 0, a)
+			}},
+		{"an entry below the top", .Entry, proc(ix: ^Index) -> bool {
+				ix.max_level += 1
+				return true
+			}},
+		{"a twin after a free slot", .Twin_Prev, proc(ix: ^Index) -> bool {
+				for i in 0 ..< ix.slots {
+					if ix.levels[i] == LEVEL_TWIN {
+						twin_prev_set(ix, u32(i), ix.free_head)
+						return ix.free_head != NONE
+					}
+				}
+				return false
+			}},
+		{"two twins after one slot", .Twin_Fork, proc(ix: ^Index) -> bool {
+				first := NONE
+				for i in 0 ..< ix.slots {
+					if ix.levels[i] != LEVEL_TWIN {
+						continue
+					}
+					if first == NONE {
+						first = u32(i)
+					} else if twin_prev(ix, u32(i)) != twin_prev(ix, first) && twin_prev(ix, first) != u32(i) {
+						twin_prev_set(ix, u32(i), twin_prev(ix, first))
+						return true
+					}
+				}
+				return false
+			}},
+		{"a twin count that does not match", .Counts, proc(ix: ^Index) -> bool {
+				ix.twins += 1
+				return true
+			}},
+	}
+	p: Points
+	points_init(&p, 6, true, 400)
+	defer points_destroy(&p)
+	s: Scratch
+	scratch_init(&s, context.allocator)
+	defer scratch_destroy(&s)
+	for b in breakers {
+		src: Index
+		restore_build(t, &src, &s, &p, 0xB0B)
+		testing.expect_value(t, restore_check(&src), Restore_Fault.None)
+		if testing.expectf(t, b.edit(&src), "%s: no place for the fault", b.name) {
+			got := restore_check(&src)
+			testing.expectf(t, got == b.want, "%s: found %v, wanted %v", b.name, got, b.want)
+		}
+		destroy(&src)
+		clear(&p.data)
+	}
+}
