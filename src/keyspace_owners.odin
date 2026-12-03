@@ -1035,6 +1035,89 @@ keyspace_owners_totals :: proc() -> Owner_Totals {
 	return Owner_Totals{holding = i64(holding), partitions = i64(owner_parts_total), bytes = i64(bytes)}
 }
 
+owner_best_own :: proc(s: ^Owner_Space, key: []u8, l: ^Lookup, skip: lb.Id, vis: ^lb.Visibility, note_skipped := true) -> (p: ^Db, t: ^Table, i: int) {
+	if s == nil {
+		return nil, nil, -1
+	}
+	if s.copies != nil && len(s.copies) > 0 {
+		if cp, ok := s.copies[string(key)]; ok {
+			floor: Label_Copy
+			bounded := false
+			for {
+				best := -1
+				for c, k in cp.copies {
+					if c.label == skip || !lb.visible(vis, c.label) {
+						continue
+					}
+					if bounded && !label_copy_better(floor, c) {
+						continue
+					}
+					if best < 0 || label_copy_better(c, cp.copies[best]) {
+						best = k
+					}
+				}
+				if best < 0 {
+					break
+				}
+				if q := owner_space_part(s, cp.copies[best].label); q != nil {
+					tt, ii := db_locate_slot(owner_db(q), l)
+					if ii >= 0 {
+						if label_slot_live(owner_db(q), tt, ii) {
+							return owner_db(q), tt, ii
+						}
+						if note_skipped {
+							aof_note_skipped(owner_db(q), tt, ii)
+						}
+					}
+				}
+				floor = cp.copies[best]
+				bounded = true
+			}
+			return nil, nil, -1
+		}
+	}
+	for k in 0 ..< int(s.nparts) {
+		q := owner_db(owner_space_at(s, k))
+		if q.label == skip || db_size_of(q) == 0 || !lb.visible(vis, q.label) {
+			continue
+		}
+		tt, ii := db_locate_slot(q, l)
+		if ii >= 0 {
+			if label_slot_live(q, tt, ii) {
+				return q, tt, ii
+			}
+			if note_skipped {
+				aof_note_skipped(q, tt, ii)
+			}
+			return nil, nil, -1
+		}
+	}
+	return nil, nil, -1
+}
+
+owner_locate_other :: proc(dbi: int, key: []u8, l: ^Lookup, reader: lb.Id, e: ^Owner_Entry, vis: ^lb.Visibility, note_skipped := true) -> (p: ^Db, t: ^Table, i: int) {
+	if exact := label_part(dbi, reader); exact != nil && db_size_of(exact) > 0 {
+		tt, ii := db_locate_slot(exact, l)
+		if ii >= 0 {
+			if label_slot_live(exact, tt, ii) {
+				return exact, tt, ii
+			}
+			if note_skipped {
+				aof_note_skipped(exact, tt, ii)
+			}
+		}
+	}
+	op, ot, oi := owner_best_own(owner_space_of(e, dbi), key, l, reader, vis, note_skipped)
+	sp, sst, si := label_locate_other(dbi, key, l, reader, vis, note_skipped)
+	if oi < 0 {
+		return sp, sst, si
+	}
+	if si < 0 || access_compare(op.label, sp.label) >= 0 {
+		return op, ot, oi
+	}
+	return sp, sst, si
+}
+
 @(cold)
 owner_note_created :: #force_no_inline proc(db: ^Db, key: []u8) {
 	p := owner_part_of(db)

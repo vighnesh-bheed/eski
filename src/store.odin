@@ -2102,6 +2102,47 @@ db_expire_slot :: proc(db: ^Db, t: ^Table, slot: int) {
 	key_expired_event(expired_key_buf[:], db)
 }
 
+db_quota_expire :: proc(db: ^Db, now: i64) -> bool #no_bounds_check {
+	expired := false
+	for k in 0 ..< 2 {
+		if db.expires == 0 || (k == 1 && db.rehash_idx < 0) {
+			break
+		}
+		t := &db.t[k]
+		for group in 0 ..< t.groups {
+			occupied := group_full(group_load(t.ctrl, group))
+			for occupied != 0 {
+				slot := int(group << GROUP_SHIFT) + int(intrinsics.count_trailing_zeros(occupied))
+				occupied &= occupied - 1
+				due := slot_deadline(db, t, slot)
+				if due != 0 && due <= now {
+					if !expired {
+						owner_touch_db(db)
+						expired = true
+					}
+					db_expire_slot(db, t, slot)
+				}
+			}
+			if db.expires == 0 {
+				break
+			}
+		}
+	}
+	if expired {
+		db_maybe_shrink(db)
+	}
+	if ht.registry_next_expire(db.hreg) <= u64(now) {
+		if !expired {
+			owner_touch_db(db)
+			expired = true
+		}
+		for ht.registry_next_expire(db.hreg) <= u64(now) {
+			hash_expire_partition(db, u64(now))
+		}
+	}
+	return expired
+}
+
 db_expire_scan :: proc(db: ^Db, deadline: i64) #no_bounds_check {
 	t := &db.t[1] if db.rehash_idx >= 0 else &db.t[0]
 	group := u64(db.expire_cursor) >> GROUP_SHIFT

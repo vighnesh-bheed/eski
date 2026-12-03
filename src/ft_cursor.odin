@@ -21,6 +21,28 @@ FT_Cursor_Source :: struct {
 	due, key_due: u64,
 }
 
+FT_Cursor_Bucket :: struct {
+	items: map[i64]^FT_Cursor,
+}
+
+FT_Cursor :: struct {
+	index: ^Search_Index,
+	owner: FT_Cursor_Owner,
+	id: i64,
+	prev, next: ^FT_Cursor,
+	rows: []FT_Row,
+	at: int,
+	total: int,
+	count: int,
+	idle_ms: i64,
+	deadline: u64,
+	warn, buffered, first, expand: bool,
+	sources: []FT_Cursor_Source,
+	depends: [dynamic]ow.Scope,
+}
+
+ft_cursors: ^FT_Cursor
+ft_cursor_reap_next: ^FT_Cursor
 ft_cursor_count: int
 
 ft_cursor_owner :: proc(c: ^Conn, reader: ow.Scope) -> FT_Cursor_Owner {
@@ -76,5 +98,90 @@ ft_cursor_free_cells :: proc(cells: []FT_Cell) {
 	for cell in cells {
 		delete(cell.name, a)
 		ft_cursor_free_value(cell.value)
+	}
+}
+
+ft_cursor_delete :: proc(cursor: ^FT_Cursor) {
+	a := vt.ledger_allocator(&search_memory)
+	if ft_cursor_reap_next == cursor {
+		ft_cursor_reap_next = cursor.next
+	}
+	if cursor.prev != nil {
+		cursor.prev.next = cursor.next
+	} else {
+		ft_cursors = cursor.next
+	}
+	if cursor.next != nil {
+		cursor.next.prev = cursor.prev
+	}
+	index := cursor.index
+	bucket := index.cursors[cursor.owner]
+	delete_key(&bucket.items, cursor.id)
+	if len(bucket.items) == 0 {
+		delete(bucket.items)
+		free(bucket, a)
+		delete_key(&index.cursors, cursor.owner)
+		if len(index.cursors) == 0 {
+			delete(index.cursors)
+			index.cursors = nil
+		}
+	}
+	for &row in cursor.rows[cursor.at:] {
+		ft_cursor_free_cells(row.cells[:])
+		delete(row.cells)
+	}
+	delete(cursor.rows, a)
+	for source in cursor.sources {
+		delete(source.key, a)
+	}
+	delete(cursor.sources, a)
+	delete(cursor.depends)
+	free(cursor, a)
+	ft_cursor_count -= 1
+}
+
+ft_cursor_remove_index :: proc(index: ^Search_Index) {
+	if len(index.cursors) == 0 {
+		return
+	}
+	for cursor := ft_cursors; cursor != nil; {
+		next := cursor.next
+		if cursor.index == index {
+			ft_cursor_delete(cursor)
+		}
+		cursor = next
+	}
+}
+
+ft_cursor_remove_scope :: proc(index: ^Search_Index, scope: ow.Scope) {
+	if len(index.cursors) == 0 {
+		return
+	}
+	for cursor := ft_cursors; cursor != nil; {
+		next := cursor.next
+		if cursor.index == index {
+			touched := cursor.owner.scope == scope
+			for dependency in cursor.depends {
+				touched = touched || dependency == scope
+			}
+			if touched {
+				ft_cursor_delete(cursor)
+			}
+		}
+		cursor = next
+	}
+}
+
+ft_cursor_forget_owner :: proc(owner: ow.Owner) {
+	for cursor := ft_cursors; cursor != nil; {
+		next := cursor.next
+		touched := cursor.owner.scope.owner == owner
+		for dependency in cursor.depends {
+			touched = touched || dependency.owner == owner
+		}
+		if touched {
+			ft_cursor_delete(cursor)
+		}
+		cursor = next
 	}
 }

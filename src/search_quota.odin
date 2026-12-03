@@ -1,5 +1,6 @@
 package main
 
+import dt "doctable"
 import fi "ftindex"
 import lb "label"
 import ow "owner"
@@ -24,6 +25,52 @@ Search_Memory_Kind :: enum {
 Search_Bytes :: [Search_Memory_Kind]int
 
 Search_Slim :: [Search_Memory_Kind]u32
+
+search_member :: proc(part: ^Search_Partition, id: u32) -> (bytes: Search_Bytes, found: bool) {
+	slim: Search_Slim
+	if slim, found = part.members[id]; found {
+		for value, kind in slim {
+			bytes[kind] = int(value)
+		}
+		return
+	}
+	if part.wide != nil {
+		bytes, found = part.wide[id]
+	}
+	return
+}
+
+search_member_set :: proc(part: ^Search_Partition, id: u32, bytes: Search_Bytes) {
+	slim: Search_Slim
+	fits := true
+	for value, kind in bytes {
+		fits = fits && value >= 0 && value <= int(max(u32))
+		slim[kind] = u32(value) if fits else 0
+	}
+	if fits {
+		part.members[id] = slim
+		if part.wide != nil {
+			delete_key(&part.wide, id)
+		}
+		return
+	}
+	if part.wide == nil {
+		part.wide = make(map[u32]Search_Bytes, part.data.allocator)
+	}
+	part.wide[id] = bytes
+	delete_key(&part.members, id)
+}
+
+search_member_drop :: proc(part: ^Search_Partition, id: u32) {
+	delete_key(&part.members, id)
+	if part.wide != nil {
+		delete_key(&part.wide, id)
+		if len(part.wide) == 0 {
+			delete(part.wide)
+			part.wide = nil
+		}
+	}
+}
 
 @(private = "file")
 search_label_charges: map[lb.Id]int
@@ -120,6 +167,19 @@ search_vector_base :: proc "contextless" (v: fi.Vector_Options) -> int {
 	return 4096 + 4 * search_vector_stride(v)
 }
 
+search_vector_bytes :: proc(part: ^Search_Partition, i: int) -> (base, rows: int) {
+	source := part.data.slots[i].vector
+	if source == nil {
+		return
+	}
+	v := part.data.definition.fields[i].vector
+	units := 1024 + 8 * search_vector_stride(v)
+	if fi.vector_has(v, .Graph) {
+		units += 1024 * v.m
+	}
+	return search_vector_base(v), units * source.count(source.ctx)
+}
+
 search_document_key_bytes :: proc "contextless" (name: string) -> int {
 	return 128 + 2 * len(name)
 }
@@ -135,7 +195,48 @@ search_document_bytes :: proc "contextless" (name: string, size: fi.Content_Size
 	}
 }
 
+search_document_release :: proc(part: ^Search_Partition, id: u32) {
+	if bytes, found := search_member(part, id); found {
+		part.content -= bytes
+		search_member_drop(part, id)
+		delete_key(&part.field_limits, id)
+		if len(part.field_limits) == 0 {
+			delete(part.field_limits)
+			part.field_limits = nil
+		} else if len(part.field_limits) * 4 < cap(part.field_limits) {
+			shrink(&part.field_limits)
+		}
+	}
+}
+
+search_document_charge :: proc(part: ^Search_Partition, id: u32, bytes: Search_Bytes) {
+	search_member_set(part, id, bytes)
+	part.content += bytes
+}
+
 @(private = "file")
 search_error_bytes :: proc "contextless" (err: fi.Field_Errors) -> int {
 	return 2 * (len(err.last_key) + len(err.last_error))
+}
+
+search_part_charge_bytes :: proc(part: ^Search_Partition, vector_fields: []int = nil) -> Search_Bytes {
+	bytes := part.base + part.content
+	if docs := dt.count(&part.data.docs); docs > 0 {
+		bytes[.Documents] += ((docs + dt.PAGE_SIZE - 1) / dt.PAGE_SIZE) * (48 << 10)
+	}
+	if !labels_on {
+		bytes[.Documents] += part.sorted.bytes
+	}
+	bytes[.Overhead] += search_error_bytes(part.data.errors)
+	for &slot, i in part.data.slots {
+		bytes[.Overhead] += search_error_bytes(slot.errors)
+		if slot.vector != nil {
+			base, rows := search_vector_bytes(part, i)
+			bytes[.Vector] += rows
+			if vector_fields != nil {
+				vector_fields[i] += base + rows
+			}
+		}
+	}
+	return bytes
 }

@@ -262,8 +262,31 @@ access_snapshot_file_present :: proc() -> bool {
 	return linux.stat(persist_cstr(persist_filename(), buf[:]), &sb) == .NONE
 }
 
+access_forget_noted :: proc() -> u64 {
+	access_forget_seq += 1
+	if owners_forget_snapshot_delay > 0 && access_forget_due_ms == 0 {
+		access_forget_due_ms = srv.now_ms + owners_forget_snapshot_delay * 1000
+	}
+	if owners_forget_aof_delay > 0 && access_forget_aof_due_ms == 0 {
+		access_forget_aof_due_ms = srv.now_ms + owners_forget_aof_delay * 1000
+	}
+	access_forget_snapshot_warned = false
+	if !aof.loading && !pst.loading {
+		access_forget_warn_aof()
+		access_forget_warn_snapshot()
+	}
+	return access_forget_seq
+}
+
 @(private = "file")
 access_forget_snapshot_warned: bool
+
+@(private = "file")
+access_forget_warn_aof :: proc() {
+	if aof.state == .Disabled && aof_log_files_present() {
+		plog(LOG_WARNING, "OWNERS FORGET ran while the append-only file is off, and ", aof.dirname, " still holds files of an earlier append-only file that can hold the data it removed; delete those files, or turn the append-only file on, which rewrites them")
+	}
+}
 
 @(private = "file")
 access_forget_warn_snapshot :: proc() {
