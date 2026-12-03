@@ -373,3 +373,32 @@ cas_prepare_at :: proc(s: Vset, a: ^Access, req: ^Add_Request, plan: ^Cas_Plan, 
 	cas_record(part_full(p), plan, plan.stored, request_ef(req), sc)
 	return {}
 }
+
+cas_commit_at :: proc(s: Vset, a: ^Access, plan: ^Cas_Plan, scratch: ^Scratch = nil) -> (ch: Change, f: Failure) {
+	write_fence(s)
+	if !plan.ready || !access_valid(a) {
+		return ch, failure(.Invalid_Parameter)
+	}
+	req := &plan.request
+	if plan.set != s || plan.uid != s.uid {
+		if f = check_add(s, req); f.err != .None {
+			return ch, f
+		}
+		cache_clear(&plan.cache)
+	} else if plan.version != s.version {
+		cache_clear(&plan.cache)
+	}
+	guard: Scratch_Guard
+	sc := guard_begin(&guard, scratch)
+	defer guard_end(&guard)
+	stored := plan.stored
+	if plan.set != s {
+		projected, ok := stored_vector(s, req.vector, sc)
+		if !ok {
+			return ch, failure(.Out_Of_Memory)
+		}
+		stored = projected
+	}
+	part := plan.part if plan.set == s && plan.label == a.label && plan.owner == a.owner else PART_NONE
+	return apply_add_at(s, a, req, stored, sc, &plan.cache, part)
+}

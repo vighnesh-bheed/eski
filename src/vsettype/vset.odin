@@ -108,6 +108,18 @@ Params :: struct {
 	seed:      u64,
 }
 
+Info :: struct {
+	quant:                Quant,
+	m:                    int,
+	dim:                  int,
+	projection_input_dim: int,
+	size:                 int,
+	max_level:            int,
+	attributes_count:     int,
+	vset_uid:             u64,
+	max_node_uid:         u64,
+}
+
 INFO_FIELDS :: [9]string{"quant-type", "hnsw-m", "vector-dim", "projection-input-dim", "size", "max-level", "attributes-count", "vset-uid", "hnsw-max-node-uid"}
 
 quant_elem :: #force_inline proc "contextless" (q: Quant) -> vmath.Elem {
@@ -271,6 +283,17 @@ block_bytes :: proc "contextless" (s: Vset) -> int {
 	return n
 }
 
+memory_usage :: proc "contextless" (s: Vset) -> int {
+	if s == nil {
+		return 0
+	}
+	n := s.ledger.bytes + rax.memory(s.names)
+	if s.lab != nil && s.lab.owners != nil {
+		n += owner_bytes(s)
+	}
+	return n
+}
+
 card :: #force_inline proc "contextless" (s: Vset) -> int {
 	if s == nil {
 		return 0
@@ -291,6 +314,20 @@ quant :: #force_inline proc "contextless" (s: Vset) -> Quant {
 
 quant_name :: proc "contextless" (q: Quant) -> string {
 	return vmath.elem_name(quant_elem(q))
+}
+
+info :: proc "contextless" (s: Vset) -> Info {
+	return Info {
+		quant = elem_quant(s.arena.elem),
+		m = s.graph.m,
+		dim = s.dim,
+		projection_input_dim = s.input_dim,
+		size = s.count,
+		max_level = s.graph.max_level,
+		attributes_count = int(s.attributes),
+		vset_uid = s.uid,
+		max_node_uid = s.graph.node_uid,
+	}
 }
 
 element_name :: #force_inline proc "contextless" (s: Vset, slot: u32) -> []u8 {

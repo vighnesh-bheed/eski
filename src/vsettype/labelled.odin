@@ -7,6 +7,7 @@ import "../vmath"
 
 NAME_MULTI :: u64(1) << 63
 PART_NONE :: max(u32)
+PART_FIXED_BYTES :: size_of(Part_Block)
 NAME_INDEX_BYTES :: 40
 SHARED_PART_LIMIT :: u32(lbl.LABEL_LIMIT)
 
@@ -192,6 +193,10 @@ tree_lookup :: proc "contextless" (tree: ^rax.Rax, name: []u8, one: ^Ref) -> []R
 	return name_decode(v, one)
 }
 
+names_lookup :: proc "contextless" (s: Vset, name: []u8, one: ^Ref) -> []Ref {
+	return tree_lookup(s.names, name, one)
+}
+
 part_by_id :: #force_inline proc "contextless" (s: Vset, id: u32) -> ^Part_Head {
 	if s.lab == nil {
 		return &s.core if id == 0 else nil
@@ -203,6 +208,10 @@ part_by_id :: #force_inline proc "contextless" (s: Vset, id: u32) -> ^Part_Head 
 		return nil
 	}
 	return s.lab.by_id[id]
+}
+
+ref_part :: #force_inline proc "contextless" (s: Vset, r: Ref) -> ^Part_Head {
+	return part_by_id(s, r.part)
 }
 
 ref_label :: #force_inline proc "contextless" (s: Vset, r: Ref) -> lbl.Id {
@@ -312,6 +321,14 @@ index_alloc :: proc "contextless" (s: Vset, ni: ^Name_Index, size: int) -> rawpt
 		return charge_alloc(ni.charge, size, 8, false)
 	}
 	return block_alloc(&s.ledger, size, 8, false)
+}
+
+index_free :: proc "contextless" (s: Vset, ni: ^Name_Index, p: rawptr) {
+	if ni.charge != nil {
+		charge_free(ni.charge, p)
+		return
+	}
+	block_free(&s.ledger, p)
 }
 
 index_resize :: proc "contextless" (s: Vset, ni: ^Name_Index, p: rawptr, old_size: int, size: int) -> rawptr {
@@ -439,6 +456,26 @@ labelled_detach :: proc(s: Vset) {
 	s.lab = nil
 }
 
+create_at :: proc(req: ^Add_Request, a: ^Access) -> (s: Vset, f: Failure) {
+	if !access_valid(a) {
+		return nil, failure(.Invalid_Parameter)
+	}
+	p, ok := request_params(req)
+	if !ok {
+		return nil, failure(.Invalid_Parameter)
+	}
+	p.seed = 1
+	err: Error
+	if s, err = create(p); err != .None {
+		return nil, failure(err)
+	}
+	if labelled_attach(s) != .None {
+		destroy(s)
+		return nil, failure(.Out_Of_Memory)
+	}
+	return s, {}
+}
+
 sorted_insert :: proc "contextless" (s: Vset, p: ^Partition) {
 	lab := s.lab
 	i := sorted_lower(lab, p.label)
@@ -447,6 +484,102 @@ sorted_insert :: proc "contextless" (s: Vset, p: ^Partition) {
 	}
 	lab.sorted[i] = p
 	lab.sorted_len += 1
+}
+
+sorted_remove :: proc "contextless" (s: Vset, p: ^Partition) {
+	lab := s.lab
+	i := sorted_lower(lab, p.label)
+	if i >= int(lab.sorted_len) || lab.sorted[i] != p {
+		return
+	}
+	for j in i ..< int(lab.sorted_len) - 1 {
+		lab.sorted[j] = lab.sorted[j + 1]
+	}
+	lab.sorted_len -= 1
+}
+
+part_create :: proc(s: Vset, l: lbl.Id, seed: u64) -> (p: ^Partition, err: Error) {
+	lab := s.lab
+	id := free_id(lab)
+	if !ids_reserve(s, id + 1) || !sorted_reserve(s, u32(lab.sorted_len) + 1) {
+		return nil, .Out_Of_Memory
+	}
+	blk := (^Part_Block)(block_alloc(&s.ledger, size_of(Part_Block), align_of(Part_Block), true))
+	if blk == nil {
+		return nil, .Out_Of_Memory
+	}
+	blk.charge.root = &s.ledger
+	if err = part_init(&blk.part, s.arena.elem, s.dim, s.graph.m, seed, charge_allocator(&blk.charge)); err != .None {
+		block_free(&s.ledger, blk)
+		return nil, err
+	}
+	blk.id = id
+	blk.label = l
+	blk.owner = SHARED
+	blk.kind = .Block
+	blk.mode = .Flat
+	lab.by_id[id] = &blk.part
+	if id == u32(lab.id_high) {
+		lab.id_high += 1
+	}
+	sorted_insert(s, &blk.part)
+	return &blk.part, .None
+}
+
+part_retire :: proc(s: Vset, p: ^Part_Head) {
+	if s.lab == nil || p.kind == .Core {
+		return
+	}
+	if p.owner != SHARED {
+		owner_part_retire(s, p)
+		return
+	}
+	full := (^Partition)(p)
+	sorted_remove(s, full)
+	s.lab.by_id[p.id] = nil
+	part_release_all(s, p)
+	block_free(&s.ledger, p)
+}
+
+part_for_write :: proc(s: Vset, a: ^Access) -> (p: ^Part_Head, created: bool, err: Error) {
+	if s.lab == nil {
+		if a.owner == SHARED && a.label == lbl.BOTTOM_ID && s.count > 0 {
+			return &s.core, false, .None
+		}
+		if s.count > 0 {
+			if err = convert(s); err != .None {
+				return nil, false, err
+			}
+		} else if err = labelled_attach(s); err != .None {
+			return nil, false, err
+		}
+	}
+	if a.owner != SHARED {
+		return owner_part_for_write(s, a)
+	}
+	if shared := part_at_label(s, a.label); shared != nil {
+		return shared, false, .None
+	}
+	made: ^Partition
+	made, err = part_create(s, a.label, draw_seed(a))
+	return made, err == .None, err
+}
+
+part_footprint :: proc "contextless" (s: Vset, p: ^Part_Head) -> int {
+	switch p.kind {
+	case .Core:
+		return PART_FIXED_BYTES + s.ledger.bytes - usable_size(s)
+	case .Block:
+		blk := (^Part_Block)(p)
+		if p.owner != SHARED {
+			return usable_size(blk) + blk.charge.bytes
+		}
+		return PART_FIXED_BYTES + blk.charge.bytes
+	case .Compact:
+		blk := (^Compact_Block)(p)
+		return usable_size(blk) + blk.charge.bytes
+	}
+	return 0
 }
 
 labelled_destroy :: proc(s: Vset) {
@@ -552,6 +685,92 @@ index_add :: proc(s: Vset, ni: ^Name_Index, name: []u8, r: Ref) -> bool {
 	return true
 }
 
+index_remove :: proc(s: Vset, ni: ^Name_Index, name: []u8, r: Ref) {
+	v, found := rax.find(ni.tree, name)
+	if !found {
+		return
+	}
+	x := u64(uintptr(v))
+	if x & NAME_MULTI == 0 {
+		rax.remove(ni.tree, name)
+		index_changed(ni)
+		return
+	}
+	c := (^Copies)(uintptr(x &~ NAME_MULTI))
+	e := copies_entries(c)
+	at := -1
+	for i in 0 ..< int(c.count) {
+		if e[i] == r {
+			at = i
+			break
+		}
+	}
+	if at < 0 {
+		return
+	}
+	for i in at ..< int(c.count) - 1 {
+		e[i] = e[i + 1]
+	}
+	c.count -= 1
+	if c.count > 1 {
+		return
+	}
+	set := ni.set
+	if c.count == 1 {
+		rax.insert(ni.tree, name, name_inline(e[0]))
+	} else {
+		rax.remove(ni.tree, name)
+		index_changed(ni)
+	}
+	last := set.multis[set.multi_len - 1]
+	set.multis[c.index] = last
+	last.index = c.index
+	set.multi_len -= 1
+	index_free(s, ni, c)
+}
+
+resolve_scoped :: proc "contextless" (a: ^Access, s: Vset, own: []Ref, shared: []Ref) -> (in_own: bool, at: int) {
+	if a.owner != SHARED {
+		for r, i in own {
+			if ref_label(s, r) == a.label {
+				return true, i
+			}
+		}
+	}
+	for r, i in shared {
+		if ref_label(s, r) == a.label {
+			return false, i
+		}
+	}
+	at = -1
+	best_label: lbl.Id
+	if a.owner != SHARED {
+		for r, i in own {
+			l := ref_label(s, r)
+			if !sees(a, l) {
+				continue
+			}
+			if at < 0 || resolution_compare(a, l, best_label) > 0 {
+				at = i
+				in_own = true
+				best_label = l
+			}
+		}
+	}
+	for r, i in shared {
+		l := ref_label(s, r)
+		if !sees(a, l) {
+			continue
+		}
+		if at < 0 || resolution_compare(a, l, best_label) > 0 {
+			at = i
+			in_own = false
+			best_label = l
+		}
+	}
+	return
+}
+
 exact_copy :: proc "contextless" (a: ^Access, s: Vset, copies: []Ref) -> int {
 	for r, i in copies {
 		if ref_label(s, r) == a.label {
@@ -559,4 +778,24 @@ exact_copy :: proc "contextless" (a: ^Access, s: Vset, copies: []Ref) -> int {
 		}
 	}
 	return -1
+}
+
+shared_bytes :: proc "contextless" (s: Vset) -> int {
+	if s == nil {
+		return 0
+	}
+	n := s.ledger.bytes + rax.memory(s.names)
+	if s.lab == nil {
+		if s.count > 0 {
+			n -= part_footprint(s, &s.core)
+		}
+		return n
+	}
+	for i in 0 ..< s.lab.sorted_len {
+		n -= part_footprint(s, s.lab.sorted[i])
+	}
+	if s.lab.owners != nil {
+		n -= index_bytes(s)
+	}
+	return n
 }
