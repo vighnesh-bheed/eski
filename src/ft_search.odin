@@ -77,6 +77,10 @@ Search_Sort_Value :: struct {
 	text:    string,
 }
 
+search_ranked_window :: proc(sort: ^Search_Sort, knn: bool, scorer: fi.Scorer_Kind) -> bool {
+	return sort.kind == .Score && !knn && !sort.scoped && !sort.desc && !search_order_whole() && !fi.scorer_needs(scorer, .Normalised)
+}
+
 search_hash_payload :: proc(h: ht.Hash, name: string, now: u64) -> (string, bool) {
 	value, live := ht.get(h, transmute([]u8)name, now, false)
 	if .Live in live {
@@ -85,6 +89,18 @@ search_hash_payload :: proc(h: ht.Hash, name: string, now: u64) -> (string, bool
 		return strings.clone(string(raw), context.temp_allocator) if value.is_int else string(raw), true
 	}
 	return "", false
+}
+
+search_deadline_reached :: proc(ctx: rawptr) -> bool {
+	state := (^Search_Query_State)(ctx)
+	if state.deadline == 0 {
+		return false
+	}
+	search_work_note(.Clock_Reads)
+	if mono_posix_ns() >= state.deadline {
+		state.expired = true
+	}
+	return state.expired
 }
 
 search_limit_text_fields :: proc(parsed: ^fq.Parsed, data: ^fi.Index, names: [][]u8) {

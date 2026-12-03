@@ -4,6 +4,7 @@ import "core:mem"
 import "core:strings"
 import fi "ftindex"
 import fq "ftquery"
+import ht "hashtype"
 import "text"
 
 Search_Snippet_Options :: struct {
@@ -83,6 +84,52 @@ search_snippet_select :: proc(opt: ^Search_Snippet_Options, source, name: string
 }
 
 SEARCH_SNIPPET_DEFER_ROWS :: 256
+
+search_snippet_defer :: proc(request: ^Search_Request, parsed: ^fq.Parsed, knn: bool) {
+	wanted := request.snippet.highlight.on || request.snippet.summary.on
+	if knn || !wanted || !request.execute_options.track_matches || request.execute_options.explain_scores || search_order_whole() {
+		return
+	}
+	if labels_on || request.has_in_keys || (!request.no_content && request.count > SEARCH_SNIPPET_DEFER_ROWS) {
+		return
+	}
+	db := search_scope_db(search_scope())
+	if db == nil || db.expires != 0 || ht.registry_len(db.hreg) != 0 {
+		return
+	}
+	recorded := false
+	for node in parsed.query.nodes {
+		#partial switch node.kind {
+		case .Vector:
+			return
+		case .Token, .Phrase, .Prefix, .Suffix, .Infix, .Fuzzy, .Wildcard_Pattern, .Tag:
+			recorded = true
+		}
+	}
+	if !recorded {
+		return
+	}
+	request.execute_options.track_matches = false
+	request.snippet.deferred = true
+	request.snippet.parsed = parsed
+	search_deadline_carry = {true, 0}
+}
+
+search_snippet_deadline :: proc(request: ^Search_Request) {
+	carried := search_deadline_carry
+	search_deadline_carry = {}
+	request.snippet.deadline = 0
+	timeout := u64(request.timeout_ms.? or_else ft_config_numbers[.Timeout])
+	if timeout == 0 {
+		return
+	}
+	if !carried.armed && carried.deadline != 0 {
+		request.snippet.deadline = carried.deadline
+		return
+	}
+	start := request.snippet.started
+	request.snippet.deadline = start + min(timeout, (max(u64) - start) / 1_000_000) * 1_000_000
+}
 
 SEARCH_PAGE_HASH :: u32(0x9E3779B1)
 

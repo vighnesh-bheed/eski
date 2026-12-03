@@ -1,0 +1,3 @@
+package main
+
+VECTOR_DEADLINE_CHUNK :: 256

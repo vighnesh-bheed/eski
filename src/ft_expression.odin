@@ -4,6 +4,7 @@ import "core:c/libc"
 import "core:math"
 import "core:strings"
 import fi "ftindex"
+import "geo"
 
 FT_Json_Double :: distinct f64
 
@@ -417,6 +418,17 @@ ft_cell_get :: proc "contextless" (cells: []FT_Cell, name: string) -> (FT_Value,
 	return nil, false
 }
 
+ft_number :: proc(value: FT_Value) -> (f64, bool) {
+	switch v in value {
+	case f64: return v, true
+	case i64: return f64(v), true
+	case FT_Json_Double: return f64(v), true
+	case string: return search_text_number(transmute([]u8)v)
+	case []FT_Value, FT_Object:
+	}
+	return 0, false
+}
+
 ft_number_text :: proc(v: f64) -> string {
 	if v == math.trunc(v) && v >= -9223372036854775808.0 && v < 9223372036854775808.0 {
 		return ft_int_text(i64(v))
@@ -453,6 +465,43 @@ ft_truth :: proc "contextless" (value: FT_Value) -> bool {
 	return false
 }
 
+ft_compare :: proc(left, right: FT_Value) -> int {
+	if left == nil || right == nil {
+		return int(left != nil) - int(right != nil)
+	}
+	lstr, ls := left.(string)
+	rstr, rs := right.(string)
+	if ls && rs {
+		return int(lstr > rstr) - int(lstr < rstr)
+	}
+	ln, lnum := ft_number(left)
+	rn, rnum := ft_number(right)
+	if lnum && rnum {
+		if (ln == ln) != (rn == rn) {
+			return int(ln != ln) - int(rn != rn)
+		}
+		return int(ln > rn) - int(ln < rn)
+	}
+	lstr, rstr = ft_value_string(left), ft_value_string(right)
+	return int(lstr > rstr) - int(lstr < rstr)
+}
+
+@(private = "file")
+ft_expr_compare :: proc(left, right: FT_Value) -> int {
+	if left != nil && right != nil {
+		_, ls := left.(string)
+		_, rs := right.(string)
+		if !(ls && rs) {
+			ln, lnum := ft_number(left)
+			rn, rnum := ft_number(right)
+			if lnum && rnum && (ln != ln || rn != rn) {
+				return 0
+			}
+		}
+	}
+	return ft_compare(left, right)
+}
+
 FT_VALUE_MISSING :: "SEARCH_VALUE_NOT_FOUND Could not find the value for a parameter name, consider using EXISTS if applicable for "
 FT_VALUE_NUMERIC :: "SEARCH_NUMERIC_VALUE_INVALID Invalid numeric value"
 FT_VALUE_CONVERSION :: "Error converting string"
@@ -471,6 +520,204 @@ ft_expr_null_aware :: proc "contextless" (kind: FT_Expr_Function) -> bool {
 		return true
 	}
 	return false
+}
+
+ft_expr_eval :: proc(expr: ^FT_Expr, cells: []FT_Cell, matches: []string) -> (FT_Value, string) {
+	#partial switch expr.kind {
+	case .Literal:
+		return expr.value, ""
+	case .Property:
+		v, present := ft_cell_get(cells, expr.name)
+		if !present {
+			return nil, ft_error(FT_VALUE_MISSING, expr.name)
+		}
+		return v, ""
+	case .Call:
+		return ft_expr_eval_call(expr, cells, matches)
+	case:
+	}
+	left, err := ft_expr_eval(expr.args[0], cells, matches)
+	if err != "" {
+		return nil, err
+	}
+	#partial switch expr.kind {
+	case .Not:
+		return f64(int(!ft_truth(left))), ""
+	case .Positive, .Negative:
+		n, ok := ft_number(left)
+		if !ok { return nil, FT_VALUE_NUMERIC }
+		return (-n if expr.kind == .Negative else n), ""
+	case .Or, .And:
+		value := ft_truth(left)
+		if value == (expr.kind == .Or) {
+			return f64(int(value)), ""
+		}
+		right, problem := ft_expr_eval(expr.args[1], cells, matches)
+		return f64(int(ft_truth(right))), problem
+	case:
+	}
+	right, problem := ft_expr_eval(expr.args[1], cells, matches)
+	if problem != "" {
+		return nil, problem
+	}
+	#partial switch expr.kind {
+	case .Less, .Greater, .At_Most, .At_Least:
+		if (left == nil && ft_is_number(right)) || (right == nil && ft_is_number(left)) {
+			return nil, FT_VALUE_CONVERSION
+		}
+	}
+	#partial switch expr.kind {
+	case .Equal: return f64(int(ft_expr_compare(left, right) == 0)), ""
+	case .Unequal: return f64(int(ft_expr_compare(left, right) != 0)), ""
+	case .Less: return f64(int(ft_expr_compare(left, right) < 0)), ""
+	case .Greater: return f64(int(ft_expr_compare(left, right) > 0)), ""
+	case .At_Most: return f64(int(ft_expr_compare(left, right) <= 0)), ""
+	case .At_Least: return f64(int(ft_expr_compare(left, right) >= 0)), ""
+	case:
+	}
+	l, lok := ft_number(left)
+	r, rok := ft_number(right)
+	if !lok || !rok {
+		return nil, FT_VALUE_NUMERIC
+	}
+	#partial switch expr.kind {
+	case .Add: return l + r, ""
+	case .Subtract: return l - r, ""
+	case .Multiply: return l * r, ""
+	case .Divide: return l / r, ""
+	case .Modulo: return math.mod(l, r), ""
+	case .Power: return math.pow(l, r), ""
+	case:
+	}
+	return nil, ""
+}
+
+ft_expr_eval_call :: proc(expr: ^FT_Expr, cells: []FT_Cell, matches: []string) -> (FT_Value, string) {
+	kind := ft_expr_function(expr.name)
+	if kind == .Exists {
+		value, err := ft_expr_eval(expr.args[0], cells, matches)
+		return f64(int(err == "" && (value != nil || expr.args[0].kind == .Property))), ""
+	}
+	if kind == .Case {
+		value, err := ft_expr_eval(expr.args[0], cells, matches)
+		if err != "" {
+			return nil, err
+		}
+		return ft_expr_eval(expr.args[1 if ft_truth(value) else 2], cells, matches)
+	}
+	local: [3]FT_Value
+	args := local[:len(expr.args)] if len(expr.args) <= len(local) else make([]FT_Value, len(expr.args), context.temp_allocator)
+	for arg, i in expr.args {
+		value, err := ft_expr_eval(arg, cells, matches)
+		if err != "" {
+			return nil, err
+		}
+		if value == nil && arg.kind == .Property && !ft_expr_null_aware(kind) {
+			return nil, ft_error(FT_VALUE_MISSING, arg.name)
+		}
+		args[i] = value
+	}
+	#partial switch kind {
+	case .Log, .Abs, .Ceil, .Floor, .Log2, .Exp, .Sqrt:
+		value, ok := ft_number(args[0])
+		if !ok { return nil, FT_VALUE_NUMERIC }
+		#partial switch kind {
+		case .Log: return math.ln(value), ""
+		case .Abs: return math.abs(value), ""
+		case .Ceil: return math.ceil(value), ""
+		case .Floor: return math.floor(value), ""
+		case .Log2: return math.log2(value), ""
+		case .Exp: return math.exp(value), ""
+		case .Sqrt: return math.sqrt(value), ""
+		}
+	case .Upper, .Lower, .Starts_With, .Contains, .Strlen, .Substr, .Format, .Split:
+		return ft_expr_string_call(kind, args)
+	case .Timefmt, .Parsetime, .Day, .Hour, .Minute, .Month, .Day_Of_Week, .Day_Of_Month, .Day_Of_Year, .Year, .Month_Of_Year:
+		return ft_expr_time(kind, args)
+	case .Geo_Distance:
+		return ft_expr_geo(args)
+	case .Matched_Terms:
+		count := len(matches)
+		if len(args) != 0 {
+			n, ok := ft_number(args[0])
+			if !ok || n != n {
+				return nil, FT_VALUE_NUMERIC
+			}
+			count = int(clamp(n, 0, f64(count)))
+		}
+		if count == 0 {
+			return nil, ""
+		}
+		values := make([]FT_Value, count, context.temp_allocator)
+		for word, i in matches[:count] {
+			values[i] = word
+		}
+		return values, ""
+	case:
+	}
+	return nil, ""
+}
+
+ft_expr_string_call :: proc(kind: FT_Expr_Function, args: []FT_Value) -> (FT_Value, string) {
+	if args[0] == nil && (kind == .Upper || kind == .Lower) {
+		return nil, ""
+	}
+	s := ft_value_string(args[0])
+	#partial switch kind {
+	case .Upper: return strings.to_upper(s, context.temp_allocator), ""
+	case .Lower: return strings.to_lower(s, context.temp_allocator), ""
+	case .Starts_With: return f64(int(strings.has_prefix(s, ft_value_string(args[1])))), ""
+	case .Contains:
+		needle := ft_value_string(args[1])
+		if len(needle) == 0 {
+			return f64(len(s) + 1), ""
+		}
+		count := 0
+		for len(s) >= len(needle) {
+			at := strings.index(s, needle)
+			if at < 0 {
+				break
+			}
+			s = s[at+1:]
+			count += 1
+		}
+		return f64(count), ""
+	case .Strlen: return f64(len(s)), ""
+	case .Substr:
+		offset, ok := ft_number(args[1])
+		count, good := ft_number(args[2])
+		if !ok || !good || offset != offset || count != count {
+			return nil, FT_VALUE_NUMERIC
+		}
+		n := f64(len(s))
+		start := int(clamp(offset, 0, n)) if offset >= 0 else int(clamp(n + offset, 0, n))
+		size := len(s) - start
+		if count >= 0 {
+			size = int(clamp(count, 0, f64(size)))
+		} else if count < -1 {
+			size = int(clamp(f64(size) + count, 0, f64(size)))
+		}
+		return s[start:start+size], ""
+	case .Format:
+		return ft_expr_format(s, args[1:])
+	case .Split:
+		sep, strip := ",", " "
+		if len(args) >= 2 { sep = ft_value_string(args[1]) }
+		if len(args) >= 3 { strip = ft_value_string(args[2]) }
+		out := make([dynamic]FT_Value, context.temp_allocator)
+		for len(s) != 0 {
+			end := 0
+			for end < len(s) && strings.index_byte(sep, s[end]) < 0 {
+				end += 1
+			}
+			part := strings.trim(s[:end], strip)
+			if part != "" { append(&out, FT_Value(part)) }
+			s = s[min(end + 1, len(s)):]
+		}
+		return out[:], ""
+	case:
+	}
+	return nil, ""
 }
 
 ft_expr_format :: proc(format: string, args: []FT_Value) -> (FT_Value, string) {
@@ -505,6 +752,101 @@ foreign ft_libc {
 	ft_strptime :: proc "c" (input, format: cstring, result: ^libc.tm) -> [^]u8 ---
 	@(link_name="timegm")
 	ft_timegm :: proc "c" (value: ^libc.tm) -> libc.time_t ---
+}
+
+ft_expr_time :: proc(kind: FT_Expr_Function, args: []FT_Value) -> (FT_Value, string) {
+	if kind == .Parsetime || kind == .Timefmt {
+		format := "%FT%TZ"
+		if len(args) == 2 {
+			format = ft_value_string(args[1])
+		}
+		pattern := strings.clone_to_cstring(format, context.temp_allocator)
+		if kind == .Parsetime {
+			tm: libc.tm
+			input := strings.clone_to_cstring(ft_value_string(args[0]), context.temp_allocator)
+			end := ft_strptime(input, pattern, &tm)
+			if end == nil {
+				return nil, ""
+			}
+			return f64(ft_timegm(&tm)), ""
+		}
+		value, ok := ft_number(args[0])
+		if !ok || !(value >= -62167219200 && value <= 253402300799) {
+			return nil, ""
+		}
+		t := libc.time_t(value)
+		tm := libc.gmtime(&t)
+		if tm == nil {
+			return nil, ""
+		}
+		buf: [1024]u8
+		n := int(libc.strftime(raw_data(buf[:]), len(buf), pattern, tm))
+		return strings.clone(string(buf[:n]), context.temp_allocator), ""
+	}
+	value, ok := ft_number(args[0])
+	if !ok || !(value >= -62167219200 && value <= 253402300799) {
+		return nil, FT_VALUE_NUMERIC
+	}
+	t := libc.time_t(value)
+	tm := libc.gmtime(&t)
+	if tm == nil {
+		return nil, ""
+	}
+	#partial switch kind {
+	case .Day: return value - f64(tm.tm_hour * 3600 + tm.tm_min * 60 + tm.tm_sec), ""
+	case .Hour: return value - f64(tm.tm_min * 60 + tm.tm_sec), ""
+	case .Minute: return value - f64(tm.tm_sec), ""
+	case .Month:
+		start := tm^
+		start.tm_mday, start.tm_hour, start.tm_min, start.tm_sec = 1, 0, 0, 0
+		return f64(ft_timegm(&start)), ""
+	case .Day_Of_Week: return f64(tm.tm_wday), ""
+	case .Day_Of_Month: return f64(tm.tm_mday), ""
+	case .Day_Of_Year: return f64(tm.tm_yday), ""
+	case .Year: return f64(tm.tm_year + 1900), ""
+	case .Month_Of_Year: return f64(tm.tm_mon), ""
+	case:
+	}
+	return nil, ""
+}
+
+ft_expr_geo :: proc(args: []FT_Value) -> (FT_Value, string) {
+	values: [4]f64
+	at := 0
+	for value in args {
+		if at == len(values) {
+			return f64(0), ""
+		}
+		if s, is_string := value.(string); is_string {
+			comma := strings.index_byte(s, ',')
+			if comma >= 0 && at < len(values) - 1 {
+				lon, lon_ok := fi.number_parse(strings.trim_space(s[:comma]))
+				lat, lat_ok := fi.number_parse(strings.trim_space(s[comma+1:]))
+				if !lon_ok || !lat_ok {
+					return f64(0), ""
+				}
+				values[at], values[at+1] = lon, lat
+				at += 2
+				continue
+			}
+		}
+		n, ok := ft_number(value)
+		if !ok {
+			return f64(0), ""
+		}
+		values[at] = n
+		at += 1
+	}
+	if at != len(values) {
+		return f64(0), ""
+	}
+	for value, i in values {
+		maximum := 180.0 if i % 2 == 0 else 90.0
+		if !(value >= -maximum && value <= maximum) {
+			return f64(0), ""
+		}
+	}
+	return math.round(geo.distance(values[0], values[1], values[2], values[3]) * 100) / 100, ""
 }
 
 ft_expr_tracks_matches :: proc(expr: ^FT_Expr) -> bool {
