@@ -47,6 +47,9 @@ expiry_check_vol :: proc(t: ^testing.T, table: ^Table) {
 
 @(test)
 expiry_registry_membership_and_resize_generation :: proc(t: ^testing.T) {
+	old_compact := compact_content_limit
+	defer compact_content_limit = old_compact
+	compact_content_limit = -1
 	ordinary_cleanup()
 	reg, destination: Registry
 	defer registry_destroy(&destination)
@@ -96,6 +99,9 @@ expiry_registry_membership_and_resize_generation :: proc(t: ^testing.T) {
 
 @(test)
 expiry_volatile_heap_relocation_and_equal_deadlines :: proc(t: ^testing.T) {
+	old_compact := compact_content_limit
+	defer compact_content_limit = old_compact
+	compact_content_limit = -1
 	h := expiry_make(true)
 	defer ordinary_cleanup()
 	defer destroy(h)

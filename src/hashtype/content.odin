@@ -2,6 +2,45 @@ package hashtype
 
 import lp "../listpack"
 
+content_memory :: proc "contextless" (h: Hash) -> int {
+	if h == nil {
+		return 0
+	}
+	n := lp.content_block(size_of(Hash_Object))
+	if h.hfe != nil {
+		n += lp.content_block(size_of(Hfe_Meta))
+	}
+	if h.encoding == .Hashtable {
+		if h.table == nil && h.lp != nil {
+			return n + compact_fixed_content(int(compact_of(h).count)) + compact_content(h)
+		}
+		return n + table_content(h.table)
+	}
+	return n + lp.content_block(lp.lp_bytes(h.lp))
+}
+
+charge :: proc "contextless" (h: Hash) -> int {
+	if h == nil {
+		return 0
+	}
+	n := lp.content_block(size_of(Hash_Object))
+	if h.hfe != nil {
+		n += lp.content_block(size_of(Hfe_Meta))
+	}
+	if h.encoding != .Hashtable {
+		return n + lp.content_block(lp.lp_bytes(h.lp))
+	}
+	t := h.table
+	if t == nil {
+		if h.lp == nil {
+			return n
+		}
+		c := compact_of(h)
+		return n + compact_fixed_content(int(c.count)) + int(c.content)
+	}
+	return n + table_fixed_content(t) + t.blob_content
+}
+
 blob_charge :: #force_inline proc "contextless" (b: ^Blob) -> int {
 	return lp.content_block(size_of(Blob) + int(b.flen) + int(b.vlen))
 }

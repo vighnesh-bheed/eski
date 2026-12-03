@@ -417,7 +417,7 @@ is_member_aux :: proc(s: Set, v: Member) -> bool {
 		}
 		return intset_find(s.data, integer)
 	case .Listpack:
-		return lp.lp_find(s.data, lp.lp_first(s.data), member, 0) != nil
+		return lp.lp_member(s.data, member, 0) != nil
 	case .Hashtable:
 		return table_contains(s.table, member)
 	}

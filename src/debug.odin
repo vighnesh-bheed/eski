@@ -157,6 +157,10 @@ debug_more :: proc(c: ^Conn, argv: [][]u8) -> bool {
 		reply_ok(c)
 	case n == 3 && eq_nocase(sub, "error"):
 		debug_error(c, argv[2])
+	case labels_on && n == 2 && eq_nocase(sub, "charge-check"):
+		debug_charge_check(c)
+	case labels_on && n == 3 && eq_nocase(sub, "charge-skew"):
+		debug_charge_skew(c, argv[2])
 	case n >= 3 && eq_nocase(sub, "htstats-key"):
 		debug_htstats_key(c, argv[2], n >= 4 && eq_nocase(argv[3], "full"))
 	case n == 2 && eq_nocase(sub, "change-repl-id"):
@@ -466,24 +470,34 @@ debug_htstats_key :: proc(c: ^Conn, key: []u8, full: bool) {
 	found := false
 	if h := ht.Hash(entry_object(e, .Hash)); h != nil && h.encoding == .Hashtable {
 		t := h.table
-		count = 2 if t.resize != nil else 1
-		for i in 0 ..< count {
-			bank := 1 - i if count == 2 else 0
-			slots, cap := ht.table_bank(t, bank)
-			s := &stats[i]
-			s.size = cap
-			s.used = t.count
-			if t.resize != nil {
-				s.used = t.resize.old_count if bank == 1 else t.count - t.resize.old_count
-			}
+		if t == nil {
+			only := &stats[0]
+			only.size, only.used = ht.compact_shape(h)
 			if full {
-				counts := home_counts(cap)
-				for j in 0 ..< cap {
-					if ht.blob_live(slots[j].blob) {
-						counts[slots[j].hash & u64(cap - 1)] += 1
-					}
+				homes := home_counts(only.size)
+				ht.compact_homes(h, homes)
+				ht_stats_add(only, homes)
+			}
+		} else {
+			count = 2 if t.resize != nil else 1
+			for i in 0 ..< count {
+				bank := 1 - i if count == 2 else 0
+				slots, cap := ht.table_bank(t, bank)
+				s := &stats[i]
+				s.size = cap
+				s.used = t.count
+				if t.resize != nil {
+					s.used = t.resize.old_count if bank == 1 else t.count - t.resize.old_count
 				}
-				ht_stats_add(s, counts)
+				if full {
+					counts := home_counts(cap)
+					for j in 0 ..< cap {
+						if ht.blob_live(slots[j].blob) {
+							counts[slots[j].hash & u64(cap - 1)] += 1
+						}
+					}
+					ht_stats_add(s, counts)
+				}
 			}
 		}
 		found = true
