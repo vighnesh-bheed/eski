@@ -26,6 +26,11 @@ buffer_add :: proc(b: ^Buffer, text: string) {
 	}
 }
 
+buffer_byte :: proc(b: ^Buffer, c: u8) {
+	one := [1]u8{c}
+	buffer_add(b, string(one[:]))
+}
+
 buffer_integer :: proc(b: ^Buffer, n: i64) {
 	buf: [32]u8
 	buffer_add(b, strconv.write_int(buf[:], n, 10))
