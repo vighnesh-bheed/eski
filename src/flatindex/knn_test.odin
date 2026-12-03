@@ -1,6 +1,7 @@
 package flatindex
 
 import "core:fmt"
+import "core:log"
 import "core:mem"
 import "core:testing"
 import "../roaring"
@@ -442,5 +443,202 @@ whole_blocks_of_float32_pass_only_what_can_enter :: proc(t: ^testing.T) {
 			corpus_destroy(&c)
 			free_all(context.temp_allocator)
 		}
+	}
+}
+
+@(test)
+sixteen_dimensions_twenty_thousand_rows_count_of_work :: proc(t: ^testing.T) {
+	spec := spec_default(.F32, .L2, 16)
+	ix: Index
+	testing.expect_value(t, init(&ix, spec, context.allocator), Error.None)
+	defer destroy(&ix)
+	r: vmath.Rng
+	vmath.rng_seed(&r, 9137)
+	rows :: 20000
+	vec: [16]f32
+	for id in 1 ..= rows {
+		for &x in vec {
+			x = f32(i32(rand_below(&r, 2049)) - 1024) / 1024
+		}
+		_, err := add(&ix, u32(id), ([^]u8)(&vec)[:64])
+		testing.expect_value(t, err, Error.None)
+	}
+	probes :: 64
+	sel := Select{salt = 1, percent = 100}
+	knn_work: [Work_Kind]int
+	range_work: [Work_Kind]int
+	inside := 0
+	out := make([dynamic]Hit, context.temp_allocator)
+	for _ in 0 ..< probes {
+		for &x in vec {
+			x = f32(i32(rand_below(&r, 2049)) - 1024) / 1024
+		}
+		qy: Query
+		testing.expect_value(t, query_for(&qy, &ix, ([^]u8)(&vec)[:64], context.temp_allocator), Error.None)
+		clear(&out)
+		work = {}
+		testing.expect_value(t, knn(&ix, &qy, 10, &out, filter_accept(select_accept, &sel)), Error.None)
+		testing.expect_value(t, len(out), 10)
+		for kind in Work_Kind {
+			knn_work[kind] += work[kind]
+		}
+		clear(&out)
+		work = {}
+		testing.expect_value(t, range_search(&ix, &qy, 2.5, &out, filter_accept(select_accept, &sel)), Error.None)
+		for kind in Work_Kind {
+			range_work[kind] += work[kind]
+		}
+		inside += len(out)
+	}
+	log.infof("%d rows of 16 dimensions, %d queries, per query: nearest 10: %d distances, %d past the bound, %d accepts, %d entered; radius 2.5: %d distances, %d past the bound, %d accepts, %d rows inside", rows, probes, knn_work[.Distances] / probes, knn_work[.Passed] / probes, knn_work[.Accepts] / probes, knn_work[.Entered] / probes, range_work[.Distances] / probes, range_work[.Passed] / probes, range_work[.Accepts] / probes, inside / probes)
+	testing.expect_value(t, knn_work[.Distances], rows * probes)
+	testing.expect_value(t, range_work[.Distances], rows * probes)
+	testing.expect_value(t, knn_work[.Accepts], knn_work[.Entered])
+	testing.expect_value(t, range_work[.Accepts], inside)
+	testing.expect(t, knn_work[.Accepts] / probes < rows / 100)
+	testing.expect(t, knn_work[.Passed] / probes < rows / 20)
+}
+
+@(test)
+eager_accept_is_called_for_every_live_vector_before_it_is_measured :: proc(t: ^testing.T) {
+	for churn in ([]bool{false, true}) {
+		spec := spec_default(.F32, .L2, 6)
+		spec.block_size = 64
+		c: Corpus
+		corpus_build(t, &c, spec, 700, 23, churn, false)
+		r: vmath.Rng
+		vmath.rng_seed(&r, 12)
+		qy: Query
+		testing.expect_value(t, query_for(&qy, &c.ix, random_blob(&r, .F32, 6, false), context.temp_allocator), Error.None)
+		live := len(c.m.ids)
+		for pct in ([]u64{100, 35}) {
+			allowed := 0
+			for id in c.m.ids {
+				if hash_id(id, 4) % 100 < pct {
+					allowed += 1
+				}
+			}
+			late := Select{salt = 4, percent = pct}
+			first := Select{salt = 4, percent = pct}
+			a := make([dynamic]Hit, context.temp_allocator)
+			b := make([dynamic]Hit, context.temp_allocator)
+			work = {}
+			testing.expect_value(t, range_search(&c.ix, &qy, 1.5, &a, filter_accept(select_accept, &late)), Error.None)
+			testing.expect_value(t, work[.Distances], live)
+			testing.expect_value(t, work[.Accepts], late.calls)
+			testing.expect(t, late.calls < live)
+			f := filter_accept(select_accept, &first)
+			f.eager = true
+			work = {}
+			testing.expect_value(t, range_search(&c.ix, &qy, 1.5, &b, f), Error.None)
+			expect_hits(t, b[:], a[:], fmt.tprintf("accept first, churn %v, %d%%", churn, pct))
+			testing.expect_value(t, first.calls, live)
+			testing.expect_value(t, work[.Accepts], live)
+			testing.expect_value(t, work[.Distances], allowed)
+			testing.expect_value(t, work[.Removed_Measured], 0)
+			near := Select{salt = 4, percent = pct}
+			clear(&a)
+			clear(&b)
+			testing.expect_value(t, knn(&c.ix, &qy, 5, &a, filter_accept(select_accept, &near)), Error.None)
+			again := Select{salt = 4, percent = pct}
+			f = filter_accept(select_accept, &again)
+			f.eager = true
+			work = {}
+			testing.expect_value(t, knn(&c.ix, &qy, 5, &b, f), Error.None)
+			expect_hits(t, b[:], a[:], fmt.tprintf("accept first nearest, churn %v, %d%%", churn, pct))
+			testing.expect_value(t, again.calls, live)
+			testing.expect_value(t, work[.Distances], allowed)
+		}
+		corpus_destroy(&c)
+		free_all(context.temp_allocator)
+	}
+}
+
+Stop_After :: struct {
+	left:  int,
+	calls: int,
+}
+
+stop_after :: proc(ctx: rawptr) -> bool {
+	s := (^Stop_After)(ctx)
+	s.calls += 1
+	if s.left == 0 {
+		return true
+	}
+	s.left -= 1
+	return false
+}
+
+@(test)
+stop_ends_a_scan_between_chunks :: proc(t: ^testing.T) {
+	spec := spec_default(.F32, .L2, 4)
+	spec.block_size = 64
+	c: Corpus
+	corpus_build(t, &c, spec, 900, 11, true, false)
+	defer corpus_destroy(&c)
+	r: vmath.Rng
+	vmath.rng_seed(&r, 8)
+	qy: Query
+	testing.expect_value(t, query_for(&qy, &c.ix, random_blob(&r, .F32, 4, false)), Error.None)
+	defer query_destroy(&qy)
+	plain := make([dynamic]Hit, context.temp_allocator)
+	testing.expect_value(t, knn(&c.ix, &qy, 5, &plain), Error.None)
+	never := Stop_After{left = max(int)}
+	out := make([dynamic]Hit, context.temp_allocator)
+	append(&out, Hit{id = 7, dist = 1})
+	work = {}
+	testing.expect_value(t, knn(&c.ix, &qy, 5, &out, Filter{stop = stop_after, stop_ctx = &never}), Error.None)
+	expect_hits(t, out[1:], plain[:], "stop never")
+	testing.expect_value(t, never.calls, work[.Stop_Checks])
+	testing.expect(t, never.calls >= len(c.ix.blocks) && never.calls <= len(c.m.ids))
+	testing.expect_value(t, work[.Distances], len(c.m.ids))
+	for left in ([]int{0, 1, 3}) {
+		stop := Stop_After{left = left}
+		resize(&out, 1)
+		work = {}
+		testing.expect_value(t, knn(&c.ix, &qy, 5, &out, Filter{stop = stop_after, stop_ctx = &stop}), Error.Stopped)
+		testing.expect_value(t, len(out), 1)
+		testing.expect_value(t, out[0], Hit{id = 7, dist = 1})
+		testing.expect_value(t, stop.calls, left + 1)
+		testing.expect(t, work[.Distances] <= left * CHUNK)
+		resize(&out, 1)
+		stop = Stop_After{left = left}
+		testing.expect_value(t, range_search(&c.ix, &qy, 100, &out, Filter{stop = stop_after, stop_ctx = &stop}), Error.Stopped)
+		testing.expect_value(t, len(out), 1)
+	}
+}
+
+@(test)
+history_does_not_change_results :: proc(t: ^testing.T) {
+	for elem in ALL_ELEMS {
+		spec := spec_default(elem, .L2, 6)
+		spec.block_size = 8
+		churned: Corpus
+		corpus_build(t, &churned, spec, 160, u64(elem) + 900, true, false)
+		fresh: Index
+		testing.expect_value(t, init(&fresh, spec, context.allocator), Error.None)
+		for id in churned.m.ids {
+			add(&fresh, id, churned.m.blobs[id])
+		}
+		testing.expect(t, capacity(&fresh) <= capacity(&churned.ix) + 2 * 8)
+		r: vmath.Rng
+		vmath.rng_seed(&r, 41)
+		for _ in 0 ..< 6 {
+			qy: Query
+			testing.expect_value(t, query_for(&qy, &fresh, random_blob(&r, elem, 6, false), context.temp_allocator), Error.None)
+			a := make([dynamic]Hit, context.temp_allocator)
+			b := make([dynamic]Hit, context.temp_allocator)
+			knn(&fresh, &qy, 25, &a)
+			knn(&churned.ix, &qy, 25, &b)
+			expect_hits(t, b[:], a[:], fmt.tprintf("%v knn after churn", elem))
+			clear(&a)
+			clear(&b)
+			range_search(&fresh, &qy, 2, &a, {}, -1, .Id)
+			range_search(&churned.ix, &qy, 2, &b, {}, -1, .Id)
+			expect_hits(t, b[:], a[:], fmt.tprintf("%v range after churn", elem))
+		}
+		destroy(&fresh)
+		corpus_destroy(&churned)
+		free_all(context.temp_allocator)
 	}
 }

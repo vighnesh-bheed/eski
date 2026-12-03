@@ -609,3 +609,17 @@ range_many :: proc(indexes: []^Index, qy: ^Query, radius: f64, out: ^[dynamic]Hi
 	sink_finish(&s, order)
 	return .None
 }
+
+knn_blob :: proc(ix: ^Index, blob: []u8, k: int, out: ^[dynamic]Hit, filter := Filter{}) -> Error {
+	qy: Query
+	query_for(&qy, ix, blob, context.temp_allocator) or_return
+	defer query_destroy(&qy)
+	return knn(ix, &qy, k, out, filter)
+}
+
+range_blob :: proc(ix: ^Index, blob: []u8, radius: f64, out: ^[dynamic]Hit, filter := Filter{}, limit := -1, order := Order.Distance) -> Error {
+	qy: Query
+	query_for(&qy, ix, blob, context.temp_allocator) or_return
+	defer query_destroy(&qy)
+	return range_search(ix, &qy, radius, out, filter, limit, order)
+}
