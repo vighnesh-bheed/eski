@@ -1,7 +1,9 @@
 package vsetargs
 
 import "core:fmt"
+import "core:log"
 import "core:strings"
+import "core:testing"
 
 @(rodata)
 HEX_DIGITS := [16]u8{'0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'}
@@ -195,4 +197,88 @@ Replay_Verdict :: enum u8 {
 	Error_Text,
 	Accepted,
 	Deferred,
+}
+
+replay_one :: proc(c: Replay_Case) -> (verdict: Replay_Verdict, ok: bool, detail: string) {
+	args := as_args(c.args)
+	out := run_parser(c.command, args)
+	composed, _ := error_string(out.err, context.temp_allocator)
+	if c.error != "" {
+		if out.err.kind == .None {
+			return .Error_Text, false, fmt.tprintf("accepted with %s, want %q", out.fields, c.error)
+		}
+		if composed != c.error {
+			return .Error_Text, false, fmt.tprintf("error %q, want %q", composed, c.error)
+		}
+		if !stage_consistent(c.command, out.err) {
+			return .Error_Text, false, fmt.tprintf("error %q has stage %v", composed, out.err.stage)
+		}
+		return .Error_Text, true, ""
+	}
+	wrongtype := strings.has_prefix(c.reply, "-WRONGTYPE")
+	state_error := strings.has_prefix(c.reply, "-") && !wrongtype
+	if c.command == .Vsim && out.err.kind != .None {
+		if c.key == .Missing || c.key == .Other_Type || wrongtype {
+			if out.err.stage != .Before_Key {
+				return .Deferred, true, ""
+			}
+			return .Deferred, false, fmt.tprintf("error %q before the key check on a %v key", composed, c.key)
+		}
+		if state_error && out.err.stage == .After_Query {
+			return .Deferred, true, ""
+		}
+	}
+	if out.err.kind != .None {
+		return .Accepted, false, fmt.tprintf("error %q, want acceptance (reply %q)", composed, c.reply)
+	}
+	if c.fields != "" && out.fields != c.fields {
+		return .Accepted, false, fmt.tprintf("fields\n  got  %s\n  want %s", out.fields, c.fields)
+	}
+	return .Accepted, true, ""
+}
+
+@(test)
+replay_recorded_and_probed_cases :: proc(t: ^testing.T) {
+	Tally :: struct {
+		total, matched, errors, accepted, deferred: int,
+	}
+	tallies: [Replay_Source]Tally
+	for c in REPLAY_CASES {
+		verdict, ok, detail := replay_one(c)
+		tally := &tallies[c.source]
+		tally.total += 1
+		if ok {
+			tally.matched += 1
+			switch verdict {
+			case .Error_Text:
+				tally.errors += 1
+			case .Accepted:
+				tally.accepted += 1
+			case .Deferred:
+				tally.deferred += 1
+			}
+		} else {
+			testing.expectf(t, false, "%v case %d (RESP%d) %v %q: %s", c.source, c.id, c.proto, c.command, c.args, detail)
+		}
+		free_all(context.temp_allocator)
+	}
+	for tally, source in tallies {
+		log.infof("%v: %d of %d matched (%d error texts, %d accepted requests, %d deferred to the key or set checks)", source, tally.matched, tally.total, tally.errors, tally.accepted, tally.deferred)
+	}
+}
+
+@(test)
+replay_cases_are_present :: proc(t: ^testing.T) {
+	counts: [Replay_Source]int
+	commands: [Command]int
+	for c in REPLAY_CASES {
+		counts[c.source] += 1
+		commands[c.command] += 1
+	}
+	testing.expect(t, counts[.Capture] > 900)
+	testing.expect(t, counts[.Probe] > 800)
+	testing.expect(t, counts[.Lua] > 20)
+	for n, cmd in commands {
+		testing.expectf(t, n > 0, "no recorded case for %v", cmd)
+	}
 }

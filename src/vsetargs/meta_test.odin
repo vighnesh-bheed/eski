@@ -301,6 +301,36 @@ write_docs :: proc(w: ^Resp_Writer, cmd: Command) {
 	}
 }
 
+render_introspection :: proc(kind: Introspection_Kind, cmd: Command, proto: int) -> string {
+	w := Resp_Writer{b = strings.builder_make(context.temp_allocator), proto = proto}
+	switch kind {
+	case .Info:
+		resp_array(&w, 1)
+		write_info(&w, cmd)
+	case .Docs:
+		resp_map(&w, 1)
+		resp_bulk(&w, COMMAND_DOCS[cmd].name)
+		write_docs(&w, cmd)
+	}
+	return strings.to_string(w.b)
+}
+
+@(test)
+command_info_and_docs_match_the_capture :: proc(t: ^testing.T) {
+	seen: [Introspection_Kind][Command][2]bool
+	for c in INTROSPECTION_CASES {
+		got := render_introspection(c.kind, c.command, c.proto)
+		testing.expectf(t, got == c.reply, "case %d COMMAND %v %v RESP%d\n  got  %q\n  want %q", c.id, c.kind, c.command, c.proto, got, c.reply)
+		seen[c.kind][c.command][c.proto - 2] = true
+		free_all(context.temp_allocator)
+	}
+	for kind in Introspection_Kind {
+		for cmd in Command {
+			testing.expectf(t, seen[kind][cmd][0] && seen[kind][cmd][1], "no capture for COMMAND %v %v", kind, cmd)
+		}
+	}
+}
+
 @(test)
 metadata_is_consistent :: proc(t: ^testing.T) {
 	for cmd in Command {
