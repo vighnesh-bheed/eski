@@ -3,6 +3,7 @@ package vmath
 import "core:fmt"
 import "core:math"
 import "core:strconv"
+import "core:strings"
 import "core:testing"
 
 Probe_Op :: enum u8 {
@@ -218,6 +219,10 @@ probe_check :: proc(t: ^testing.T, c: Probe_Case, s: Probe_Set, b: ^Probe_Built)
 	return false
 }
 
+probe_run :: proc(t: ^testing.T, section: string) -> (cases: int) {
+	return probe_run_table(t, PROBE_SETS[:], PROBE_CASES[:], section)
+}
+
 probe_run_table :: proc(t: ^testing.T, sets: []Probe_Set, table: []Probe_Case, section: string) -> (cases: int) {
 	built := make([]Probe_Built, len(sets), context.temp_allocator)
 	for c in table {
@@ -236,4 +241,80 @@ probe_run_table :: proc(t: ^testing.T, sets: []Probe_Set, table: []Probe_Case, s
 		}
 	}
 	return
+}
+
+@(test)
+probe_table_is_complete :: proc(t: ^testing.T) {
+	testing.expect_value(t, len(PROBE_CASES), PROBE_CASE_COUNT)
+	testing.expect(t, strings.has_prefix(PROBE_DIGEST, "sha256:f245f4c8"))
+	testing.expect_value(t, PROBE_CAPTURED_ON, "2026-11-06")
+	testing.expect_value(t, PROBE_IMAGE, "docker.io/library/redis:8")
+	sections := []string{"accumulation", "parse", "ties", "binary", "clamp", "degenerate", "int8", "reduce_identity", "reduce_basis", "reduce_scale", "reduce_general", "links", "links_repair"}
+	total := 0
+	for c in PROBE_CASES {
+		for s in sections {
+			if c.section == s {
+				total += 1
+			}
+		}
+	}
+	testing.expect_value(t, total, PROBE_CASE_COUNT)
+}
+
+@(test)
+probe_accumulation :: proc(t: ^testing.T) {
+	testing.expect_value(t, probe_run(t, "accumulation"), 397)
+}
+
+@(test)
+probe_parse :: proc(t: ^testing.T) {
+	testing.expect_value(t, probe_run(t, "parse"), 72)
+}
+
+@(test)
+probe_ties :: proc(t: ^testing.T) {
+	testing.expect_value(t, probe_run(t, "ties"), 48)
+}
+
+@(test)
+probe_binary :: proc(t: ^testing.T) {
+	testing.expect_value(t, probe_run(t, "binary"), 45)
+}
+
+@(test)
+probe_clamp :: proc(t: ^testing.T) {
+	testing.expect_value(t, probe_run(t, "clamp"), 112)
+}
+
+@(test)
+probe_degenerate :: proc(t: ^testing.T) {
+	testing.expect_value(t, probe_run(t, "degenerate"), 36)
+}
+
+@(test)
+probe_int8 :: proc(t: ^testing.T) {
+	testing.expect_value(t, probe_run(t, "int8"), 150)
+}
+
+@(test)
+probe_reduce :: proc(t: ^testing.T) {
+	testing.expect_value(t, probe_run(t, "reduce_identity"), 24)
+	testing.expect_value(t, probe_run(t, "reduce_basis"), 104)
+	testing.expect_value(t, probe_run(t, "reduce_scale"), 8)
+	testing.expect_value(t, probe_run(t, "reduce_general"), 154)
+}
+
+@(test)
+probe_links :: proc(t: ^testing.T) {
+	testing.expect_value(t, probe_run(t, "links"), 672)
+	testing.expect_value(t, probe_run(t, "links_repair"), 60)
+}
+
+@(test)
+probe_edge_inputs :: proc(t: ^testing.T) {
+	testing.expect_value(t, len(PROBE_EDGE_CASES), PROBE_EDGE_CASE_COUNT)
+	testing.expect_value(t, PROBE_EDGE_DIGEST, PROBE_DIGEST)
+	testing.expect_value(t, PROBE_EDGE_CAPTURED_ON, "2026-11-06")
+	testing.expect_value(t, probe_run_table(t, PROBE_EDGE_SETS[:], PROBE_EDGE_CASES[:], "subnormal"), 138)
+	testing.expect_value(t, probe_run_table(t, PROBE_EDGE_SETS[:], PROBE_EDGE_CASES[:], "nan_inputs"), 48)
 }

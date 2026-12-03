@@ -53,6 +53,19 @@ resp_parse :: proc(s: string, out: ^[dynamic]string) -> (rest: string, ok: bool)
 	return
 }
 
+observed_leaves :: proc(t: ^testing.T, id: int) -> []string {
+	for c in OBSERVED_CASES {
+		if c.id == id {
+			out := make([dynamic]string, context.temp_allocator)
+			rest, ok := resp_parse(c.reply, &out)
+			testing.expectf(t, ok && len(rest) == 0, "case %d reply does not parse", id)
+			return out[:]
+		}
+	}
+	testing.expectf(t, false, "case %d is not in the observed data", id)
+	return nil
+}
+
 parse_vector :: proc(values: []string, allocator := context.temp_allocator) -> []f32 {
 	out := make([]f32, len(values), allocator)
 	for s, i in values {
