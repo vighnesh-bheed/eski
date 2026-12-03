@@ -440,6 +440,7 @@ def main():
     parser.add_argument('--server', type=Path, default=Path(os.environ.get('ESKI_SCRIPTING_BIN', BINARY)))
     parser.add_argument('--reference-port', type=int)
     parser.add_argument('--keyspace-threads', type=int, default=0)
+    parser.add_argument('--compute-threads', type=int, default=0)
     parser.add_argument('--case', action='append', default=[])
     args = parser.parse_args()
     BINARY, REFERENCE_PORT, WORKERS = args.server.resolve(), args.reference_port, args.keyspace_threads

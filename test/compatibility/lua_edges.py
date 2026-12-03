@@ -130,6 +130,7 @@ def main():
     global BINARY
     parser = argparse.ArgumentParser()
     parser.add_argument('--server', type=Path, default=BINARY)
+    parser.add_argument('--compute-threads', type=int, default=0)
     args = parser.parse_args()
     BINARY = args.server.resolve()
     signal.alarm(90)

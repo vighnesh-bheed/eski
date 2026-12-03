@@ -516,6 +516,7 @@ persist_bgsave :: proc() -> bool {
 	persist_progress_prepare()
 	keyspace_before_fork()
 	compute_before_fork()
+	parent := linux.getpid()
 	pid, err := runtime_fork()
 	if err != .NONE {
 		pst.lastbgsave_err = true
@@ -524,7 +525,7 @@ persist_bgsave :: proc() -> bool {
 		return false
 	}
 	if pid == 0 {
-		persist_child_setup()
+		persist_child_setup(parent)
 		runtime_tuning_enter(.Rdb)
 		good := persist_save_internal(persist_filename())
 		if good {

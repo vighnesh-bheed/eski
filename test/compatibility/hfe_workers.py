@@ -103,6 +103,7 @@ def main():
     parser = argparse.ArgumentParser(description='Private worker hash-field expiry ownership and RESP framing regressions.')
     parser.add_argument('--server', type=Path, default=BINARY)
     parser.add_argument('--keyspace-threads', type=int, choices=(0, 2), default=2)
+    parser.add_argument('--compute-threads', type=int, default=0)
     args = parser.parse_args()
     BINARY, WORKERS = args.server.resolve(), args.keyspace_threads
     signal.alarm(120)

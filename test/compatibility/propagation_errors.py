@@ -140,6 +140,7 @@ def main():
     parser = argparse.ArgumentParser(description='Original AOF execution-policy, transaction and parse/CRC boundary regressions.')
     parser.add_argument('--server', type=Path, default=BINARY)
     parser.add_argument('--keyspace-threads', type=int, choices=(0, 2), default=0)
+    parser.add_argument('--compute-threads', type=int, default=0)
     args = parser.parse_args()
     BINARY = args.server.resolve()
     WORKERS = args.keyspace_threads

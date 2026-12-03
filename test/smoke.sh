@@ -7,6 +7,16 @@ IMAGE="${ESKI_REDIS_IMAGE:-docker.io/library/redis:7}"
 EXTERNAL="${ESKI_SMOKE_EXTERNAL:-0}"
 BENCH="${ESKI_SMOKE_BENCH:-0}"
 KEYSPACE_THREADS="${ESKI_SMOKE_KEYSPACE_THREADS:-0}"
+COMPUTE_THREADS="${ESKI_SMOKE_COMPUTE_THREADS:-0}"
+for threads_value in "$KEYSPACE_THREADS" "$COMPUTE_THREADS"; do
+	case "$threads_value" in
+		''|*[!0-9]*) printf 'ESKI_SMOKE_KEYSPACE_THREADS and ESKI_SMOKE_COMPUTE_THREADS take a number from 0 through 64\n' >&2; exit 1 ;;
+	esac
+done
+COMPUTE_ARGS=()
+if [ "$COMPUTE_THREADS" != 0 ]; then
+	COMPUTE_ARGS=(--compute-threads "$COMPUTE_THREADS")
+fi
 BINARY="${ESKI_SMOKE_BINARY:-./bin/eski}"
 if [ -n "${ESKI_SMOKE_BINARY:-}" ] && [ ! -x "$BINARY" ]; then
 	printf 'ESKI_SMOKE_BINARY is not executable: %s\n' "$BINARY" >&2
@@ -4207,7 +4217,7 @@ REF = int(sys.argv[2])
 MASKED = {"port", "dir", "bind"}
 OWN_DEFAULTS = {"syslog-ident": (b"eski", b"redis")}
 assert sorted(OWN_DEFAULTS) == ["syslog-ident"], "only syslog-ident carries Eski's own default; every other parameter must match the reference byte for byte"
-COMPUTE_DEFAULTS = {"compute-threads": b"0", "compute-max-memory": b"134217728"}
+COMPUTE_DEFAULTS = {"compute-threads": str(int(sys.argv[5])).encode(), "compute-max-memory": b"134217728"}
 COMPUTE_INFO = ("compute_threads_configured", "compute_threads_active", "compute_jobs_pending", "compute_memory_reserved",
                 "compute_jobs_submitted", "compute_jobs_completed", "compute_jobs_cancelled", "compute_sync_fallbacks", "compute_worker_nanoseconds")
 KEYSPACE_DEFAULTS = {"keyspace-threads": str(int(sys.argv[4])).encode(), "keyspace-max-memory": b"134217728"}
@@ -4382,7 +4392,7 @@ PY
 
 expect_config_parity() {
 	local got
-	got="$(timeout 300 python3 -I -c "$CONFIG_PY" "$PORT" "$REF_PORT" "$EXTERNAL" "$KEYSPACE_THREADS" 2>&1)"
+	got="$(timeout 300 python3 -I -c "$CONFIG_PY" "$PORT" "$REF_PORT" "$EXTERNAL" "$KEYSPACE_THREADS" "$COMPUTE_THREADS" 2>&1)"
 	if [ $? -eq 0 ]; then pass; else fail "CONFIG GET and SET of every parameter match redis" "no differences" "$got"; fi
 }
 

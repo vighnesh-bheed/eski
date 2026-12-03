@@ -4071,6 +4071,7 @@ aof_rewrite_background :: proc() -> bool {
 	persist_progress_prepare()
 	keyspace_before_fork()
 	compute_before_fork()
+	parent := linux.getpid()
 	pid, ferr := runtime_fork()
 	if ferr != .NONE {
 		plog(LOG_WARNING, "Can't rewrite append only file in background: fork: ", errno_text(ferr))
@@ -4079,7 +4080,7 @@ aof_rewrite_background :: proc() -> bool {
 		return false
 	}
 	if pid == 0 {
-		persist_child_setup()
+		persist_child_setup(parent)
 		runtime_tuning_enter(.Aof_Rewrite)
 		tbuf: [64]u8
 		tmp := aof_temp_base_name(tbuf[:], linux.getpid(), true)
