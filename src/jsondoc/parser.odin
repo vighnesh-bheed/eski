@@ -18,6 +18,10 @@ Parser :: struct {
 	narrow: Float_Format,
 }
 
+parse :: proc(text: string, allocator := context.allocator) -> (value: ^Value, err: Parse_Error) {
+	return parse_with_float_format(text, .Normal, allocator)
+}
+
 parse_with_float_format :: proc(text: string, format: Float_Format, allocator: mem.Allocator) -> (^Value, Parse_Error) {
 	if len(text) > MAX_TEXT_BYTES {
 		return nil, {message = SIZE_LIMIT}
