@@ -283,3 +283,16 @@ limits_restore :: proc(old: Limits) {
 	flat_limit = old.flat
 	shrink_limit = old.shrink
 }
+
+labelled_add :: proc(s: Vset, a: ^Access, name: string, x: []f32, sc: ^Scratch, quant := Quant.Q8, attr := "", set_attr := false) -> (Change, Failure) {
+	req := Add_Request{name = bytes_of(name), vector = x, quant = quant, attr = bytes_of(attr), set_attr = set_attr}
+	return add_at(s, a, &req, sc)
+}
+
+new_labelled :: proc(t: ^testing.T, a: ^Access, dim: int, quant := Quant.Q8) -> Vset {
+	x := make([]f32, dim, context.temp_allocator)
+	req := Add_Request{vector = x, quant = quant}
+	s, f := create_at(&req, a)
+	testing.expect_value(t, f.err, Error.None)
+	return s
+}

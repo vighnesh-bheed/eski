@@ -217,3 +217,30 @@ remove_at :: proc(s: Vset, a: ^Access, name: []u8, scratch: ^Scratch = nil) -> (
 	drop_ref(s, p, r.slot, &ch)
 	return ch, {}
 }
+
+set_attribute_at :: proc(s: Vset, a: ^Access, name: []u8, text: []u8) -> (ch: Change, f: Failure) {
+	write_fence(s)
+	if !access_valid(a) {
+		return ch, failure(.Invalid_Parameter)
+	}
+	one_own, one_other: Ref
+	own, other := writer_copies(s, a, name, &one_own, &one_other)
+	at := exact_copy(a, s, own)
+	if at < 0 {
+		if refusal, refused := refuse_visible(a, s, own, other); refused {
+			return ch, refusal
+		}
+		return ch, {}
+	}
+	r := own[at]
+	p := ref_part(s, r)
+	ch.found = true
+	attr, made := part_make_attribute(s, p, text)
+	if !made {
+		return ch, failure(.Out_Of_Memory)
+	}
+	mark := tally_mark(p, r.slot)
+	part_replace_attribute(s, p, &p.elements[r.slot], attr)
+	tally_settle(p, &mark)
+	return ch, {}
+}

@@ -86,3 +86,86 @@ dump_module_payload :: proc(b: []u8) -> (id: u64, payload: []u8) {
 	n := int(dump_len(b, &at))
 	return id, b[at:][:n]
 }
+
+@(test)
+golden_payloads_keep_their_bytes :: proc(t: ^testing.T) {
+	sc: Scratch
+	scratch_init(&sc)
+	defer scratch_destroy(&sc)
+	golden := GOLDEN_CORE
+	for &g in golden {
+		data := golden_read(t, g.file)
+		defer delete(data)
+		if len(data) < 6 {
+			continue
+		}
+		testing.expectf(t, string(data[:4]) == "EVS\x02", "%s: version 2 signature", g.name)
+		c := craft_parse(data)
+		testing.expectf(t, c.mode == g.mode && c.width == g.width, "%s: mode %d width %d", g.name, c.mode, c.width)
+		craft_destroy(&c)
+		s, err := deserialize(data, &sc, 0x60D)
+		if !testing.expectf(t, err == .None, "%s: decoding the fixture gave %v", g.name, err) {
+			continue
+		}
+		testing.expect(t, check_invariants(t, s))
+		if g.mode == 0 {
+			again := g_bytes(s)
+			testing.expectf(t, string(again) == string(data), "%s: the fixture no longer encodes to its own bytes", g.name)
+			delete(again)
+		}
+		destroy(s)
+	}
+	w: Scoped_World
+	world_init(&w)
+	defer world_destroy(&w)
+	parts := make([dynamic]Saved_Part)
+	for p in GOLDEN_PARTS {
+		append(&parts, Saved_Part{scope = Scope{label = p.label, owner = p.owner}, data = golden_read(t, p.file)})
+	}
+	defer {
+		for p in parts {
+			delete(p.data)
+		}
+		delete(parts)
+	}
+	s, err := load_parts(t, parts[:])
+	if testing.expectf(t, err == .None, "the partition fixtures load, got %v", err) {
+		ctx: Save_Context
+		again: [dynamic]Saved_Part
+		save_parts(s, &ctx, &again)
+		save_context_destroy(&ctx)
+		testing.expect_value(t, len(again), len(parts))
+		for p in again {
+			for q in parts {
+				if q.scope == p.scope {
+					testing.expectf(t, string(p.data) == string(q.data), "partition %v no longer encodes to its fixture", p.scope)
+				}
+			}
+		}
+		saved_destroy(&again)
+		flat, graph := world_modes(s)
+		testing.expect(t, flat > 0 && graph > 0)
+		destroy(s)
+	}
+	v1 := GOLDEN_V1
+	for file in v1 {
+		dump := golden_read(t, file)
+		defer delete(dump)
+		if len(dump) < 20 {
+			continue
+		}
+		id, payload := dump_module_payload(dump)
+		testing.expect_value(t, id, u64(0x7ac922fafb1eb401))
+		testing.expect_value(t, payload[3], CODEC_VERSION_V1)
+		back, derr := deserialize(payload, &sc, 0x60D)
+		if !testing.expectf(t, derr == .None, "a version 1 fixture decodes, got %v", derr) {
+			continue
+		}
+		testing.expect(t, check_invariants(t, back))
+		again, _ := serialize_v1_bytes(back)
+		testing.expect(t, string(again) == string(payload), "a version 1 fixture keeps every element, sequence and attribute")
+		delete(again)
+		destroy(back)
+	}
+	free_all(context.temp_allocator)
+}

@@ -3,10 +3,38 @@ package vsettype
 import "core:strconv"
 import "core:strings"
 
+Replay_Key :: struct {
+	set:   Vset,
+	other: bool,
+}
+
+Replay :: struct {
+	dbs:    [16]map[string]Replay_Key,
+	db:     [4]int,
+	dump:   []u8,
+	sc:     Scratch,
+	resp:   Resp,
+	floats: [dynamic]f32,
+	hits:   [dynamic]Hit,
+	slots:  [dynamic]u32,
+	links:  [dynamic]u32,
+	values: [dynamic]f32,
+	scores: map[string]f64,
+	truth:  bool,
+}
+
 Outcome :: enum u8 {
 	Package,
 	Server,
 	Args,
+}
+
+replay_db :: proc(rp: ^Replay, proto: int) -> ^map[string]Replay_Key {
+	return &rp.dbs[rp.db[proto]]
+}
+
+replay_lookup :: proc(rp: ^Replay, proto: int, key: string) -> (entry: Replay_Key, found: bool) {
+	return replay_db(rp, proto)[key]
 }
 
 fold :: proc(a: string, b: string) -> bool {
@@ -22,6 +50,19 @@ WRONGTYPE :: "WRONGTYPE Operation against a key holding the wrong kind of value"
 Vsim_Flags :: struct {
 	scores:  bool,
 	attribs: bool,
+}
+
+existing :: proc(rp: ^Replay, argv: []string, proto: int, missing: proc(r: ^Resp)) -> (s: Vset, outcome: Outcome, ok: bool) {
+	entry, found := replay_lookup(rp, proto, argv[1])
+	if !found {
+		missing(&rp.resp)
+		return nil, .Server, false
+	}
+	if entry.other {
+		resp_error(&rp.resp, WRONGTYPE)
+		return nil, .Server, false
+	}
+	return entry.set, .Package, true
 }
 
 missing_false :: proc(r: ^Resp) {
