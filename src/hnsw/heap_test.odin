@@ -1,5 +1,6 @@
 package hnsw
 
+import "core:slice"
 import "core:testing"
 
 @(test)
@@ -99,4 +100,22 @@ visited_set_uses_one_epoch_per_query_without_clearing :: proc(t: ^testing.T) {
 		testing.expect(t, !visited_mark(&v, 7))
 	}
 	testing.expect_value(t, size_of(Stamp), 1)
+}
+
+@(test)
+candidate_sort_matches_the_library_order :: proc(t: ^testing.T) {
+	state := u64(0x5027)
+	a := make([]Candidate, 120)
+	defer delete(a)
+	b := make([]Candidate, 120)
+	defer delete(b)
+	for n in 0 ..< 120 {
+		for i in 0 ..< n {
+			a[i] = Candidate{f32(rng_next(&state) % 7) * 0.25, u32(rng_next(&state) % 100_000) * 120 + u32(i)}
+		}
+		copy(b[:n], a[:n])
+		candidates_sort(a[:n])
+		slice.sort_by(b[:n], candidate_less)
+		testing.expectf(t, slices_equal(a[:n], b[:n]), "%d candidates sort into the library order", n)
+	}
 }
