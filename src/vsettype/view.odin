@@ -359,6 +359,10 @@ hit_ref :: #force_inline proc "contextless" (h: Hit) -> Ref {
 	return Ref{slot = h.slot, part = h.part}
 }
 
+hit_name :: proc "contextless" (s: Vset, h: Hit) -> []u8 {
+	return part_element_name(part_by_id(s, h.part), h.slot)
+}
+
 named_better :: proc(a, b: Named_Hit) -> bool {
 	an := math.is_nan(a.score)
 	bn := math.is_nan(b.score)
@@ -455,6 +459,136 @@ named_scan :: proc(p: ^Part_Head, q: vmath.Query, k: int, accept: ^Accept_Contex
 	return {}
 }
 
+view_query :: proc(v: ^View, req: ^Search_Request, sc: ^Scratch) -> (q: vmath.Query, f: Failure) {
+	s := v.set
+	if len(v.parts) == 0 {
+		return {}, failure(.Element_Not_Found if req.kind == .Element else .None)
+	}
+	arena := &v.parts[0].part.arena
+	buf, got := scratch_query(sc, vmath.query_bytes(arena))
+	if !got {
+		return {}, failure(.Out_Of_Memory)
+	}
+	ok: bool
+	switch req.kind {
+	case .Element:
+		r, found := view_find(v, req.element)
+		if !found {
+			return {}, failure(.Element_Not_Found)
+		}
+		tmp, made := scratch_floats(sc, s.dim)
+		if !made {
+			return {}, failure(.Out_Of_Memory)
+		}
+		q, ok = vmath.query_rebuild(&ref_part(s, r).arena, r.slot, tmp, buf)
+	case .Vector:
+		n := len(req.vector)
+		if n == s.dim {
+			q, ok = vmath.query_encode(arena, req.vector, buf)
+		} else if s.input_dim > 0 {
+			if n != s.input_dim {
+				return {}, failure(.Projection_Input_Mismatch, n, s.input_dim)
+			}
+			tmp, made := scratch_floats(sc, s.dim)
+			if !made {
+				return {}, failure(.Out_Of_Memory)
+			}
+			project(req.vector, s.input_dim, s.dim, tmp)
+			q, ok = vmath.query_encode(arena, tmp, buf)
+		} else {
+			return {}, failure(.Dimension_Mismatch, n, s.dim)
+		}
+	}
+	if !ok {
+		return {}, failure(.Out_Of_Memory)
+	}
+	return q, {}
+}
+
+view_search :: proc(v: ^View, req: ^Search_Request, scratch: ^Scratch, out: ^[dynamic]Hit) -> Failure {
+	guard: Scratch_Guard
+	sc := guard_begin(&guard, scratch)
+	defer guard_end(&guard)
+	if v.size == 0 {
+		if req.kind == .Element {
+			return failure(.Element_Not_Found)
+		}
+		return {}
+	}
+	q, f := view_query(v, req, sc)
+	if f.err != .None {
+		return f
+	}
+	return view_search_query(v, q, req, sc, out)
+}
+
+view_search_query :: proc(v: ^View, q: vmath.Query, req: ^Search_Request, sc: ^Scratch, out: ^[dynamic]Hit) -> Failure {
+	if v.size == 0 {
+		return {}
+	}
+	f: Failure
+	filter: Filter
+	defer filter_destroy(&filter, sc)
+	filtered := false
+	if req.use_filter {
+		if f = filter_compile(&filter, req.filter, sc); f.err != .None {
+			return f
+		}
+		filtered = true
+	}
+	count := req.count if req.count > 0 else COUNT_DEFAULT
+	clear(&sc.named)
+	if !(filtered && filter_never(&filter)) {
+		for &vp in v.parts {
+			p := vp.part
+			k := min(count, p.count)
+			if k == 0 {
+				continue
+			}
+			actx := Accept_Context{part = p, filter = &filter if filtered else nil, shadow = vp.shadow}
+			accept: ^Accept_Context
+			if filtered || len(vp.shadow) > 0 {
+				accept = &actx
+			}
+			if req.truth || p.mode == .Flat {
+				if f = named_scan(p, q, k, accept, sc); f.err != .None {
+					return f
+				}
+				continue
+			}
+			budget := 0
+			if filtered {
+				budget = req.filter_ef if req.filter_ef > 0 else saturating_mul(count, FILTER_EF_FACTOR)
+			}
+			n: int
+			if n, f = part_graph_candidates(p, q, k, req.ef, accept, view_accept_hook, budget, sc); f.err != .None {
+				return f
+			}
+			if reserve(&sc.named, len(sc.named) + n) != nil {
+				return failure(.Out_Of_Memory)
+			}
+			for c in sc.candidates[:n] {
+				append(&sc.named, named_hit(p, vmath.arena_query_score(&p.arena, q, c.id), c.id))
+			}
+		}
+	}
+	slice.sort_by(sc.named[:], named_better)
+	n := min(len(sc.named), count)
+	floor := 1 - req.epsilon
+	start := len(out)
+	if reserve(out, start + n) != nil {
+		return failure(.Out_Of_Memory)
+	}
+	for h in sc.named[:n] {
+		if req.use_epsilon && !(h.score >= floor) {
+			continue
+		}
+		append(out, Hit{score = h.score, seq = h.seq, slot = h.slot, part = h.part})
+	}
+	clear(&sc.named)
+	return {}
+}
+
 range_seek :: proc "contextless" (it: ^rax.Iterator, start: Lex_Bound) {
 	switch start.kind {
 	case .Min, .Max:
@@ -476,11 +610,140 @@ range_past :: proc "contextless" (key: []u8, end: Lex_Bound) -> bool {
 	return false
 }
 
+view_range :: proc(v: ^View, start: Lex_Bound, end: Lex_Bound, count: int, out: ^[dynamic]Ref) {
+	s := v.set
+	if v.size == 0 || count == 0 || start.kind == .Max || end.kind == .Min {
+		return
+	}
+	if v.scope != nil {
+		view_range_scoped(v, start, end, count, out)
+		return
+	}
+	it: rax.Iterator
+	rax.start(&it, s.names)
+	defer rax.stop(&it)
+	range_seek(&it, start)
+	taken := 0
+	for rax.next(&it) {
+		key := rax.key(&it)
+		if range_past(key, end) {
+			return
+		}
+		one: Ref
+		copies := name_decode(it.data, &one)
+		i := resolve(&v.access, s, copies)
+		if i < 0 || view_part_of(v, copies[i].part) == nil {
+			continue
+		}
+		append(out, copies[i])
+		taken += 1
+		if count > 0 && taken >= count {
+			return
+		}
+	}
+}
+
+view_range_scoped :: proc(v: ^View, start: Lex_Bound, end: Lex_Bound, count: int, out: ^[dynamic]Ref) {
+	s := v.set
+	shared, own: rax.Iterator
+	rax.start(&shared, s.names)
+	defer rax.stop(&shared)
+	rax.start(&own, v.scope.names)
+	defer rax.stop(&own)
+	range_seek(&shared, start)
+	range_seek(&own, start)
+	has_shared := rax.next(&shared)
+	has_own := rax.next(&own)
+	taken := 0
+	for has_shared || has_own {
+		order := 0
+		if has_shared && has_own {
+			order = lex_compare(rax.key(&shared), rax.key(&own))
+		} else if has_own {
+			order = 1
+		} else {
+			order = -1
+		}
+		key := rax.key(&shared) if order <= 0 else rax.key(&own)
+		if range_past(key, end) {
+			return
+		}
+		one, mine: Ref
+		sc: []Ref
+		oc: []Ref
+		if order <= 0 {
+			sc = name_decode(shared.data, &one)
+		}
+		if order >= 0 {
+			oc = name_decode(own.data, &mine)
+		}
+		in_own, i := resolve_scoped(&v.access, s, oc, sc)
+		if i >= 0 {
+			r := oc[i] if in_own else sc[i]
+			if view_part_of(v, r.part) != nil {
+				append(out, r)
+				taken += 1
+				if count > 0 && taken >= count {
+					return
+				}
+			}
+		}
+		if order <= 0 {
+			has_shared = rax.next(&shared)
+		}
+		if order >= 0 {
+			has_own = rax.next(&own)
+		}
+	}
+}
+
 shuffle_refs :: proc "contextless" (st: ^u64, refs: []Ref) {
 	for i := len(refs) - 1; i > 0; i -= 1 {
 		j := int(stream_below(st, u64(i + 1)))
 		refs[i], refs[j] = refs[j], refs[i]
 	}
+}
+
+view_links :: proc(v: ^View, name: []u8, sc: ^Scratch, out: ^Links) -> bool {
+	clear(&out.refs)
+	clear(&out.ends)
+	r, ok := view_find(v, name)
+	if !ok {
+		return false
+	}
+	vp := view_part_of(v, r.part)
+	p := vp.part
+	if p.mode == .Flat {
+		heap := &sc.named_heap
+		clear(heap)
+		limit := max(p.graph.m0, 1)
+		for i in 0 ..< p.count {
+			other := p.order[i]
+			if other == r.slot || slot_shadowed(vp.shadow, other) {
+				continue
+			}
+			named_push_bounded(heap, named_hit(p, vmath.arena_score(&p.arena, r.slot, other), other), limit)
+		}
+		slice.sort_by(heap[:], named_better)
+		for h in heap {
+			append(&out.refs, Ref{slot = h.slot, part = p.id})
+		}
+		clear(heap)
+		append(&out.ends, len(out.refs))
+		return true
+	}
+	layers := part_link_layers(p, r.slot)
+	for layer in 0 ..< layers {
+		part_layer_list(p, r.slot, layer, layers, &sc.slots, &sc.links)
+		for other in sc.slots {
+			if !slot_shadowed(vp.shadow, other) {
+				append(&out.refs, Ref{slot = other, part = p.id})
+			}
+		}
+		append(&out.ends, len(out.refs))
+	}
+	clear(&sc.slots)
+	return true
 }
 
 part_layer_list :: proc(p: ^Partition, slot: u32, layer: int, layers: int, out: ^[dynamic]u32, buf: ^[dynamic]u32) {

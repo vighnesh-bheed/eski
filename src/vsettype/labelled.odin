@@ -771,6 +771,11 @@ resolve_scoped :: proc "contextless" (a: ^Access, s: Vset, own: []Ref, shared: [
 	return
 }
 
+resolve :: proc "contextless" (a: ^Access, s: Vset, copies: []Ref) -> int {
+	_, at := resolve_scoped(a, s, nil, copies)
+	return at
+}
+
 exact_copy :: proc "contextless" (a: ^Access, s: Vset, copies: []Ref) -> int {
 	for r, i in copies {
 		if ref_label(s, r) == a.label {
@@ -778,6 +783,56 @@ exact_copy :: proc "contextless" (a: ^Access, s: Vset, copies: []Ref) -> int {
 		}
 	}
 	return -1
+}
+
+remove_label :: proc(s: Vset, l: lbl.Id) -> (removed: int, ch: Change) {
+	write_fence(s)
+	if s == nil {
+		ch.emptied = true
+		return
+	}
+	if s.lab == nil {
+		if l != lbl.BOTTOM_ID || s.count == 0 {
+			ch.emptied = s.count == 0
+			return
+		}
+		removed = s.count
+		m := s.core.graph.m
+		q := s.core.arena.elem
+		rax.destroy(s.names)
+		s.names = rax.create()
+		part_release_all(s, &s.core)
+		s.core = {}
+		part_init(&s.core, q, s.dim, m, 1, allocator_of(s))
+		s.version += 1
+		ch.found = true
+		ch.label_gone = true
+		ch.emptied = true
+		return
+	}
+	p := part_at_label(s, l)
+	if p == nil {
+		ch.emptied = s.lab.total == 0
+		return
+	}
+	removed = part_remove_all(s, p)
+	ch.found = true
+	ch.label_gone = true
+	ch.emptied = s.lab.total == 0
+	return
+}
+
+part_remove_all :: proc(s: Vset, p: ^Part_Head) -> int {
+	ni := part_index(s, p)
+	for i in 0 ..< p.count {
+		slot := p.order[i]
+		index_remove(s, &ni, part_element_name(p, slot), Ref{slot = slot, part = p.id})
+	}
+	removed := p.count
+	s.lab.total -= removed
+	part_retire(s, p)
+	s.version += 1
+	return removed
 }
 
 shared_bytes :: proc "contextless" (s: Vset) -> int {

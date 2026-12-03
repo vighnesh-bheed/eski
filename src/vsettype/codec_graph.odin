@@ -357,6 +357,87 @@ core_write :: proc(s: Vset, plan: ^Plan, sink: Sink) -> int {
 	return part_write(s, &s.core, plan, sink)
 }
 
+view_shape :: proc(v: ^View) -> (sh: Shape) {
+	s := v.set
+	sh.quant = elem_quant(s.arena.elem)
+	sh.dim = s.dim
+	sh.input_dim = s.input_dim
+	sh.m = s.graph.m
+	sh.count = v.size
+	sh.node_uid = u64(v.size)
+	sh.mode = .Flat
+	sh.arena_cap = v.size
+	sh.slot_high = v.size
+	sh.width = hnsw.link_width(v.size)
+	return
+}
+
+view_body :: proc(e: ^Encoder, v: ^View, sh: ^Shape) {
+	j := 0
+	for &vp in v.parts {
+		p := vp.part
+		for i in 0 ..< p.count {
+			slot := p.order[i]
+			if len(vp.shadow) > 0 && slot_shadowed(vp.shadow, slot) {
+				continue
+			}
+			element_write(e, p, slot, u32(j), u64(j + 1), sh.width)
+			j += 1
+		}
+	}
+}
+
+view_plan :: proc(v: ^View) -> (plan: Plan) {
+	plan.shape = view_shape(v)
+	enc := Encoder{dry = true}
+	shape_write(&enc, &plan.shape)
+	view_body(&enc, v, &plan.shape)
+	plan_close(&plan, enc.total)
+	return
+}
+
+view_serialized_size :: proc(v: ^View) -> int {
+	if v.size == 0 {
+		return 0
+	}
+	return view_plan(v).size
+}
+
+view_serialize :: proc(v: ^View, sink: Sink) -> int {
+	if v.size == 0 {
+		return 0
+	}
+	plan := view_plan(v)
+	enc := Encoder{sink = sink}
+	e := &enc
+	shape_write(e, &plan.shape)
+	view_body(e, v, &plan.shape)
+	encoder_varint(e, u64(plan.pad))
+	encoder_zeros(e, plan.pad)
+	encoder_flush(e)
+	return e.total
+}
+
+view_serialize_bytes :: proc(v: ^View, allocator := context.allocator) -> (out: []u8, ok: bool) {
+	if v.size == 0 {
+		return nil, false
+	}
+	plan := view_plan(v)
+	buf, merr := make([]u8, plan.size, allocator)
+	if merr != nil {
+		return nil, false
+	}
+	b := Byte_Sink{out = buf}
+	enc := Encoder{sink = Sink{ctx = &b, write = byte_sink_write}}
+	e := &enc
+	shape_write(e, &plan.shape)
+	view_body(e, v, &plan.shape)
+	encoder_varint(e, u64(plan.pad))
+	encoder_zeros(e, plan.pad)
+	encoder_flush(e)
+	return buf, true
+}
+
 shape_read :: proc "contextless" (d: ^Decoder, sh: ^Shape) -> Decode_Error {
 	magic, ok := decoder_take(d, 3)
 	if !ok {
@@ -916,4 +997,35 @@ deserialize_graph :: proc(data: []u8, scratch: ^Scratch, seed: u64, rebuild: boo
 	}
 	s.version = 0
 	return s, .None
+}
+
+payload_reserve :: proc "contextless" (data: []u8) -> int {
+	version, err := payload_version(data)
+	if err != .None {
+		return 0
+	}
+	d := Decoder{data = data}
+	if version == CODEC_VERSION {
+		sh: Shape
+		if shape_read(&d, &sh) != .None {
+			return 0
+		}
+		return shape_reserve(&sh)
+	}
+	head, ok := decoder_take(&d, 5)
+	if !ok || head[4] > u8(Quant.BIN) {
+		return 0
+	}
+	dim, d_ok := decoder_int(&d, DIM_MAX)
+	_, i_ok := decoder_int(&d, DIM_MAX)
+	m, m_ok := decoder_int(&d, CODEC_M_LIMIT)
+	count, c_ok := decoder_int(&d, SLOT_MAX)
+	if !d_ok || !i_ok || !m_ok || !c_ok || dim == 0 {
+		return 0
+	}
+	k := RESERVE_COSTS
+	stride := vmath.elem_vector_bytes(quant_elem(Quant(head[4])), dim)
+	width := hnsw.link_width(count)
+	n := count * (stride + k.slot + k.element + 2 * m * width + k.node)
+	return n + (count * (m + 1) / 3 + k.pool) * width
 }

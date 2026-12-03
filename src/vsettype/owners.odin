@@ -572,6 +572,60 @@ owner_memory :: proc "contextless" (s: Vset, o: Owner) -> int {
 	return n
 }
 
+remove_scope :: proc(s: Vset, l: lbl.Id, o: Owner) -> (removed: int, ch: Change) {
+	write_fence(s)
+	if o == SHARED {
+		return remove_label(s, l)
+	}
+	if s == nil {
+		ch.emptied = true
+		return
+	}
+	p := part_at_scope(s, l, o)
+	if p == nil {
+		ch.emptied = card(s) == 0
+		return
+	}
+	removed = part_remove_all(s, p)
+	ch.found = true
+	ch.label_gone = true
+	ch.emptied = s.lab.total == 0
+	return
+}
+
+remove_owner :: proc(s: Vset, o: Owner, labels: ^[dynamic]lbl.Id = nil) -> (removed: int, ch: Change) {
+	write_fence(s)
+	if s == nil {
+		ch.emptied = true
+		return
+	}
+	scope := owner_scope(s, o)
+	if scope == nil {
+		ch.emptied = card(s) == 0
+		return
+	}
+	idx := s.lab.owners
+	for i in 0 ..< scope.part_len {
+		p := scope.parts[i]
+		if labels != nil {
+			append(labels, p.label)
+		}
+		removed += p.count
+		owner_id_give(idx, p.id)
+		part_release_all(s, p)
+		block_free(&idx.ledger, p)
+	}
+	scope.part_len = 0
+	s.lab.total -= removed
+	owner_scope_drop(s, scope)
+	owners_trim(s)
+	s.version += 1
+	ch.found = removed > 0
+	ch.label_gone = removed > 0
+	ch.emptied = s.lab.total == 0
+	return
+}
+
 owners_destroy :: proc(s: Vset) {
 	idx := s.lab.owners
 	for i in 0 ..< idx.slot_cap {

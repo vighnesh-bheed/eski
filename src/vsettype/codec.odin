@@ -106,8 +106,89 @@ quant_code :: #force_inline proc "contextless" (q: Quant) -> u8 {
 	return u8(q)
 }
 
+element_encoded_size :: proc "contextless" (s: Vset, slot: u32) -> int {
+	e := &s.elements[slot]
+	n := varint_size(e.seq) + varint_size(u64(e.len)) + int(e.len) + s.arena.stride + 4
+	if s.arena.elem == .Int8 {
+		n += 4
+	}
+	if e.attr.blob == nil {
+		return n + 1
+	}
+	text := vfilter.attribute_text(e.attr)
+	return n + varint_size(u64(len(text)) + 1) + len(text)
+}
+
+header_size :: proc "contextless" (s: Vset) -> int {
+	return 3 + 1 + 1 + varint_size(u64(s.dim)) + varint_size(u64(s.input_dim)) + varint_size(u64(s.graph.m)) + varint_size(u64(s.count)) + varint_size(s.graph.node_uid)
+}
+
 codec_refuses :: #force_inline proc "contextless" (s: Vset) -> bool {
 	return s.lab != nil
+}
+
+serialized_size_v1 :: proc "contextless" (s: Vset) -> int {
+	if codec_refuses(s) {
+		return 0
+	}
+	n := header_size(s)
+	for i in 0 ..< s.count {
+		n += element_encoded_size(s, s.order[i])
+	}
+	return n
+}
+
+serialized_size :: proc(s: Vset) -> int {
+	if codec_refuses(s) {
+		return 0
+	}
+	return core_plan(s).size
+}
+
+serialize :: proc(s: Vset, sink: Sink) -> int {
+	if codec_refuses(s) {
+		return 0
+	}
+	plan := core_plan(s)
+	return core_write(s, &plan, sink)
+}
+
+serialize_v1 :: proc(s: Vset, sink: Sink) -> int {
+	if codec_refuses(s) {
+		return 0
+	}
+	enc := Encoder{sink = sink}
+	e := &enc
+	magic := CODEC_MAGIC
+	encoder_bytes(e, magic[:])
+	head := [2]u8{CODEC_VERSION_V1, quant_code(elem_quant(s.arena.elem))}
+	encoder_bytes(e, head[:])
+	encoder_varint(e, u64(s.dim))
+	encoder_varint(e, u64(s.input_dim))
+	encoder_varint(e, u64(s.graph.m))
+	encoder_varint(e, u64(s.count))
+	encoder_varint(e, s.graph.node_uid)
+	for i in 0 ..< s.count {
+		slot := s.order[i]
+		el := &s.elements[slot]
+		encoder_varint(e, el.seq)
+		encoder_varint(e, u64(el.len))
+		encoder_bytes(e, el.name[:el.len])
+		encoder_bytes(e, vmath.arena_bytes(&s.arena, slot))
+		encoder_f32(e, vmath.arena_norm(&s.arena, slot))
+		if s.arena.elem == .Int8 {
+			encoder_f32(e, vmath.arena_range(&s.arena, slot))
+		}
+		if el.attr.blob == nil {
+			encoder_varint(e, 0)
+		} else {
+			text := vfilter.attribute_text(el.attr)
+			encoder_varint(e, u64(len(text)) + 1)
+			encoder_bytes(e, transmute([]u8)text)
+		}
+	}
+	encoder_flush(e)
+	return e.total
 }
 
 Byte_Sink :: struct {
@@ -129,6 +210,16 @@ serialize_bytes :: proc(s: Vset, allocator := context.allocator) -> (out: []u8, 
 	out = make([]u8, plan.size, allocator) or_return
 	b := Byte_Sink{out = out}
 	core_write(s, &plan, Sink{ctx = &b, write = byte_sink_write})
+	return out, nil
+}
+
+serialize_v1_bytes :: proc(s: Vset, allocator := context.allocator) -> (out: []u8, err: runtime.Allocator_Error) {
+	if codec_refuses(s) {
+		return nil, .Mode_Not_Implemented
+	}
+	out = make([]u8, serialized_size_v1(s), allocator) or_return
+	b := Byte_Sink{out = out}
+	serialize_v1(s, Sink{ctx = &b, write = byte_sink_write})
 	return out, nil
 }
 

@@ -1,5 +1,6 @@
 package vsettype
 
+import "core:fmt"
 import lbl "../label"
 
 Lattice :: struct {
@@ -37,6 +38,14 @@ lattice_access :: proc(l: ^Lattice, i: int) -> Access {
 compartments_label :: proc(level: int, compartments: ..int) -> lbl.Label {
 	x, _ := lbl.label_make(level, ..compartments)
 	return x
+}
+
+hits_text :: proc(s: Vset, hits: []Hit) -> string {
+	b := make([dynamic]u8, context.temp_allocator)
+	for h in hits {
+		append(&b, ..transmute([]u8)fmt.tprintf("%s/%x ", string(hit_name(s, h)), transmute(u64)h.score))
+	}
+	return string(b[:])
 }
 
 filter_text_accepts :: proc(p: ^Partition, slot: u32) -> bool {

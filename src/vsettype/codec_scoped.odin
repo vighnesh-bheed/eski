@@ -3,6 +3,8 @@ package vsettype
 import "core:slice"
 import "../hnsw"
 import lbl "../label"
+import "../vfilter"
+import "../vmath"
 
 Save_Context :: struct {
 	objects: map[Vset]u64,
@@ -450,4 +452,80 @@ load_finish :: proc(ctx: ^Load_Context) -> Decode_Error {
 		}
 	}
 	return .None
+}
+
+deserialize_at :: proc(data: []u8, a: ^Access, scratch: ^Scratch = nil) -> (out: Vset, err: Decode_Error) {
+	if !access_valid(a) {
+		return nil, .Bad_Scope
+	}
+	version: u8
+	if version, err = payload_version(data); err != .None {
+		return nil, err
+	}
+	guard: Scratch_Guard
+	sc := guard_begin(&guard, scratch)
+	defer guard_end(&guard)
+	src: Vset
+	if version == CODEC_VERSION {
+		src, err = deserialize_graph(data, sc, 1, false)
+	} else {
+		src, err = deserialize_v1(data, sc)
+	}
+	if err != .None {
+		return nil, err
+	}
+	defer destroy(src)
+	if out, err = load_set_new(params_of(src)); err != .None {
+		return nil, err
+	}
+	p, _, perr := part_for_write(out, a)
+	if perr != .None {
+		destroy(out)
+		return nil, .Out_Of_Memory
+	}
+	clear(&sc.pairs)
+	if reserve(&sc.pairs, src.count) != nil {
+		destroy(out)
+		return nil, .Out_Of_Memory
+	}
+	for i in 0 ..< src.count {
+		slot := src.order[i]
+		append(&sc.pairs, Seq_Slot{seq = src.elements[slot].seq, slot = slot})
+	}
+	slice.sort_by(sc.pairs[:], proc(x, y: Seq_Slot) -> bool {
+		return x.seq < y.seq
+	})
+	order := make([]u32, len(sc.pairs))
+	defer delete(order)
+	for pair, i in sc.pairs {
+		order[i] = pair.slot
+	}
+	for slot in order {
+		name := element_name(src, slot)
+		text, has := element_attribute(src, slot)
+		attr: vfilter.Attribute
+		if has {
+			made: bool
+			if attr, made = part_make_attribute(out, p, transmute([]u8)text, true); !made {
+				destroy(out)
+				return nil, .Out_Of_Memory
+			}
+		}
+		at, f := part_insert_raw(out, p, name, vmath.arena_bytes(&src.arena, slot), vmath.arena_norm(&src.arena, slot), vmath.arena_range(&src.arena, slot), attr, sc)
+		if f.err != .None {
+			part_discard_attribute(out, p, &attr)
+			destroy(out)
+			return nil, .Out_Of_Memory
+		}
+		ni := part_index(out, p)
+		if !index_add(out, &ni, name, Ref{slot = at, part = p.id}) {
+			destroy(out)
+			return nil, .Out_Of_Memory
+		}
+		out.lab.total += 1
+	}
+	tally_refresh(p)
+	part_maybe_graduate(out, p, sc)
+	out.version = 0
+	return out, .None
 }

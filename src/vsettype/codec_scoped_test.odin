@@ -1,5 +1,6 @@
 package vsettype
 
+import "core:fmt"
 import "core:testing"
 
 Saved_Part :: struct {
@@ -67,6 +68,77 @@ load_parts :: proc(t: ^testing.T, parts: []Saved_Part, drop: int = -1) -> (s: Vs
 	if err = load_finish(&ctx); err != .None && s != nil {
 		destroy(s)
 		s = nil
+	}
+	return
+}
+
+Scoped_World :: struct {
+	l:     Owner_Lattice,
+	names: [dynamic]string,
+	limit: Limits,
+}
+
+SCOPED_OWNERS :: [3]Owner{SHARED, 3, 5}
+
+world_init :: proc(w: ^Scoped_World) {
+	owner_lattice_init(&w.l, {compartments_label(0), compartments_label(0, 0), compartments_label(0, 1), compartments_label(1, 0), compartments_label(1, 0, 1)})
+	for i in 0 ..< 70 {
+		append(&w.names, fmt.aprintf("n%d", i))
+	}
+	w.limit = limits_set(24, 8)
+}
+
+world_destroy :: proc(w: ^Scoped_World) {
+	limits_restore(w.limit)
+	for n in w.names {
+		delete(n)
+	}
+	delete(w.names)
+	lattice_destroy(&w.l.lattice)
+}
+
+world_writes :: proc(w: ^Scoped_World, s: ^Vset, r: ^Test_Rng, n: int, sc: ^Scratch) {
+	x := make([]f32, 4, context.temp_allocator)
+	owners := SCOPED_OWNERS
+	for _ in 0 ..< n {
+		li := test_below(r, w.l.n)
+		o := owners[test_below(r, len(owners))]
+		a := owner_access(&w.l, li, o)
+		random_vector(r, x)
+		name := w.names[test_below(r, len(w.names))]
+		if s^ == nil {
+			req := Add_Request{vector = x}
+			s^, _ = create_at(&req, &a)
+		}
+		switch test_below(r, 8) {
+		case 0 ..= 5:
+			labelled_add(s^, &a, name, x, sc, .Q8, fmt.tprintf(`{{"a":%d}}`, test_below(r, 3)), test_below(r, 2) == 0)
+		case 6:
+			remove_at(s^, &a, bytes_of(name), sc)
+		case:
+			set_attribute_at(s^, &a, bytes_of(name), bytes_of(`{"a":2}`))
+		}
+		if card(s^) == 0 {
+			destroy(s^)
+			s^ = nil
+		}
+	}
+	free_all(context.temp_allocator)
+}
+
+world_modes :: proc(s: Vset) -> (flat: int, graph: int) {
+	scopes: [dynamic]Scope
+	defer delete(scopes)
+	set_scopes(s, &scopes)
+	for x in scopes {
+		p := part_at_scope(s, x.label, x.owner)
+		switch p.mode {
+		case .Flat:
+			flat += 1
+		case .Graph:
+			graph += 1
+		case .Pinned:
+		}
 	}
 	return
 }

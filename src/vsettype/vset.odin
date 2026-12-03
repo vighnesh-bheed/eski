@@ -316,6 +316,10 @@ quant_name :: proc "contextless" (q: Quant) -> string {
 	return vmath.elem_name(quant_elem(q))
 }
 
+params_of :: proc "contextless" (s: Vset) -> Params {
+	return Params{quant = elem_quant(s.arena.elem), dim = s.dim, input_dim = s.input_dim, m = s.graph.m}
+}
+
 info :: proc "contextless" (s: Vset) -> Info {
 	return Info {
 		quant = elem_quant(s.arena.elem),
