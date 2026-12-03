@@ -11,3 +11,9 @@ Scored :: struct {
 	key:   string,
 	score: string,
 }
+
+PY_DOCS := [?]string{"abzz abbb abmm", "abmm", "abbb"}
+PY_RESULTS := [?]Scored{{key = "py:m1", score = "0.5619608630405817"}, {key = "py:m2", score = "0.5619608630405817"}, {key = "py:m0", score = "0.35411232182723"}}
+
+PV_DOCS := [?]string{"abzz", "abzz", "abzz", "abcc abzz", "abmm", "abcc"}
+PV_RESULTS := [?]Scored{{key = "pv:4", score = "1.636058872909073"}, {key = "pv:5", score = "1.0935268305080001"}, {key = "pv:3", score = "0.7967909025038905"}, {key = "pv:0", score = "0.4692568546707142"}, {key = "pv:1", score = "0.4692568546707142"}, {key = "pv:2", score = "0.4692568546707142"}}

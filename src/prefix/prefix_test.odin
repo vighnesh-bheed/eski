@@ -1,8 +1,13 @@
 package prefix
 
+import "core:fmt"
 import "core:slice"
+import "core:strconv"
 import "core:strings"
 import "core:testing"
+import "../bm25std"
+import "../postings"
+import "../retrieve"
 import "../termdict"
 
 Rng :: struct {
@@ -127,4 +132,79 @@ expansion_agrees_with_a_sorted_scan :: proc(t: ^testing.T) {
 		}
 		free_all(context.temp_allocator)
 	}
+}
+
+score_prefix_probe :: proc(t: ^testing.T, docs: []string, prefix_key: string, want: []Scored) {
+	d: termdict.Dictionary
+	termdict.init(&d)
+	defer termdict.destroy(&d)
+	lists := make([dynamic]postings.List)
+	defer {
+		for &l in lists {
+			postings.destroy(&l)
+		}
+		delete(lists)
+	}
+	total := u64(0)
+	lengths := make([]u32, len(docs))
+	defer delete(lengths)
+	for text, i in docs {
+		words := strings.fields(text, context.temp_allocator)
+		lengths[i] = u32(len(words))
+		total += u64(len(words))
+		for w, k in words {
+			id, inserted, _ := termdict.insert(&d, w)
+			if inserted {
+				l: postings.List
+				postings.init(&l, postings.Layout{field_words = 1, positions = true})
+				append(&lists, l)
+			}
+			assert(int(id) < len(lists))
+			e := postings.append_posting(&lists[id], postings.Posting{doc = u32(i + 1), frequency = 1, fields = 1, counts = {1}, positions = {u32(k + 1)}})
+			assert(e == .None)
+		}
+	}
+	p := params_default()
+	m := matcher(&p)
+	ids := make([dynamic]termdict.Id, context.temp_allocator)
+	termdict.expand(&m, &d, "ab", LIMIT, &ids)
+	bp := bm25std.params_default()
+	s := bm25std.scorer(&bp)
+	retrieve.begin(&s, retrieve.Collection{documents = u64(len(docs)), total_length = total})
+	kids := make([dynamic]^retrieve.Cursor, context.temp_allocator)
+	for id in ids {
+		tc := new(retrieve.Term_Cursor, context.temp_allocator)
+		retrieve.term_cursor_init(tc, &lists[id], nil, 0, retrieve.leaf(.Term), postings.ALL_FIELDS, context.temp_allocator)
+		retrieve.prepare(&s, &tc.leaf, tc.cost)
+		append(&kids, tc)
+	}
+	u: retrieve.Union
+	retrieve.union_init(&u, kids[:], 1, .First, context.temp_allocator)
+	top: retrieve.Top_K
+	retrieve.top_k_init(&top, 10, context.temp_allocator)
+	col := retrieve.top_k_collector(&top)
+	Ctx :: struct {
+		lengths: []u32,
+	}
+	ctx := Ctx{lengths}
+	lookup := proc(c: rawptr, id: u32) -> (retrieve.Document, bool) {
+		x := (^Ctx)(c)
+		return retrieve.Document{id = id, length = x.lengths[id - 1], score = 1}, true
+	}
+	retrieve.run(&u, &s, lookup, &ctx, &col)
+	out := make([dynamic]retrieve.Ranked, context.temp_allocator)
+	retrieve.top_k_results(&top, &out)
+	testing.expect_value(t, len(out), len(want))
+	for w, i in want {
+		v, _ := strconv.parse_f64(w.score)
+		key := fmt.tprintf("%s:%s%d", prefix_key[:2], prefix_key[2:], out[i].doc - 1)
+		testing.expectf(t, key == w.key && out[i].score == v, "rank %d: %s %.17g, want %s %s", i, key, out[i].score, w.key, w.score)
+	}
+	free_all(context.temp_allocator)
+}
+
+@(test)
+first_match_unions_reproduce_recorded_prefix_scores :: proc(t: ^testing.T) {
+	score_prefix_probe(t, PY_DOCS[:], "pym", PY_RESULTS[:])
+	score_prefix_probe(t, PV_DOCS[:], "pv", PV_RESULTS[:])
 }

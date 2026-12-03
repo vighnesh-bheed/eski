@@ -17,6 +17,13 @@ Collector :: struct {
 	threshold: Threshold_Proc,
 }
 
+Fuse_Proc :: #type proc(ctx: rawptr, branches: [][]Ranked, out: ^[dynamic]Ranked) -> Error
+
+Fusion :: struct {
+	ctx:  rawptr,
+	fuse: Fuse_Proc,
+}
+
 collect :: proc(c: ^Collector, doc: u32, score: f64) -> Error {
 	if c == nil || c.collect == nil {
 		return .None
@@ -29,6 +36,13 @@ threshold :: proc(c: ^Collector) -> f64 {
 		return math.inf_f64(-1)
 	}
 	return c.threshold(c.ctx)
+}
+
+fuse :: proc(f: ^Fusion, branches: [][]Ranked, out: ^[dynamic]Ranked) -> Error {
+	if f == nil || f.fuse == nil {
+		return .Invalid_Argument
+	}
+	return f.fuse(f.ctx, branches, out)
 }
 
 rank_key :: #force_inline proc "contextless" (s: f64) -> f64 {
@@ -121,6 +135,11 @@ top_k_init :: proc(t: ^Top_K, k: int, allocator := context.allocator) -> Error {
 	return .None
 }
 
+top_k_destroy :: proc(t: ^Top_K) {
+	delete(t.heap)
+	t.heap = nil
+}
+
 top_k_push :: proc(t: ^Top_K, doc: u32, score: f64) -> Error {
 	t.total += 1
 	if t.k == 0 {
@@ -172,3 +191,78 @@ top_k_collector :: proc(t: ^Top_K) -> Collector {
 		},
 	}
 }
+
+Merge_Head :: struct {
+	list: int,
+	at:   int,
+}
+
+merge :: proc(lists: [][]Ranked, k: int, out: ^[dynamic]Ranked, allocator := context.temp_allocator) -> Error {
+	if k <= 0 {
+		return .None
+	}
+	heads, err := make([dynamic]Merge_Head, 0, len(lists), allocator)
+	if err != nil {
+		return .Out_Of_Memory
+	}
+	defer delete(heads)
+	head_before :: proc "contextless" (lists: [][]Ranked, a, b: Merge_Head) -> bool {
+		x, y := lists[a.list][a.at], lists[b.list][b.at]
+		if ranks_before(x, y) {
+			return true
+		}
+		if ranks_before(y, x) {
+			return false
+		}
+		return a.list < b.list
+	}
+	push :: proc(heads: ^[dynamic]Merge_Head, lists: [][]Ranked, h: Merge_Head, before: proc "contextless" (lists: [][]Ranked, a, b: Merge_Head) -> bool) {
+		append(heads, h)
+		k := len(heads) - 1
+		for k > 0 {
+			parent := (k - 1) / 2
+			if !before(lists, heads[k], heads[parent]) {
+				break
+			}
+			heads[k], heads[parent] = heads[parent], heads[k]
+			k = parent
+		}
+	}
+	for l, i in lists {
+		if len(l) > 0 {
+			push(&heads, lists, Merge_Head{list = i, at = 0}, head_before)
+		}
+	}
+	produced := 0
+	for produced < k && len(heads) > 0 {
+		top := heads[0]
+		if _, e := append(out, lists[top.list][top.at]); e != nil {
+			return .Out_Of_Memory
+		}
+		produced += 1
+		if top.at + 1 < len(lists[top.list]) {
+			heads[0].at += 1
+		} else {
+			heads[0] = heads[len(heads) - 1]
+			pop(&heads)
+		}
+		n := len(heads)
+		j := 0
+		for {
+			child := 2 * j + 1
+			if child >= n {
+				break
+			}
+			if child + 1 < n && head_before(lists, heads[child + 1], heads[child]) {
+				child += 1
+			}
+			if !head_before(lists, heads[child], heads[j]) {
+				break
+			}
+			heads[j], heads[child] = heads[child], heads[j]
+			j = child
+		}
+	}
+	return .None
+}
+
