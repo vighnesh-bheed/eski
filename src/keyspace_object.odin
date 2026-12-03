@@ -6,6 +6,7 @@ import lt "listtype"
 import st "settype"
 import zt "zsettype"
 import sm "streamtype"
+import vt "vsettype"
 
 keyspace_hash_destroy :: proc "contextless" (object: rawptr) { ht.destroy(cast(ht.Hash)object) }
 keyspace_set_destroy :: proc "contextless" (object: rawptr) { st.destroy(cast(st.Set)object) }
@@ -36,7 +37,8 @@ keyspace_object_length :: proc(kind: Obj_Type, object: rawptr) -> int {
 	case .Set: return st.size(cast(st.Set)object)
 	case .Zset: return zt.length(cast(zt.Zset)object)
 	case .Stream: return int(sm.length(cast(sm.Stream)object))
-	case .Vectorset, .Json:
+	case .Vectorset: return vt.card(cast(vt.Vset)object)
+	case .Json: return json_object_content_memory(cast(^Json_Object)object)
 	}
 	return 0
 }

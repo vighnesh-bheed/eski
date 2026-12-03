@@ -1,8 +1,12 @@
 package main
 
+import ht "hashtype"
 import lb "label"
+import lt "listtype"
+import st "settype"
 import sm "streamtype"
 import vt "vsettype"
+import zt "zsettype"
 
 ERR_LABEL_QUOTA_OOM :: "OOM command not allowed when used memory > 'label-quota'."
 
@@ -44,6 +48,34 @@ object_charged :: #force_inline proc "contextless" (db: ^Db, real, charge: int) 
 	db_used_memory += real
 }
 
+object_chg_of :: proc "contextless" (type: Obj_Type, obj: rawptr) -> int {
+	if obj == nil {
+		return 0
+	}
+	#partial switch type {
+	case .Hash:
+		return ht.Hash(obj).chg
+	case .Set:
+		return st.Set(obj).chg
+	case .List:
+		return lt.List(obj).chg
+	case .Zset:
+		return zt.Zset(obj).chg
+	case .Stream:
+		return stream_chg(sm.Stream(obj))
+	case .Json:
+		return json_object_content_memory(cast(^Json_Object)obj)
+	}
+	return object_acct_of(type, obj)
+}
+
+object_held_of :: #force_inline proc "contextless" (type: Obj_Type, obj: rawptr) -> int {
+	if labels_on {
+		return object_chg_of(type, obj)
+	}
+	return object_acct_of(type, obj)
+}
+
 stream_chg :: proc "contextless" (s: sm.Stream) -> int {
 	if p := sm.charge_slot(s); p != nil {
 		return p^
@@ -58,6 +90,12 @@ stream_chg_store :: proc "contextless" (s: sm.Stream, real: int) -> int {
 	}
 	p^ = sm.charge(s)
 	return p^
+}
+
+label_flush_charged :: proc "contextless" (db: ^Db, vp: ^Val_Handle) {
+	type := vp.slab.info.type
+	obj := rawptr(vp.ref.addr)
+	db.heap_bytes += object_acct_of(type, obj) - object_chg_of(type, obj)
 }
 
 debug_charge_skew :: proc(c: ^Conn, arg: []u8) {
