@@ -1,9 +1,11 @@
 package vsettype
 
 import "core:fmt"
+import "core:log"
 import "core:slice"
 import "core:testing"
 import lbl "../label"
+import "../vmath"
 
 OWNERS_TESTED :: 4
 
@@ -320,4 +322,261 @@ owner_op :: proc(run: ^Owner_Run) -> bool {
 		run.s = nil
 	}
 	return true
+}
+
+owner_check_reader :: proc(run: ^Owner_Run, reader: int, o: Owner) -> bool {
+	t := run.t
+	m := &run.o
+	s := run.s
+	a := run_access(run, reader, o)
+	v, err := view_open(s, &a, &run.sc)
+	testing.expect_value(t, err, Error.None)
+	model_view(m, reader, o, &run.view)
+	run.stats.checks += 1
+	for vp in v.parts {
+		run.stats.shadowed += len(vp.shadow)
+		if vp.part.mode == .Graph {
+			run.stats.graphs += 1
+			if vp.part.owner != SHARED {
+				run.stats.own_graphs += 1
+			}
+		}
+		if vp.part.kind == .Compact {
+			run.stats.compact += 1
+		}
+		if vp.part.owner != SHARED && len(vp.shadow) > 0 {
+			run.stats.cross_shadow += 1
+		}
+		if !testing.expectf(t, vp.part.owner == SHARED || vp.part.owner == o, "reader %d/%d view holds owner %d", reader, o, vp.part.owner) {
+			return false
+		}
+	}
+	ok := testing.expectf(t, view_size(&v) == len(run.view), "reader %d/%d sees %d, model %d", reader, o, view_size(&v), len(run.view))
+	ok = testing.expectf(t, has_visible(s, &a) == (len(run.view) > 0), "reader %d/%d has_visible %v, model %d", reader, o, has_visible(s, &a), len(run.view)) && ok
+	attrs := 0
+	for i in run.view {
+		if m.copies[i].has_attr {
+			attrs += 1
+		}
+	}
+	info := view_info(&v)
+	ok = testing.expectf(t, info.size == len(run.view) && info.attributes_count == attrs, "reader %d/%d info %v, model %d %d", reader, o, info, len(run.view), attrs) && ok
+	elem := quant_elem(m.quant)
+	for name in run.names {
+		ref, found := view_find(&v, bytes_of(name))
+		want := model_resolve(m, reader, o, name)
+		if want < 0 {
+			ok = testing.expectf(t, !found, "reader %d/%d finds hidden %q", reader, o, name) && ok
+			continue
+		}
+		c := &m.copies[want]
+		if !testing.expectf(t, found && ref_label(s, ref) == c.label && ref_owner(s, ref) == c.owner, "reader %d/%d resolves %q to %v, model %d/%d", reader, o, name, ref, c.label, c.owner) {
+			ok = false
+			continue
+		}
+		enc := make([]u8, vmath.elem_vector_bytes(elem, m.dim), context.temp_allocator)
+		norm, _ := vmath.encode(elem, c.vector, enc)
+		raw := ref_raw_embedding(s, ref)
+		ok = testing.expectf(t, string(raw.data) == string(enc) && transmute(u32)raw.norm == transmute(u32)vmath.stored_norm(norm), "reader %d/%d copy of %q holds another vector", reader, o, name) && ok
+		text, has := ref_attribute(s, ref)
+		ok = testing.expectf(t, has == c.has_attr && (!has || text == c.attr), "reader %d/%d attribute of %q is %q", reader, o, name, text) && ok
+	}
+	clear(&run.refs)
+	view_range(&v, {kind = .Min}, {kind = .Max}, -1, &run.refs)
+	sorted := make([dynamic]string, context.temp_allocator)
+	for i in run.view {
+		append(&sorted, m.copies[i].name)
+	}
+	slice.sort_by(sorted[:], proc(a, b: string) -> bool {
+		return lex_compare(transmute([]u8)a, transmute([]u8)b) < 0
+	})
+	same := len(run.refs) == len(sorted)
+	for ref, i in run.refs {
+		same = same && i < len(sorted) && string(ref_name(s, ref)) == sorted[i]
+	}
+	ok = testing.expectf(t, same, "reader %d/%d range differs", reader, o) && ok
+	if len(sorted) > 2 {
+		lo := sorted[1]
+		clear(&run.refs)
+		view_range(&v, {kind = .Exclusive, value = bytes_of(lo)}, {kind = .Inclusive, value = bytes_of(sorted[len(sorted) - 1])}, 2, &run.refs)
+		part_ok := len(run.refs) == min(2, len(sorted) - 2)
+		for ref, i in run.refs {
+			part_ok = part_ok && string(ref_name(s, ref)) == sorted[2 + i]
+		}
+		ok = testing.expectf(t, part_ok, "reader %d/%d bounded range differs", reader, o) && ok
+	}
+	q := make([]f32, m.dim, context.temp_allocator)
+	random_vector(&run.r, q)
+	filter := test_below(&run.r, 3)
+	count := 1 + test_below(&run.r, 12)
+	if len(v.parts) > 0 {
+		words := make([]u64, vmath.query_bytes(&v.parts[0].part.arena) / 8 + 1, context.temp_allocator)
+		qe, encoded := vmath.query_encode(&v.parts[0].part.arena, q, slice.to_bytes(words))
+		testing.expect(t, encoded)
+		expected := make([dynamic]Named_Hit, context.temp_allocator)
+		for i in run.view {
+			c := &m.copies[i]
+			copy_model := Oracle_Copy{name = c.name, label = c.label, vector = c.vector, attr = c.attr, has_attr = c.has_attr, born = c.born}
+			if !oracle_accept(&copy_model, filter) {
+				continue
+			}
+			ref, _ := view_find(&v, bytes_of(c.name))
+			p := ref_part(s, ref)
+			append(&expected, Named_Hit{score = vmath.arena_query_score(&p.arena, qe, ref.slot), name = transmute([]u8)c.name})
+		}
+		slice.sort_by(expected[:], named_better)
+		texts := FILTER_TEXTS
+		for truth in ([]bool{true, false}) {
+			req := Search_Request{kind = .Vector, vector = q, count = count, truth = truth, filter = texts[filter], use_filter = filter > 0}
+			clear(&run.hits)
+			f := view_search(&v, &req, &run.sc, &run.hits)
+			testing.expect_value(t, f.err, Error.None)
+			if !truth && !all_flat(&v) {
+				ok = check_hits_shape(t, s, &v, run.hits[:], count) && ok
+				continue
+			}
+			n := min(count, len(expected))
+			match := len(run.hits) == n
+			for h, i in run.hits {
+				match = match && i < n && string(hit_name(s, h)) == string(expected[i].name) && transmute(u64)h.score == transmute(u64)expected[i].score
+			}
+			ok = testing.expectf(t, match, "reader %d/%d search truth %v filter %d count %d differs: %d hits, %d expected", reader, o, truth, filter, count, len(run.hits), n) && ok
+		}
+	}
+	clear(&run.refs)
+	want := 1 + test_below(&run.r, 6)
+	view_random_distinct(&v, want, &run.refs)
+	seen := make(map[string]bool, context.temp_allocator)
+	good := len(run.refs) == min(want, len(run.view))
+	for ref in run.refs {
+		name := string(ref_name(s, ref))
+		back, found := view_find(&v, transmute([]u8)name)
+		good = good && found && back == ref && !seen[name]
+		seen[name] = true
+	}
+	ok = testing.expectf(t, good, "reader %d/%d sample is not a distinct subset of the view", reader, o) && ok
+	for i in run.view {
+		name := m.copies[i].name
+		if !view_links(&v, bytes_of(name), &run.sc, &run.links) {
+			ok = testing.expectf(t, false, "reader %d/%d has no links for %q", reader, o, name) && ok
+			continue
+		}
+		self, _ := view_find(&v, bytes_of(name))
+		for ref in run.links.refs {
+			back, found := view_find(&v, ref_name(s, ref))
+			ok = testing.expectf(t, ref.part == self.part && ref != self && found && back == ref, "reader %d/%d link of %q is not a resolved copy in its partition", reader, o, name) && ok
+		}
+	}
+	top, has_top := top_visible_scope(s, &a)
+	if len(run.view) == 0 {
+		ok = testing.expectf(t, !has_top || has_scope(s, top.label, top.owner), "reader %d/%d top scope without data", reader, o) && ok
+	} else {
+		ok = testing.expectf(t, has_top && (top.owner == SHARED || top.owner == o) && has_scope(s, top.label, top.owner) && scheme_sees(&run.scheme, reader, top.label), "reader %d/%d top scope %v", reader, o, top) && ok
+	}
+	return ok
+}
+
+owner_check_scopes :: proc(run: ^Owner_Run) -> bool {
+	t := run.t
+	ok := true
+	for id in run.scheme.ids {
+		for k in 0 ..< OWNERS_TESTED {
+			o := Owner(k)
+			want := model_scope_card(&run.o, id, o)
+			ok = testing.expectf(t, has_scope(run.s, id, o) == (want > 0) && scope_card(run.s, id, o) == want, "scope %d/%d holds %d, model %d", id, o, scope_card(run.s, id, o), want) && ok
+			if want == 0 {
+				ok = testing.expectf(t, scope_memory(run.s, id, o) == 0, "empty scope %d/%d has memory", id, o) && ok
+			} else {
+				ok = testing.expectf(t, scope_memory(run.s, id, o) > 0, "scope %d/%d has no memory", id, o) && ok
+			}
+		}
+	}
+	shared := 0
+	for c in run.o.copies {
+		if c.owner == SHARED {
+			shared += 1
+		}
+	}
+	ok = testing.expectf(t, card(run.s) == len(run.o.copies), "card %d model %d", card(run.s), len(run.o.copies)) && ok
+	return ok
+}
+
+owner_oracle_run :: proc(t: ^testing.T, seed: u64, quant: Quant, dim: int, steps: int, levels: int, compartments: int, labels: int, flat: int, shrink: int) {
+	old := limits_set(flat, shrink)
+	defer limits_restore(old)
+	run := new(Owner_Run)
+	defer free(run)
+	run.t = t
+	run.r = Test_Rng{state = seed}
+	scheme_init(&run.scheme, &run.r, levels, compartments, labels, 3)
+	defer scheme_destroy(&run.scheme)
+	for i in 0 ..< len(run.scheme.ids) {
+		row: [OWNERS_TESTED]u64
+		for k in 0 ..< OWNERS_TESTED {
+			row[k] = stream_seed(run.scheme.ids[i]) ~ (u64(k + 1) * 0xA5A5_5A5A_0F0F_F0F1)
+		}
+		append(&run.streams, row)
+	}
+	defer delete(run.streams)
+	run.o = Owner_Model{scheme = &run.scheme, quant = quant, dim = dim}
+	defer owner_model_destroy(&run.o)
+	scratch_init(&run.sc)
+	defer scratch_destroy(&run.sc)
+	defer delete(run.view)
+	defer delete(run.hits)
+	defer delete(run.refs)
+	defer links_destroy(&run.links)
+	defer {
+		for n in run.names {
+			delete(n)
+		}
+		delete(run.names)
+	}
+	for i in 0 ..< 18 {
+		append(&run.names, fmt.aprintf("n%d", i))
+	}
+	append(&run.names, fmt.aprintf(""))
+	append(&run.names, fmt.aprintf("n1\x00"))
+	for step in 0 ..< steps {
+		if !owner_op(run) {
+			break
+		}
+		if run.s != nil && (step % 13 == 0 || step == steps - 1) {
+			if !check_labelled(t, run.s) || !owner_check_scopes(run) {
+				testing.expectf(t, false, "seed %x broke its invariants at step %d", seed, step)
+				break
+			}
+			failed := false
+			for reader in 0 ..< len(run.scheme.ids) {
+				for k in 0 ..< OWNERS_TESTED {
+					if !owner_check_reader(run, reader, Owner(k)) {
+						failed = true
+					}
+				}
+			}
+			if failed {
+				testing.expectf(t, false, "seed %x failed at step %d", seed, step)
+				break
+			}
+		}
+		free_all(context.temp_allocator)
+	}
+	if run.s != nil {
+		destroy(run.s)
+	}
+	st := run.stats
+	log.infof("owner oracle %x %v: %d reader checks, %d refusals (%d naming an own copy), %d forced copies, %d shadowed copies seen, %d graph partitions seen (%d owned), %d compact partitions seen, %d owned partitions with shadows, %d scope drops, %d owner drops", seed, quant, st.checks, st.refused, st.refused_own, st.forced, st.shadowed, st.graphs, st.own_graphs, st.compact, st.cross_shadow, st.scope_drops, st.owner_drops)
+}
+
+@(test)
+owner_views_match_the_model :: proc(t: ^testing.T) {
+	owner_oracle_run(t, 0x0A11CE, .Q8, 4, 900, 3, 2, 6, FLAT_LIMIT_DEFAULT, SHRINK_LIMIT_DEFAULT)
+	owner_oracle_run(t, 0x0B0B, .NOQUANT, 3, 900, 2, 3, 7, FLAT_LIMIT_DEFAULT, SHRINK_LIMIT_DEFAULT)
+	owner_oracle_run(t, 0x0C0FFEE, .BIN, 16, 700, 4, 1, 5, FLAT_LIMIT_DEFAULT, SHRINK_LIMIT_DEFAULT)
+}
+
+@(test)
+owner_views_match_the_model_across_graph_partitions :: proc(t: ^testing.T) {
+	owner_oracle_run(t, 0x0D1CE, .Q8, 4, 1400, 2, 2, 4, 5, 2)
+	owner_oracle_run(t, 0x0E66, .NOQUANT, 5, 1400, 3, 1, 4, 4, 1)
 }
