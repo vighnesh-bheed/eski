@@ -372,7 +372,7 @@ def canonical_unit(name):
         name = name[len("tests/"):]
     if name.endswith(".tcl"):
         name = name[:-len(".tcl")]
-    if name.startswith(("unit/", "integration/")):
+    if name.startswith(("unit/", "integration/", "modules/")):
         return name
     return "unit/" + name
 
@@ -504,14 +504,14 @@ def unit_status(result, row):
     return "ok"
 
 
-def build_unit(row, known, root):
+def build_unit(row, known, root, log_parser=None):
     canonical = row["canonical"]
     if row["action"] == "skip":
         result = new_unit_result()
     else:
         try:
             with open(row["log"], encoding="utf-8", errors="replace") as handle:
-                result = parse_log(handle.read())
+                result = (log_parser or parse_log)(handle.read())
         except OSError:
             result = new_unit_result()
             result["errors"].append({"kind": "missing-log", "reason": "no suite output was captured", "message": row["log"]})
@@ -664,10 +664,10 @@ def compare_baseline(baseline, units):
     }
 
 
-def build_summary(rows, known, root, info, baseline=None, baseline_path=None):
+def build_summary(rows, known, root, info, baseline=None, baseline_path=None, log_parser=None):
     units = {}
     for row in rows:
-        units[display_unit(row["canonical"])] = build_unit(row, known, root)
+        units[display_unit(row["canonical"])] = build_unit(row, known, root, log_parser)
     ran = [u for u in units.values() if u["status"] != "out-of-scope"]
     totals = {
         "units_run": len(ran),
@@ -729,6 +729,11 @@ def render_table(summary):
     return "\n".join(out)
 
 
+def known_list(summary):
+    suite = summary.get("suite") or {}
+    return os.path.basename(suite.get("exclusions_file") or "") or "known-failures.txt"
+
+
 def render_report(summary, summary_path):
     name, tag = suite_identity(summary)
     lines = [render_table(summary), ""]
@@ -754,7 +759,7 @@ def render_report(summary, summary_path):
         base = comparison.get("baseline_suite") or {}
         lines.append("Mode: baseline. The run fails only when a test that passed in %s, recorded with %s, does not pass now." % (
             comparison["path"], suite_label(base.get("name"), base.get("tag"))))
-        lines.append("Strict mode, used when --baseline is not given, fails on any failing test or unit error not listed in known-failures.txt.")
+        lines.append("Strict mode, used when --baseline is not given, fails on any failing test or unit error not listed in %s." % known_list(summary))
         if base.get("tag") != tag:
             lines.append("Warning: the baseline was recorded with %s %s and this run used %s %s." % (
                 base.get("name"), base.get("tag"), name, tag))
@@ -768,7 +773,7 @@ def render_report(summary, summary_path):
             lines.append("  REGRESSION %s::%s (passed %d before, %d now, %s)" % (
                 item["unit"], item["test"], item["baseline_passed"], item["current_passed"], item["now"]))
     else:
-        lines.append("Mode: strict. The run fails on any failing test or unit error not listed in known-failures.txt.")
+        lines.append("Mode: strict. The run fails on any failing test or unit error not listed in %s." % known_list(summary))
         lines.append("Baseline mode, enabled with --baseline <summary.json>, fails only on tests that passed in the baseline and do not pass now.")
         unexpected = summary["unexpected_failures"]
         lines.append("Unexpected failures: %d." % len(unexpected))
@@ -824,8 +829,30 @@ def cmd_check_baseline(args):
     return 0
 
 
+def read_exclusions(path):
+    with open(path, encoding="utf-8") as handle:
+        data = json.load(handle)
+    if not isinstance(data, list):
+        raise ValueError("%s must hold a list of exclusions" % path)
+    out = []
+    for item in data:
+        if not isinstance(item, dict) or not all(isinstance(item.get(k), str) and item.get(k) for k in ("unit", "test", "reason")):
+            raise ValueError("%s: every exclusion needs a unit, a test and a reason" % path)
+        out.append({"unit": item["unit"], "test": item["test"], "reason": item["reason"]})
+    return out
+
+
 def cmd_summarize(args):
     known = read_known(args.known, args.suite_name)
+    exclusions = []
+    if args.exclusions:
+        try:
+            exclusions = read_exclusions(args.exclusions)
+        except (OSError, ValueError) as exc:
+            print("conformance: could not read exclusions: %s" % exc, file=sys.stderr)
+            return 2
+        for item in exclusions:
+            known["tests"].append((canonical_unit(item["unit"]), item["test"]))
     rows = read_meta(args.meta)
     baseline = None
     if args.baseline:
@@ -906,6 +933,10 @@ def main(argv=None):
     p_sum.add_argument("--tags", default="")
     p_sum.add_argument("--server", default="")
     p_sum.add_argument("--tcl", default="")
+    p_sum.add_argument("--exclusions")
+    p_sum.add_argument("--runner", default="")
+    p_sum.add_argument("--extracted", default="")
+    p_sum.add_argument("--titles")
     p_sum.set_defaults(func=cmd_summarize)
     args = parser.parse_args(argv)
     return args.func(args)
