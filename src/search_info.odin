@@ -64,6 +64,61 @@ search_info_content_sizes :: #force_inline proc "contextless" () -> bool {
 }
 
 @(private = "file")
+search_figures :: proc(index: ^Search_Index) -> Search_Figures {
+	n := len(index.spec.definition.fields)
+	figures := Search_Figures {
+		errors = make([]Search_Error_Figures, n + 1, context.temp_allocator),
+		vector_fields = make([]int, n, context.temp_allocator),
+	}
+	visible_only := search_info_content_sizes()
+	if !visible_only {
+		figures.real = index.real.bytes + vt.usable_size(index)
+	}
+	figures.bytes[.Overhead] = index.held
+	measured: Search_Bytes
+	for part in search_partitions(index, search_scope()) {
+		sizes: Search_Bytes
+		live := search_part_counts(index, part, &sizes, figures.vector_fields if visible_only else nil, &figures.blocks)
+		figures.positions += sizes[.Offsets] / SEARCH_OFFSET_CHARGE
+		if !visible_only {
+			figures.real += search_part_real(part)
+			measured += search_part_measured(part)
+			sizes[.Vector] = 0
+			for vector, i in part.vectors {
+				figures.vector_fields[i] += vector.bytes
+				sizes[.Vector] += vector.bytes
+			}
+		}
+		figures.bytes += sizes
+		figures.docs += i64(live.num_docs)
+		figures.max_id += search_part_max_id(part)
+		figures.terms += i64(live.num_terms)
+		figures.records += i64(live.num_records)
+		figures.activity.indexing_ns += part.activity.indexing_ns
+		figures.activity.gc_ns += part.activity.gc_ns
+		figures.activity.gc_cycles += part.activity.gc_cycles
+		figures.activity.gc_bytes += part.activity.gc_bytes
+		if part.activity.gc_last_at > figures.activity.gc_last_at {
+			figures.activity.gc_last_at = part.activity.gc_last_at
+			figures.activity.gc_last_ns = part.activity.gc_last_ns
+		}
+		figures.errors[0].count += i64(part.data.errors.failures)
+		if len(part.error_order) > 0 {
+			search_error_latest(&figures.errors[0], part.error_order[0], part.data.errors)
+			for i in 0 ..< len(part.data.slots) {
+				errors := fi.field_errors(&part.data, i)
+				figures.errors[i + 1].count += i64(errors.failures)
+				search_error_latest(&figures.errors[i + 1], part.error_order[i + 1], errors)
+			}
+		}
+	}
+	if !visible_only {
+		search_figures_real(&figures, measured)
+	}
+	return figures
+}
+
+@(private = "file")
 search_dictionary_real :: proc(d: ^td.Dictionary) -> int {
 	bytes := vt.usable_size(raw_data(d.entries)) + vt.usable_size(raw_data(d.free))
 	if d.tree != nil {
@@ -137,6 +192,38 @@ search_error_latest :: proc(total: ^Search_Error_Figures, tracked: Search_Error_
 		total.text = errors.last_error
 		total.key = errors.last_key
 	}
+}
+
+search_reply_info :: proc(c: ^Conn, index: ^Search_Index) {
+	figures := search_figures(index)
+	spec := &index.spec
+	stop_words := spec.definition.stop_mode != .Default
+	reply_map(c, 34 + int(stop_words))
+	search_info_text(c, "index_name", index.name)
+	reply_simple(c, "index_options")
+	reply_array(c, int(spec.max_text_fields))
+	if spec.max_text_fields {
+		reply_simple(c, "MAXTEXTFIELDS")
+	}
+	reply_simple(c, "index_definition")
+	search_info_definition(c, spec)
+	reply_simple(c, "attributes")
+	reply_array(c, len(spec.definition.fields))
+	for &f, i in spec.definition.fields {
+		search_info_attribute(c, &f, spec.attributes[i], spec.on_json)
+	}
+	search_info_counts(c, figures)
+	search_info_sizes(c, &figures)
+	search_info_activity(c, index, &figures)
+	search_info_gc(c, &figures.activity)
+	search_info_cursors(c, index)
+	if stop_words {
+		search_info_stopwords(c, spec.definition.stop_words)
+	}
+	search_info_dialects(c, index)
+	reply_simple(c, "Index Errors")
+	search_info_errors(c, figures.errors[0], true)
+	search_info_fields(c, index, figures.errors[1:], figures.vector_fields)
 }
 
 @(private = "file")
@@ -299,6 +386,17 @@ search_info_sizes :: proc(c: ^Conn, figures: ^Search_Figures) {
 }
 
 @(private = "file")
+search_info_activity :: proc(c: ^Conn, index: ^Search_Index, figures: ^Search_Figures) {
+	visible_only := labels_on && !access.top
+	search_info_int(c, "hash_indexing_failures", figures.errors[0].count)
+	search_info_double(c, "total_indexing_time", 0 if visible_only else f64(figures.activity.indexing_ns) / 1e6)
+	search_info_int(c, "indexing", 0)
+	search_info_decimal(c, "percent_indexed", "1")
+	search_info_int(c, "number_of_uses", 0 if visible_only else index.uses)
+	search_info_int(c, "cleaning", 0)
+}
+
+@(private = "file")
 search_info_gc :: proc(c: ^Conn, activity: ^Search_Activity) {
 	visible_only := labels_on && !access.top
 	reply_simple(c, "gc_stats")
@@ -315,6 +413,17 @@ search_info_gc :: proc(c: ^Conn, activity: ^Search_Activity) {
 	search_info_double(c, "last_run_time_ms", 0 if visible_only else f64(activity.gc_last_ns) / 1e6)
 	search_info_decimal(c, "gc_numeric_trees_missed", "0")
 	search_info_decimal(c, "gc_blocks_denied", "0")
+}
+
+@(private = "file")
+search_info_cursors :: proc(c: ^Conn, index: ^Search_Index) {
+	reply_simple(c, "cursor_stats")
+	reply_map(c, 4)
+	visible_only := labels_on && !access.top
+	search_info_int(c, "global_idle", i64(ft_cursor_count) if !visible_only else 0)
+	search_info_int(c, "global_total", i64(ft_cursor_count) if !visible_only else 0)
+	search_info_int(c, "index_capacity", ft_config_numbers[.Cursor_Limit])
+	search_info_int(c, "index_total", i64(ft_cursor_count_for_index(index)) if !visible_only else 0)
 }
 
 @(private = "file")
@@ -336,6 +445,16 @@ search_info_stopwords :: proc(c: ^Conn, input: []string) {
 }
 
 @(private = "file")
+search_info_dialects :: proc(c: ^Conn, index: ^Search_Index) {
+	reply_simple(c, "dialect_stats")
+	reply_map(c, 4)
+	visible_only := labels_on && !access.top
+	for name, i in ([4]string{"dialect_1", "dialect_2", "dialect_3", "dialect_4"}) {
+		search_info_int(c, name, i64(!visible_only && (i + 1) in index.dialects))
+	}
+}
+
+@(private = "file")
 search_info_errors :: proc(c: ^Conn, errors: Search_Error_Figures, index: bool) {
 	reply_map(c, 4 if index else 3)
 	search_info_int(c, "indexing failures", errors.count)
@@ -344,5 +463,25 @@ search_info_errors :: proc(c: ^Conn, errors: Search_Error_Figures, index: bool) 
 	reply_bulk_str(c, "N/A" if errors.order == 0 else errors.key)
 	if index {
 		search_info_text(c, "background indexing status", "OK")
+	}
+}
+
+@(private = "file")
+search_info_fields :: proc(c: ^Conn, index: ^Search_Index, errors: []Search_Error_Figures, vector_fields: []int) {
+	reply_simple(c, "field statistics")
+	reply_array(c, len(index.spec.definition.fields))
+	for f, i in index.spec.definition.fields {
+		vector := f.kind == .Vector
+		reply_map(c, 7 if vector else 3)
+		search_info_text(c, "identifier", f.source)
+		search_info_text(c, "attribute", f.name)
+		reply_simple(c, "Index Errors")
+		search_info_errors(c, errors[i], false)
+		if vector {
+			search_info_int(c, "memory", i64(vector_fields[i]))
+			search_info_int(c, "marked_deleted", 0)
+			search_info_int(c, "direct_hnsw_insertions", 0)
+			search_info_int(c, "flat_buffer_size", 0)
+		}
 	}
 }

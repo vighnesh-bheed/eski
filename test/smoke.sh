@@ -4599,6 +4599,11 @@ def run(proto):
     check(len(module) == 13, "resp%d COMMAND LIST FILTERBY MODULE vectorset lists %d commands" % (proto, len(module)))
     search = set(names_of(j.cmd("COMMAND", "LIST", "FILTERBY", "MODULE", "search")))
     json_commands = set(names_of(j.cmd("COMMAND", "LIST", "FILTERBY", "MODULE", "ReJSON")))
+    check(json_commands == {"json." + n for n in ("arrappend", "arrindex", "arrinsert", "arrlen", "arrpop", "arrtrim",
+                             "clear", "debug", "del", "forget", "get", "merge", "mget", "mset",
+                             "numincrby", "nummultby", "numpowby", "objkeys", "objlen", "resp",
+                             "set", "strappend", "strlen", "toggle", "type")},
+          "resp%d COMMAND LIST FILTERBY MODULE ReJSON returned %s" % (proto, sorted(json_commands)))
     module |= search | json_commands
     own = set(n for n in names_of(j.cmd("COMMAND", "LIST")) if n.split("|")[0] in ("label", "context", "owners"))
     extra = len([n for n in module | own if "|" not in n])

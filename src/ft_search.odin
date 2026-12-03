@@ -35,6 +35,14 @@ Search_Query_State :: struct {
 	placed:   bool,
 }
 
+Search_Query_View :: struct {
+	state: Search_Query_State,
+	view: fi.Execution_View,
+	snapshots: []Search_Partition,
+	empty: fi.Index,
+	results: [dynamic]fi.Result,
+}
+
 Search_Distance :: struct {
 	name:  string,
 	value: f64,
@@ -90,8 +98,91 @@ search_query_index :: proc(c: ^Conn, name: string, reader: ow.Scope) -> ^Search_
 	return index
 }
 
+search_query_view_open :: proc(q: ^Search_Query_View, index: ^Search_Index, reader: ow.Scope, timeout_ms: Maybe(i64), in_keys: [][]u8 = nil) -> bool {
+	a := context.temp_allocator
+	q.state = {reader = reader, vis = access.vis, now = hash_now(), payload_field = index.spec.definition.payload_field, on_json = index.spec.on_json}
+	timeout := u64(timeout_ms.? or_else ft_config_numbers[.Timeout])
+	if timeout > 0 {
+		start := mono_posix_ns()
+		q.state.deadline = start + min(timeout, (max(u64) - start) / 1_000_000) * 1_000_000
+	}
+	if in_keys != nil {
+		q.state.keys = make(map[string]bool, max(1, len(in_keys)), a)
+		for key in in_keys {
+			q.state.keys[string(key)] = true
+		}
+	}
+	parts := search_partitions(index, reader)
+	q.snapshots = make([]Search_Partition, len(parts), a)
+	indexes := make([]^fi.Index, max(1, len(parts)), a)
+	q.state.scopes = make(map[^fi.Index]ow.Scope, max(1, len(parts)), a)
+	for part, i in parts {
+		data := &part.data
+		used := part
+		if search_part_snapshot(index, part, &q.snapshots[i]) {
+			data = &q.snapshots[i].data
+			used = &q.snapshots[i]
+		}
+		q.state.limited = q.state.limited || len(used.field_limits) != 0
+		indexes[i] = data
+		q.state.scopes[data] = part.scope
+	}
+	q.state.judged = search_liveness_view(parts[:])
+	if len(parts) == 0 {
+		if fi.init(&q.empty, index.spec.definition) != .None {
+			return false
+		}
+		indexes[0] = &q.empty
+	}
+	q.view = {indexes = indexes, ctx = &q.state, accept = search_accept_document, payload = search_view_payload, screened = labels_on}
+	if q.state.deadline != 0 {
+		q.view.timed_out = search_deadline_sampled
+		q.view.timed_out_now = search_deadline_reached
+	}
+	return true
+}
+
+search_query_view_close :: proc(q: ^Search_Query_View) {
+	for &result in q.results {
+		fi.result_destroy(&result)
+	}
+	for &part in q.snapshots {
+		if part.data.allocator.procedure != nil {
+			search_part_destroy(&part)
+		}
+	}
+	if q.empty.allocator.procedure != nil {
+		fi.destroy(&q.empty)
+	}
+}
+
 search_ranked_window :: proc(sort: ^Search_Sort, knn: bool, scorer: fi.Scorer_Kind) -> bool {
 	return sort.kind == .Score && !knn && !sort.scoped && !sort.desc && !search_order_whole() && !fi.scorer_needs(scorer, .Normalised)
+}
+
+search_view_payload :: proc(ctx: rawptr, data: ^fi.Index, id: u32, key: string) -> string {
+	state := (^Search_Query_State)(ctx)
+	found, _ := search_document_payload(state.scopes[data], key, state.payload_field, state.now, state.on_json)
+	return found
+}
+
+search_document_payload :: proc(scope: ow.Scope, key, name: string, now: u64, on_json: bool = false) -> (string, bool) {
+	if name != "" {
+		if on_json {
+			object := cast(^Json_Object)search_document_exact(scope, key, true)
+			if object != nil {
+				view: Json_Record_View = ---
+				if value := search_json_first(json_read_root(object, &view), name); value != nil {
+					return search_json_scalar(value)
+				}
+			}
+			return "", false
+		}
+		if h := search_hash_exact(scope, key); h != nil {
+			return search_hash_payload(h, name, now)
+		}
+	}
+	return "", false
 }
 
 search_hash_payload :: proc(h: ht.Hash, name: string, now: u64) -> (string, bool) {
@@ -114,6 +205,32 @@ search_deadline_reached :: proc(ctx: rawptr) -> bool {
 		state.expired = true
 	}
 	return state.expired
+}
+
+search_accept_document :: proc(ctx: rawptr, data: ^fi.Index, id: u32, key: string) -> bool {
+	state := (^Search_Query_State)(ctx)
+	if state.keys != nil && !state.keys[key] {
+		return false
+	}
+	if state.seen != data {
+		scope, exists := state.scopes[data]
+		if !exists {
+			return false
+		}
+		state.seen, state.seen_scope = data, scope
+	}
+	scope := state.seen_scope
+	if !search_candidate_live(state, scope, key) {
+		return false
+	}
+	if !labels_on {
+		return true
+	}
+	saved := store_no_touch
+	store_no_touch = true
+	defer store_no_touch = saved
+	db, _, slot := label_resolve(0, transmute([]u8)key, state.reader.label, state.vis, state.reader.owner, false)
+	return slot >= 0 && search_db_scope(db) == scope
 }
 
 search_limit_text_fields :: proc(parsed: ^fq.Parsed, data: ^fi.Index, names: [][]u8) {

@@ -487,3 +487,50 @@ seal_snapshot_state :: proc() -> (plain: bool, previous: bool) {
 	_, use := seal_key_for(h.key_id)
 	return false, use == .Previous
 }
+
+seal_startup_done :: proc() {
+	if !seal_on {
+		return
+	}
+	plain, previous := seal_snapshot_state()
+	if plain {
+		if encryption_adopt_plain {
+			seal_saw_plain = true
+			seal_rewrap_snapshot = true
+		} else {
+			plog(LOG_WARNING, "The data file ", persist_filename(), " is not encrypted and this start does not read it; it can hold data from before encryption-key-file was set, so delete it or start once with encryption-adopt-plain yes")
+		}
+	}
+	if previous {
+		seal_saw_previous = true
+		seal_rewrap_snapshot = true
+	}
+	if encryption_adopt_plain && !seal_saw_plain {
+		seal_refuse_start("encryption-adopt-plain is set but no data file without encryption was found; remove the setting")
+	}
+	if seal_keys.has_previous && !seal_saw_previous {
+		seal_refuse_start("encryption-key-file-previous is set but no data file written with the previous key was found; remove the setting")
+	}
+	if seal_rewrap_aof && aof.state != .Disabled {
+		seal_force_gc = true
+		ok := aof_rewrite_sync()
+		if ok {
+			aof_drain_jobs()
+		}
+		seal_force_gc = false
+		if !ok {
+			seal_refuse_start("the append-only file could not be rewritten under the current encryption key; check the lines above")
+		}
+		plog(LOG_NOTICE, "The append-only file was rewritten under the current encryption key and its older files were removed")
+	}
+	if seal_rewrap_snapshot {
+		if !persist_rdb_save() {
+			seal_refuse_start("the data file ", persist_filename(), " could not be saved under the current encryption key; check the lines above")
+		}
+		plog(LOG_NOTICE, "The data file ", persist_filename(), " was saved again under the current encryption key")
+	}
+	if seal_saw_plain || seal_saw_previous {
+		plog(LOG_WARNING, "Copies and backups of the data files made before this start still hold the data as it was then; delete them, and remove encryption-adopt-plain and encryption-key-file-previous before the next start")
+	}
+	seal_startup_phase = false
+}

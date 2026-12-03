@@ -101,3 +101,36 @@ cmd_ft_dropindex :: proc(c: ^Conn, argv: [][]u8) {
 	}
 	reply_ok(c)
 }
+
+cmd_ft_info :: proc(c: ^Conn, argv: [][]u8) {
+	name := string(argv[1])
+	index := search_find(name, search_scope())
+	if index == nil {
+		search_reply_missing(c, name)
+		return
+	}
+	if !search_acl_allows(c, index) {
+		reply_error(c, ERR_SEARCH_PERMISSIONS)
+		return
+	}
+	if index.uses < max(i64) {
+		index.uses += 1
+	}
+	search_reply_info(c, index)
+}
+
+cmd_ft_list :: proc(c: ^Conn, argv: [][]u8) {
+	if len(argv) != 1 {
+		if len(argv) == 2 && eq_nocase(argv[1], "withclusterstate") {
+			reply_error(c, "ERR FT._LIST does not support WITHCLUSTERSTATE")
+			return
+		}
+		reply_error(c, ERR_SEARCH_UNKNOWN)
+		return
+	}
+	names := search_names(search_scope())
+	reply_set(c, len(names))
+	for name in names {
+		search_reply_string(c, name)
+	}
+}

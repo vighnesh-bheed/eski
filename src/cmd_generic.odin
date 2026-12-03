@@ -408,6 +408,8 @@ copy_object_attach :: proc(dst: ^Entry, key: []u8, kind: Obj_Type, obj: rawptr, 
 		zset_copy_attach(dst, key, obj, extra)
 	case .Stream:
 		stream_copy_attach(dst, obj)
+	case .Json:
+		json_object_attach(dst, cast(^Json_Object)obj)
 	}
 }
 
@@ -436,6 +438,10 @@ cmd_move :: proc(c: ^Conn, argv: [][]u8) {
 		reply_error(c, "ERR source and destination objects are the same")
 		return
 	}
+	if labels_on {
+		move_labelled(c, argv[1], id)
+		return
+	}
 	if !db_move(c.db, dst, argv[1]) {
 		reply_int(c, 0)
 		return
@@ -451,8 +457,52 @@ cmd_move :: proc(c: ^Conn, argv: [][]u8) {
 	reply_int(c, 1)
 }
 
+@(private = "file")
+move_labelled :: proc(c: ^Conn, key: []u8, target: int) {
+	src := cur_db()
+	l := lookup_make(key)
+	tp := label_scope_find(target)
+	if tp != nil && label_live_in(tp, &l) {
+		reply_int(c, 0)
+		return
+	}
+	if _, _, i := label_scope_other(target, key, &l); i >= 0 {
+		reply_int(c, 0)
+		return
+	}
+	if !label_live_in(src, &l) {
+		reply_int(c, 0)
+		return
+	}
+	made, msg := label_scope_make(target, access.id)
+	if msg != "" {
+		reply_error(c, msg)
+		return
+	}
+	label_vset_detach_key(src, key)
+	if !db_move(src, made, key) {
+		reply_int(c, 0)
+		return
+	}
+	pst.dirty += 1
+	fresh_access_clock(made, key)
+	block_signal_existing(made, key)
+	block_note_removed()
+	signal_key_in(key, src)
+	signal_key_in(key, made)
+	notify_in(.Generic, "move_from", key, src)
+	notify_in(.Generic, "move_to", key, made)
+	reply_int(c, 1)
+}
+
 cmd_randomkey :: proc(c: ^Conn, argv: [][]u8) {
-	k, ok := db_random_key()
+	k: string
+	ok: bool
+	if labels_on {
+		k, ok = label_random_key(c.db.id)
+	} else {
+		k, ok = db_random_key()
+	}
 	if !ok {
 		reply_null(c)
 		return
@@ -463,7 +513,11 @@ cmd_randomkey :: proc(c: ^Conn, argv: [][]u8) {
 cmd_keys :: proc(c: ^Conn, argv: [][]u8) {
 	pat := argv[1]
 	all := len(pat) == 1 && pat[0] == '*'
-	db_keys(pat, all)
+	if labels_on {
+		label_keys(c.db.id, pat, all)
+	} else {
+		db_keys(pat, all)
+	}
 	reply_array(c, len(key_scratch))
 	for k in key_scratch {
 		reply_bulk_str(c, k)
@@ -604,7 +658,7 @@ cmd_scan :: proc(c: ^Conn, argv: [][]u8) {
 	if !scan_read_options(c, argv[2:], &req) {
 		return
 	}
-	next := db_scan(cursor, req.count, req.pattern, req.use_pattern)
+	next := label_scan(c.db.id, cursor, req.count, req.pattern, req.use_pattern) if labels_on else db_scan(cursor, req.count, req.pattern, req.use_pattern)
 	if req.typed {
 		scan_filter_by_type(req.want, req.type_known)
 	}

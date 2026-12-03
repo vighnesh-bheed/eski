@@ -21,6 +21,35 @@ owner_used_live :: proc(e: ^Owner_Entry) -> int {
 	return used
 }
 
+owner_quota_check :: proc(cmd: ^Command, spec: ^Cmd_Spec, argv: [][]u8, e: ^Owner_Entry) -> string {
+	if e == nil || spec == nil || .Denyoom not_in spec.flags {
+		return ""
+	}
+	quota := owner_quota_of(e)
+	if quota <= 0 {
+		return ""
+	}
+	used := owner_used_live(e)
+	if i64(used) <= quota {
+		return ""
+	}
+	keys := db_size_of(db_cur)
+	retained := owner_quota_expire(e, db_cur)
+	if db_size_of(db_cur) != keys {
+		if msg := label_write_check(cmd, spec, argv); msg != "" {
+			return msg
+		}
+	}
+	if i64(owner_used_live(e)) - retained <= quota {
+		return ""
+	}
+	evict_in_owner(e, quota, retained)
+	if i64(owner_used_live(e)) - retained > quota {
+		return ERR_OWNER_QUOTA_OOM
+	}
+	return ""
+}
+
 owner_quota_expire :: proc(e: ^Owner_Entry, destination: ^Db) -> i64 {
 	if aof.loading || pst.loading || expiry_deletion_paused() {
 		return 0

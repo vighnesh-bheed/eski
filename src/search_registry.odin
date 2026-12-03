@@ -1,5 +1,6 @@
 package main
 
+import "core:slice"
 import "core:strings"
 import fi "ftindex"
 import lb "label"
@@ -117,6 +118,20 @@ search_find_at :: proc(scopes: map[lb.Id]^Search_Scope, name: string, reader: ow
 			best^ = index
 		}
 	}
+}
+
+search_names :: proc(reader: ow.Scope) -> []string {
+	indexes := search_visible(reader)
+	names := make([dynamic]string, 0, len(indexes), context.temp_allocator)
+	seen := make(map[string]bool, context.temp_allocator)
+	for index in indexes {
+		if index.name not_in seen {
+			seen[index.name] = true
+			append(&names, index.name)
+		}
+	}
+	slice.sort(names[:])
+	return names[:]
 }
 
 search_index_create :: proc(name: string, scope: ow.Scope, spec: Search_Create, scan := true) -> ^Search_Index {
@@ -239,4 +254,43 @@ search_release_empty_registry :: proc() {
 	} else if cap(search_registry) / 4 > len(search_registry) {
 		shrink(&search_registry)
 	}
+}
+
+search_flush :: proc(dbi: int, all: bool) -> i64 {
+	if (len(search_registry) == 0 && len(search_aliases) == 0) || (labels_on && !all && dbi != 0) {
+		return 0
+	}
+	scope := search_scope()
+	if owners_on && owner_user() {
+		search_owner_parts_clear(access.owner_entry, access.label_top)
+	}
+	all_scopes := !labels_on || (access.top && (!owners_on || (!owner_user() && !access.owner_named)))
+	alias_count := search_alias_flush(scope, all_scopes)
+	selected := make([dynamic]^Search_Index, context.temp_allocator)
+	if all_scopes {
+		for _, scopes in search_registry {
+			for _, bucket in scopes {
+				for _, index in bucket.indexes {
+					append(&selected, index)
+				}
+			}
+		}
+	} else {
+		scopes, found := search_registry[scope.owner]
+		if !found {
+			return alias_count
+		}
+		for marking, bucket in scopes {
+			if marking != scope.label && !(owners_on && access.label_top) {
+				continue
+			}
+			for _, index in bucket.indexes {
+				append(&selected, index)
+			}
+		}
+	}
+	for index in selected {
+		search_index_drop(index, false)
+	}
+	return alias_count + i64(len(selected))
 }

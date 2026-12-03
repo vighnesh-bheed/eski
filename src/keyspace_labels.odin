@@ -289,6 +289,30 @@ label_vt_access :: proc() -> vt.Access {
 	return vt.Access{label = access.id, visibility = access.vis, table = &label_table, stream = &s.vset, top = access.top}
 }
 
+keyspace_label_enter :: #force_inline proc(c: ^Conn, cmd: ^Command, argv: [][]u8) -> string {
+	if cmd.handler == cmd_get && label_enter_get(c) {
+		return ""
+	}
+	return keyspace_label_enter_full(c, cmd, argv)
+}
+
+keyspace_label_enter_full :: proc(c: ^Conn, cmd: ^Command, argv: [][]u8) -> string {
+	if aof.feed {
+		aof_skips_reset()
+	}
+	if owner_user() && access.owner_entry != nil {
+		memo := &c.label.memos.seed if c.label != nil else nil
+		owner_stream_load(access.owner_entry, access.id, memo)
+	} else {
+		label_stream_load(access.id)
+	}
+	label_active = true
+	if c.db == nil {
+		return ""
+	}
+	return label_step(c.db, cmd, argv)
+}
+
 keyspace_label_leave :: #force_inline proc() {
 	label_active = false
 	if owners_on && len(owner_touched) > 0 {
@@ -371,6 +395,62 @@ label_enter_get :: #force_inline proc(c: ^Conn) -> bool {
 	label_active = true
 	label_cmd_writes = false
 	return true
+}
+
+label_step :: proc(home: ^Db, cmd: ^Command, argv: [][]u8) -> string {
+	if search_metadata_command(cmd) {
+		db_cur = home
+		label_cmd_writes = true
+		return ERR_OWNER_INVALID if owners_on && access.owner == ow.EVERY else ""
+	}
+	dbi := home.id
+	user := owner_user()
+	own := label_command_partition(dbi, user)
+	owner_touch_db(own)
+	db_cur = own
+	spec := label_spec(cmd, argv)
+	writes := label_command_writes(cmd, spec)
+	label_cmd_writes = writes
+	if !writes {
+		return ""
+	}
+	if owners_on && access.owner == ow.EVERY {
+		return ERR_OWNER_INVALID
+	}
+	if spec != nil {
+		if msg := label_write_check(cmd, spec, argv); msg != "" {
+			return msg
+		}
+	}
+	if own.role & LABEL_ROLE_SENTINEL != 0 {
+		if user {
+			if access.owner_entry == nil {
+				return ERR_OWNER_INVALID
+			}
+			p, ok := owner_part_make(access.owner_entry, dbi, access.id)
+			if !ok {
+				return ERR_OWNER_PARTITIONS
+			}
+			db_cur = owner_db(p)
+			owner_touch(db_cur)
+		} else {
+			p, ok := label_part_make(dbi, access.id)
+			if !ok {
+				return ERR_LABEL_PARTITIONS
+			}
+			db_cur = p
+		}
+	}
+	if user {
+		if msg := owner_quota_check(cmd, spec, argv, access.owner_entry); msg != "" {
+			return msg
+		}
+	} else if label_quota_active() {
+		if msg := label_quota_check(cmd, spec, argv); msg != "" {
+			return msg
+		}
+	}
+	return ""
 }
 
 label_write_check :: proc(cmd: ^Command, spec: ^Cmd_Spec, argv: [][]u8) -> string {
@@ -556,6 +636,13 @@ label_scope_part :: proc(dbi: int, reader: lb.Id, o: ow.Owner) -> (own: ^Db, e: 
 	return label_part(dbi, reader), nil
 }
 
+label_scope_other :: proc(dbi: int, key: []u8, l: ^Lookup) -> (p: ^Db, t: ^Table, i: int) {
+	if owner_user() {
+		return owner_locate_other(dbi, key, l, access.id, access.owner_entry, access.vis)
+	}
+	return label_locate_other(dbi, key, l, access.id, access.vis)
+}
+
 label_scope_find :: proc(dbi: int) -> ^Db {
 	own, _ := label_scope_part(dbi, access.id, vset_scope_owner())
 	return own
@@ -579,6 +666,32 @@ label_resolve :: proc(dbi: int, key: []u8, reader: lb.Id, vis: ^lb.Visibility, o
 		return owner_locate_other(dbi, key, &l, reader, e, vis, note_skipped)
 	}
 	return label_locate_other(dbi, key, &l, reader, vis, note_skipped)
+}
+
+label_key_state :: proc(dbi: int, key: []u8, reader: lb.Id, o := ow.SHARED) -> (exists: bool, expired: bool) {
+	vis := access_visibility(reader)
+	l := lookup_make(key)
+	own_stale := false
+	own, e := label_scope_part(dbi, reader, o)
+	if own != nil && db_size_of(own) > 0 {
+		t, i := db_locate_slot(own, &l)
+		if i >= 0 {
+			if label_slot_live(own, t, i) {
+				return true, false
+			}
+			own_stale = true
+		}
+	}
+	j: int
+	if owners_on && ow.is_user(o) {
+		_, _, j = owner_locate_other(dbi, key, &l, reader, e, vis)
+	} else {
+		_, _, j = label_locate_other(dbi, key, &l, reader, vis)
+	}
+	if j >= 0 {
+		return true, false
+	}
+	return own_stale, own_stale
 }
 
 label_entry_foreign :: #force_inline proc "contextless" (e: ^Entry) -> bool {
@@ -921,6 +1034,72 @@ label_vset_flush_one :: proc(db: ^Db, vp: ^Val_Handle) {
 	if label_vset_alone(db, s) {
 		db.heap_bytes += vt.memory_usage(s) - vt.charges_total(s)
 	}
+}
+
+label_copy_target :: proc(dbi: int, key: []u8, replace: bool) -> (target: ^Db, refusal: string, occupied: bool) {
+	l := lookup_make(key)
+	if owner_user() {
+		e := access.owner_entry
+		if e == nil {
+			return nil, ERR_OWNER_INVALID, false
+		}
+		op := owner_space_part(owner_space_of(e, dbi), access.id)
+		if op == nil || !label_live_in(owner_db(op), &l) {
+			if other, _, i := owner_locate_other(dbi, key, &l, access.id, e, access.vis); i >= 0 {
+				if !replace {
+					return nil, "", true
+				}
+				return nil, label_in_use_text(ERR_LABEL_NAME_IN_USE, other.label, other.owner), false
+			}
+		}
+		made, ok := owner_part_make(e, dbi, access.id)
+		if !ok {
+			return nil, ERR_OWNER_PARTITIONS, false
+		}
+		owner_touch(owner_db(made))
+		return owner_db(made), "", false
+	}
+	own := label_part(dbi, access.id)
+	if own == nil || !label_live_in(own, &l) {
+		if other, _, i := label_locate_other(dbi, key, &l, access.id, access.vis); i >= 0 {
+			if !replace {
+				return nil, "", true
+			}
+			return nil, label_in_use_text(ERR_LABEL_NAME_IN_USE, other.label), false
+		}
+	}
+	p, ok := label_part_make(dbi, access.id)
+	if !ok {
+		return nil, ERR_LABEL_PARTITIONS, false
+	}
+	return p, "", false
+}
+
+label_flush :: proc(home: ^Db, all: bool, lazy: bool) -> i64 {
+	if owners_on {
+		return owner_flush(home, all, lazy)
+	}
+	removed: i64 = 0
+	n := len(db_parts)
+	for k in 0 ..< n {
+		p := db_parts[k]
+		if !all && p.id != home.id {
+			continue
+		}
+		if !access.top && p.label != access.id {
+			continue
+		}
+		removed += i64(db_size_of(p))
+		watch_flush(p)
+		db_flush_in(p, lazy)
+		if !access.top {
+			label_tracking_flush(p.label)
+		}
+	}
+	if access.top {
+		tracking_flush()
+	}
+	return removed
 }
 
 label_block_scan_db :: proc(dbi: int) {

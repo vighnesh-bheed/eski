@@ -109,6 +109,34 @@ label_used :: proc(id: lb.Id) -> int {
 	return total
 }
 
+label_quota_check :: proc(cmd: ^Command, spec: ^Cmd_Spec, argv: [][]u8) -> string {
+	if spec == nil || .Denyoom not_in spec.flags {
+		return ""
+	}
+	quota, ok := label_quotas[access.id]
+	if !ok {
+		return ""
+	}
+	if label_used(access.id) <= quota {
+		return ""
+	}
+	keys := db_size_of(db_cur)
+	label_quota_expire(access.id)
+	if db_size_of(db_cur) != keys {
+		if msg := label_write_check(cmd, spec, argv); msg != "" {
+			return msg
+		}
+	}
+	if label_used(access.id) <= quota {
+		return ""
+	}
+	evict_in_label(access.id, quota)
+	if label_used(access.id) > quota {
+		return ERR_LABEL_QUOTA_OOM
+	}
+	return ""
+}
+
 label_quota_expire :: proc(id: lb.Id) {
 	if aof.loading || pst.loading || expiry_deletion_paused() {
 		return

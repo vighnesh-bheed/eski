@@ -25,6 +25,18 @@ cmd_copy :: proc(c: ^Conn, argv: [][]u8) {
 		reply_int(c, 0)
 		return
 	}
+	if labels_on {
+		labelled, refusal, occupied := label_copy_target(target.id, destination, replace)
+		if occupied {
+			reply_int(c, 0)
+			return
+		}
+		if refusal != "" {
+			reply_error(c, refusal)
+			return
+		}
+		target = labelled
+	}
 	exists := db_find_in(target, destination) != nil
 	if exists && !replace {
 		reply_int(c, 0)

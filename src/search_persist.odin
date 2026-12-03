@@ -246,6 +246,21 @@ search_write_record :: proc(w: ^rdb.Writer, mode: Access_Mode, labelled: bool, s
 	return !w.failed
 }
 
+search_write_rdb :: proc(w: ^rdb.Writer, mode: Access_Mode, labelled: bool) -> bool {
+	for index in search_definitions_ordered() {
+		if !search_write_record(w, mode, labelled, index.scope, SEARCH_RDB_VERSION, index.age, search_create_args_saved(index)) {
+			return false
+		}
+	}
+	for alias in search_aliases_ordered() {
+		args := [3]string{"FT.ALIASADD", alias.name, ft_int_text(i64(alias.target.age))}
+		if !search_write_record(w, mode, labelled, alias.scope, SEARCH_RDB_ALIAS_VERSION, alias.age, args[:]) {
+			return false
+		}
+	}
+	return true
+}
+
 @(private = "file")
 search_rdb_get_text :: proc(r: ^rdb.Reader, limit: u64, allocator: runtime.Allocator) -> (string, bool) {
 	op, got := access_len(r)
@@ -353,6 +368,13 @@ search_read_rdb :: proc(r: ^rdb.Reader, load: ^Search_Load) -> string {
 	return ""
 }
 
+search_rdb_conflicts :: proc(load: ^Search_Load) -> bool {
+	latest := load.aliases[len(load.aliases) - 1].name if load.last_alias else load.entries[len(load.entries) - 1].name
+	scope := ow.Scope{latest.label, ow.SHARED}
+	bucket := search_aliases[scope]
+	return search_find_exact(latest.name, scope) != nil || (bucket != nil && bucket.names[latest.name] != nil)
+}
+
 search_load_scope :: proc(name: Search_Load_Name) -> (ow.Scope, bool) {
 	scope := ow.Scope{label = name.label, owner = ow.SHARED}
 	if name.owner != "" {
@@ -363,4 +385,63 @@ search_load_scope :: proc(name: Search_Load_Name) -> (ow.Scope, bool) {
 		scope.owner = e.number
 	}
 	return scope, true
+}
+
+search_load_drop_name :: proc(name: string, scope: ow.Scope) {
+	if index := search_find_exact(name, scope); index != nil {
+		search_index_drop(index, false)
+	}
+	if bucket := search_aliases[scope]; bucket != nil {
+		if alias := bucket.names[name]; alias != nil {
+			search_alias_drop(alias)
+		}
+	}
+}
+
+search_restore_rdb :: proc(load: ^Search_Load, replace: bool) -> string {
+	if !replace && u64(len(load.entries) + len(load.aliases)) >= max(u64) - search_age {
+		return "the search index creation order is full"
+	}
+	for &entry in load.entries {
+		scope, ok := search_load_scope(entry.name)
+		if !ok {
+			return "the file has more search owners than the server's owner table holds"
+		}
+		entry.scope = scope
+	}
+	for &entry in load.aliases {
+		scope, ok := search_load_scope(entry.name)
+		if !ok {
+			return "the file has more search owners than the server's owner table holds"
+		}
+		entry.scope = scope
+	}
+	if replace {
+		search_definitions_clear()
+	}
+	targets := make(map[u64]^Search_Index, context.temp_allocator)
+	for &entry in load.entries {
+		if !replace {
+			search_load_drop_name(entry.name.name, entry.scope)
+		}
+		index := search_index_create(entry.name.name, entry.scope, entry.spec, scan = false)
+		targets[entry.age] = index
+		if replace {
+			index.age = entry.age
+			search_age = index.age
+		}
+	}
+	for &entry in load.aliases {
+		if !replace {
+			search_load_drop_name(entry.name.name, entry.scope)
+		}
+		age := search_age
+		alias := search_alias_create(entry.name.name, entry.scope, targets[entry.target_age])
+		if replace {
+			alias.age = entry.age
+			search_age = max(age, alias.age)
+		}
+	}
+	search_rebuild_db0()
+	return ""
 }

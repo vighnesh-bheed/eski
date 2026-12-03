@@ -247,6 +247,10 @@ cmd_time :: proc(c: ^Conn, argv: [][]u8) {
 }
 
 cmd_dbsize :: proc(c: ^Conn, argv: [][]u8) {
+	if labels_on {
+		reply_int(c, i64(label_dbsize(c.db.id)))
+		return
+	}
 	reply_int(c, i64(db_size()))
 }
 
@@ -261,7 +265,9 @@ flush_generic :: proc(c: ^Conn, argv: [][]u8, all: bool) {
 	}
 	blocking := !lazy && c.fd >= 0 && c.kind == .Redis && .Multi not_in c.txf && !deny_blocking
 	removed: i64 = 0
-	if all {
+	if labels_on {
+		removed = label_flush(c.db, all, lazy || blocking)
+	} else if all {
 		removed = persist_total_keys()
 		watch_flush(nil)
 		db_flush_all(lazy || blocking)
@@ -270,6 +276,7 @@ flush_generic :: proc(c: ^Conn, argv: [][]u8, all: bool) {
 		watch_flush(c.db)
 		db_flush_in(c.db, lazy || blocking)
 	}
+	removed += search_flush(c.db.id, all)
 	block_note_removed()
 	if !labels_on {
 		tracking_flush()

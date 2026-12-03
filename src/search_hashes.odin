@@ -111,6 +111,16 @@ search_document_live :: proc(value: rawptr, on_json: bool, now: u64) -> bool {
 	return search_hash_live(ht.Hash(value), now)
 }
 
+search_partitions :: proc(index: ^Search_Index, reader: ow.Scope) -> [dynamic]^Search_Partition {
+	parts := make([dynamic]^Search_Partition, context.temp_allocator)
+	for scope, part in index.partitions {
+		if !labels_on || scope_sees(reader, scope) {
+			append(&parts, part)
+		}
+	}
+	return parts
+}
+
 search_prefix_matches :: proc "contextless" (index: ^Search_Index, name: string) -> bool {
 	for prefix in index.spec.prefixes {
 		if len(prefix) <= len(name) && name[:len(prefix)] == prefix {
@@ -646,6 +656,20 @@ search_rebuild_schema :: proc(index: ^Search_Index, old_count: int, skip: bool) 
 	}
 }
 
+search_rebuild_db0 :: proc() {
+	if len(search_registry) == 0 {
+		return
+	}
+	for _, scopes in search_registry {
+		for _, bucket in scopes {
+			for _, index in bucket.indexes {
+				search_parts_clear(index)
+				search_scan(index)
+			}
+		}
+	}
+}
+
 search_delete_documents :: proc(index: ^Search_Index) {
 	part := index.partitions[index.scope]
 	if part == nil {
@@ -673,6 +697,30 @@ search_delete_documents :: proc(index: ^Search_Index) {
 	block_note_removed()
 }
 
+search_part_snapshot :: proc(index: ^Search_Index, part, snapshot: ^Search_Partition) -> bool {
+	db := search_scope_db(part.scope)
+	if dt.count(&part.data.docs) == 0 || db == nil || (db.expires == 0 && ht.registry_len(db.hreg) == 0) {
+		return false
+	}
+	now := hash_now()
+	if judged, lapsed := search_liveness_judge(part, db, now); judged {
+		if lapsed {
+			search_part_init(snapshot, part.scope, index)
+			search_part_copy_live(part, snapshot, db, now)
+		}
+		return lapsed
+	}
+	for name in part.data.docs.keys {
+		value, _ := search_document_in(db, name, index.spec.on_json)
+		if value == nil || (!index.spec.on_json && ht.registered_expire(ht.Hash(value)) < now) {
+			search_part_init(snapshot, part.scope, index)
+			search_part_copy_live(part, snapshot, db, now)
+			return true
+		}
+	}
+	return false
+}
+
 @(private = "file")
 search_part_copy_live :: proc(part, copy: ^Search_Partition, db: ^Db, now: u64, field_limit := max(int)) {
 	if db == nil {
@@ -688,4 +736,27 @@ search_part_copy_live :: proc(part, copy: ^Search_Partition, db: ^Db, now: u64, 
 			search_part_add(copy, doc.key, value, now, false, min(field_limit, limit) if has_limit else field_limit)
 		}
 	}
+}
+
+search_part_counts :: proc(index: ^Search_Index, part: ^Search_Partition, sizes: ^Search_Bytes = nil, vector_fields: []int = nil, blocks: ^int = nil) -> fi.Info {
+	counts := fi.info(&part.data)
+	measure := part
+	snapshot: Search_Partition
+	if search_part_snapshot(index, part, &snapshot) {
+		visible := fi.info(&snapshot.data)
+		counts.num_docs = visible.num_docs
+		counts.num_terms = visible.num_terms
+		counts.num_records = visible.num_records
+		measure = &snapshot
+	}
+	if sizes != nil {
+		sizes^ = search_part_charge_bytes(measure, vector_fields)
+	}
+	if blocks != nil {
+		blocks^ += fi.blocks(&measure.data)
+	}
+	if measure == &snapshot {
+		search_part_destroy(&snapshot)
+	}
+	return counts
 }

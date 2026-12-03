@@ -2,6 +2,7 @@ package main
 
 import "base:runtime"
 import dt "doctable"
+import ht "hashtype"
 import ow "owner"
 
 SEARCH_LIVENESS_AUDIT :: #config(SEARCH_LIVENESS_AUDIT, false)
@@ -159,6 +160,109 @@ search_hook_context :: proc "contextless" () -> runtime.Context {
 		c.allocator = runtime.Allocator{search_hook_counted, nil}
 	}
 	return c
+}
+
+@(private = "file")
+search_keys_lapsed :: proc(part: ^Search_Partition, db: ^Db, now: u64) -> bool {
+	if db.expires == 0 {
+		return false
+	}
+	for len(part.due) > 0 {
+		top := part.due[0]
+		if top.at > i64(now) {
+			return false
+		}
+		if doc := dt.get(&part.data.docs, top.id); doc != nil && search_key_due(db, doc.key) == top.at {
+			return true
+		}
+		last := pop(&part.due)
+		if len(part.due) > 0 {
+			part.due[0] = last
+			due_down(part.due[:], 0)
+		}
+		search_live_note(.Popped)
+	}
+	return false
+}
+
+@(private = "file")
+search_fields_lapsed :: proc(part: ^Search_Partition, db: ^Db, now: u64) -> (known, lapsed: bool) #no_bounds_check {
+	reg := db.hreg
+	if ht.registry_len(reg) == 0 {
+		return true, false
+	}
+	budget := dt.count(&part.data.docs) + SEARCH_DUE_SLACK
+	stack: [64]int
+	depth := 1
+	for depth > 0 {
+		depth -= 1
+		i := stack[depth]
+		item := reg.items[i]
+		if item.expire >= now {
+			continue
+		}
+		if budget == 0 {
+			return false, false
+		}
+		budget -= 1
+		search_live_note(.Registry)
+		ref := ht.key_ref(item.h)
+		if ref == nil {
+			return false, false
+		}
+		if _, found := dt.lookup(&part.data.docs, string(hash_key_ref_bytes(ref))); found {
+			return true, true
+		}
+		if left := 2 * i + 1; left < reg.len {
+			stack[depth] = left
+			depth += 1
+			if left + 1 < reg.len {
+				stack[depth] = left + 1
+				depth += 1
+			}
+		}
+	}
+	return true, false
+}
+
+search_liveness_scan :: proc(part: ^Search_Partition, now: u64) -> bool {
+	search_live_note(.Scanned)
+	for name in part.data.docs.keys {
+		value, _ := search_document_with_deadline(part.scope, name, part.on_json)
+		if value == nil || (!part.on_json && ht.registered_expire(ht.Hash(value)) < now) {
+			return true
+		}
+	}
+	return false
+}
+
+search_liveness_judge :: proc(part: ^Search_Partition, db: ^Db, now: u64) -> (judged, lapsed: bool) {
+	if labels_on || search_live_keyspace() {
+		return false, false
+	}
+	search_live_note(.Judged)
+	judged, lapsed = true, search_keys_lapsed(part, db, now)
+	if !lapsed && !part.on_json {
+		judged, lapsed = search_fields_lapsed(part, db, now)
+	}
+	when SEARCH_LIVENESS_AUDIT {
+		if judged && lapsed != search_liveness_scan(part, now) {
+			store_fatal("search liveness audit: the index and the keyspace disagree about a partition")
+		}
+	}
+	return
+}
+
+search_liveness_view :: proc(parts: []^Search_Partition) -> bool {
+	if labels_on || search_live_keyspace() {
+		return false
+	}
+	for part in parts {
+		if search_scope_db(part.scope) == nil {
+			return false
+		}
+	}
+	return true
 }
 
 search_candidate_live :: proc(state: ^Search_Query_State, scope: ow.Scope, key: string) -> bool {

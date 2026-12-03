@@ -5,7 +5,9 @@ import "base:runtime"
 import "core:crypto/blake2b"
 import "core:sys/linux"
 import ht "hashtype"
+import lb "label"
 import lt "listtype"
+import ow "owner"
 import "rdb"
 import lr "lua_runtime"
 import st "settype"
@@ -428,10 +430,24 @@ persist_write_table :: proc(w: ^rdb.Writer, db: ^Db, lru: bool, lfu: bool, proce
 persist_write_rdb :: proc(w: ^rdb.Writer, aof_base: bool = false) -> bool {
 	persist_seed_written = false
 	rdb.put_header(w, persist_unix_now(), i64(mem_used()), aof_base)
+	mode, labelled := access_save_mode()
+	if labelled && !access_write_header(w, mode) {
+		return false
+	}
+	if !search_write_rdb(w, mode, labelled) {
+		return false
+	}
 	lua_libraries_save(w)
 	processed: i64 = 0
 	lru := persist_policy_lru()
 	lfu := persist_policy_lfu()
+	if labelled {
+		if !access_write_dbs(w, lru, lfu) {
+			return false
+		}
+		rdb.put_trailer(w)
+		return rdb.writer_flush(w)
+	}
 	for &db, id in dbs {
 		size := db_size_of(&db)
 		if size == 0 {
@@ -858,6 +874,7 @@ persist_attach :: proc(e: ^Entry, key: []u8, v: Loaded_Value) {
 	case .Vectorset:
 		vset_attach(e, cast(vt.Vset)v.obj)
 	case .Json:
+		json_object_attach(e, cast(^Json_Object)v.obj)
 	}
 }
 
@@ -1337,6 +1354,37 @@ persist_load_stream :: proc(r: ^rdb.Reader, merge: bool, preserve_libraries: boo
 			if !rdb.ok(r) {
 				persist_load_failed(r)
 			}
+			if id == ACCESS_MODULE_ID {
+				search_past_definitions ||= access_ld.active
+				msg, refusal := access_load_module(r)
+				if refusal {
+					return persist_refuse(msg)
+				}
+				if !rdb.ok(r) {
+					persist_load_failed(r)
+				}
+				if msg != "" {
+					persist_fail_with(r, msg)
+				}
+				persist_past_aux = true
+				continue
+			}
+			if id == SEARCH_RDB_MODULE {
+				if labels_on && !access_ld.active {
+					return persist_refuse(LABEL_STARTUP_FILE)
+				}
+				if search_past_definitions {
+					persist_fail_with(r, "the file has a search definition after the data records begin")
+				}
+				if msg := search_read_rdb(r, &search_load); msg != "" {
+					persist_fail_with(r, msg)
+				}
+				if preserve_libraries && !merge && search_rdb_conflicts(&search_load) {
+					plog(LOG_WARNING, "A loaded search index definition already exists")
+					return .Failed
+				}
+				continue
+			}
 			name: [9]u8
 			persist_fail_with(r, "the file carries auxiliary data of unknown module type '", rdb.module_name_by_id(id, &name), "'")
 		case rdb.OPCODE_FUNCTION2:
@@ -1377,44 +1425,94 @@ persist_load_stream :: proc(r: ^rdb.Reader, merge: bool, preserve_libraries: boo
 			if !kgood {
 				persist_load_failed(r)
 			}
-			v := persist_load_object(r, t, deep)
-			if r.status == .Empty_Key {
-				r.status = .Ok
-				persist_log_empty_key(key)
-				pst.last_load_empty += 1
-				expire, hint = -1, {}
-				continue
+			if access_ld.active {
+				if !access_load_in_part() {
+					persist_fail_key(r, "the file holds key ", key, " outside any partition")
+				}
 			}
-			if !rdb.ok(r) {
+			scoped_module := access_ld.active && t == rdb.TYPE_MODULE_2
+			module_id := persist_module_id(r) if scoped_module else 0
+			if scoped_module && !rdb.ok(r) {
 				persist_value_failed(r, key, t)
 			}
-			keys_seen += 1
-			if persist_skip_expired && expire != -1 && expire < now_ms {
-				persist_free_loaded(v)
-				pst.last_load_expired += 1
-				expire, hint = -1, {}
-				continue
-			}
-			due := expire if expire != -1 else 0
-			e, created := db_upsert_timed_in(db, key, due)
-			if !created {
-				if !merge {
-					l: Log_Line
-					persist_fail_begin(&l, r)
-					ll_str(&l, "duplicated key ")
-					persist_ll_key(&l, key)
-					ll_str(&l, " in database ")
-					ll_int(&l, i64(db.id))
-					persist_fail_end(&l)
+			if scoped_module && vset_rdb_module(module_id) {
+				keys_seen += 1
+				if persist_skip_expired && expire != -1 && expire < now_ms {
+					aof_load_expired(db.id, key)
+					if _, read := access_load_vset(r, key, module_id, false); !read {
+						persist_value_failed(r, key, t)
+					}
+					if access_load_dead(key) {
+						persist_fail_duplicate(r, key, db.id)
+					}
+					pst.last_load_expired += 1
+					expire, hint = -1, {}
+					continue
 				}
-				db_remove_in(db, key)
-				e, _ = db_upsert_timed_in(db, key, due)
+				s, read := access_load_vset(r, key, module_id, true)
+				if !read {
+					persist_value_failed(r, key, t)
+				}
+				part, msg, duplicate := access_load_target(key)
+				if duplicate {
+					persist_fail_duplicate(r, key, db.id)
+				}
+				if msg != "" {
+					persist_fail_with(r, msg)
+				}
+				e, created := access_load_presence(part, key, expire if expire != -1 else 0, s)
+				if !created {
+					persist_fail_duplicate(r, key, part.id)
+				}
+				persist_load_settled(e, expire, hint)
+			} else {
+				v := persist_load_module(r, module_id) if scoped_module else persist_load_object(r, t, deep)
+				if r.status == .Empty_Key {
+					r.status = .Ok
+					persist_log_empty_key(key)
+					pst.last_load_empty += 1
+					expire, hint = -1, {}
+					continue
+				}
+				if !rdb.ok(r) {
+					persist_value_failed(r, key, t)
+				}
+				keys_seen += 1
+				if persist_skip_expired && expire != -1 && expire < now_ms {
+					aof_load_expired(db.id, key)
+					persist_free_loaded(v)
+					if access_ld.active && access_load_dead(key) {
+						persist_fail_duplicate(r, key, db.id)
+					}
+					pst.last_load_expired += 1
+					expire, hint = -1, {}
+					continue
+				}
+				due := expire if expire != -1 else 0
+				target := db
+				if access_ld.active {
+					part, msg, duplicate := access_load_target(key)
+					if duplicate {
+						persist_free_loaded(v)
+						persist_fail_duplicate(r, key, db.id)
+					}
+					if msg != "" {
+						persist_free_loaded(v)
+						persist_fail_with(r, msg)
+					}
+					target = part
+				}
+				e, created := db_upsert_timed_in(target, key, due)
+				if !created {
+					if !merge {
+						persist_fail_duplicate(r, key, target.id)
+					}
+					db_remove_in(target, key)
+					e, _ = db_upsert_timed_in(target, key, due)
+				}
+				persist_attach(e, key, v)
+				persist_load_settled(e, expire, hint)
 			}
-			persist_attach(e, key, v)
-			if expire != -1 {
-				entry_set_expire(e, expire)
-			}
-			persist_apply_access_hint(e, hint)
 			pst.last_load_loaded += 1
 			expire, hint = -1, {}
 			if cfg.key_load_delay != 0 {
@@ -1451,6 +1549,35 @@ persist_load_stream :: proc(r: ^rdb.Reader, merge: bool, preserve_libraries: boo
 				persist_fail_end(&l)
 			}
 		}
+	}
+	if !seal_snapshot_done(r, r.seal) {
+		return .Failed
+	}
+	if access_ld.active {
+		if persist_seed_found {
+			persist_fail_with(r, "the file has a vector set seed field outside its labelled header")
+		}
+		if !access_load_vsets_finish(r) {
+			persist_fail_with(r, "the file ", rdb.reader_reason(r))
+		}
+		persist_seed_value, persist_seed_found = access_load_seed()
+		if msg := access_load_finish(); msg != "" {
+			persist_fail_with(r, msg)
+		}
+	}
+	if !merge {
+		if persist_seed_found {
+			vset_seed_put(persist_seed_value)
+		} else {
+			vset_seed_clear()
+		}
+	}
+	if msg := search_restore_rdb(&search_load, !preserve_libraries); msg != "" {
+		if preserve_libraries {
+			plog(LOG_WARNING, msg)
+			return .Failed
+		}
+		persist_fail_with(r, msg)
 	}
 	return .Ok
 }
@@ -1620,6 +1747,23 @@ persist_prepare_shutdown :: proc(flags_in: Shutdown_Flags) -> bool {
 		plog(LOG_WARNING, "There is a child saving an .rdb. Killing it!")
 		persist_kill_child()
 	}
+	if aof_forgotten := !pst.loading && access_forget_aof_uncovered(); aof_forgotten {
+		if .Nosave in flags {
+			plog(LOG_WARNING, "Exiting without a rewrite although OWNERS FORGET ran after the last append-only rewrite: the append-only files still hold the data it removed")
+		} else {
+			plog(LOG_NOTICE, "OWNERS FORGET ran after the last append-only rewrite, so the append-only file is rewritten before exiting.")
+			if aof_rewrite_sync() {
+				aof_drain_jobs()
+			} else {
+				if .Force in flags {
+					plog(LOG_WARNING, "Error trying to rewrite the append-only file. Exit anyway.")
+				} else {
+					plog(LOG_WARNING, "Error trying to rewrite the append-only file, can't exit.")
+					return false
+				}
+			}
+		}
+	}
 	aof_shutdown()
 	forgotten := !pst.loading && access_forget_uncovered()
 	if forgotten && .Nosave in flags {
@@ -1720,6 +1864,8 @@ persist_cron :: proc() {
 		persist_bgsave()
 	case:
 		persist_auto_save(persist_unix_now())
+		access_forget_cron()
+		access_forget_aof_cron()
 	}
 }
 
@@ -1742,6 +1888,7 @@ persist_startup :: proc() {
 		plog(LOG_WARNING, "Fatal error loading the DB, check server logs. Exiting.")
 		linux.exit_group(1)
 	}
+	seal_startup_done()
 }
 
 persist_flushed :: proc(all: bool, removed: i64) {
@@ -1894,7 +2041,14 @@ persist_info :: proc(b: ^[dynamic]u8) {
 	info_line_int(b, "rdb_last_cow_size", pst.stat_rdb_cow)
 	info_line_int(b, "rdb_last_load_keys_expired", pst.last_load_expired)
 	info_line_int(b, "rdb_last_load_keys_loaded", pst.last_load_loaded)
+	mark := len(b)
 	aof_info(b)
+	if !persist_info_open() {
+		persist_info_fixed(b, mark)
+	}
+	if owners_on && access.top {
+		access_info_forget(b)
+	}
 	if pst.loading {
 		persist_info_loading(b)
 	}
@@ -2262,6 +2416,227 @@ persist_dataset_digest :: proc(final: ^[20]u8) {
 }
 
 @(private = "file")
+digest_scope_rank :: proc(cp: ^Label_Copies, label: lb.Id) -> u64 {
+	if cp == nil {
+		return 0
+	}
+	mine: u64 = 0
+	for x in cp.copies {
+		if x.label == label {
+			mine = x.seq
+		}
+	}
+	rank: u64 = 0
+	for x in cp.copies {
+		if x.seq < mine {
+			rank += 1
+		}
+	}
+	return rank
+}
+
+@(private = "file")
+digest_scoped_db :: proc(total: ^Digest, db: ^Db, owner: string, owned: bool, copies: ^map[string]^Label_Copies) {
+	if db_size_of(db) == 0 {
+		return
+	}
+	marking := make([dynamic]u8, context.temp_allocator)
+	access_format(&marking, db.label)
+	for &t in db.t[:persist_table_count(db)] {
+		if !persist_table_ok(&t) {
+			continue
+		}
+		for g in 0 ..< t.groups {
+			occupied := group_full(group_load(t.ctrl, g))
+			base := int(g) * GROUP_SLOTS
+			for occupied != 0 {
+				slot := base + int(intrinsics.count_trailing_zeros(occupied))
+				occupied &= occupied - 1
+				name := key_bytes(&t.slots[slot].key, &db.slab)
+				h: blake2b.Context
+				digest_begin(&h, .Scope)
+				digest_word(&h, u64(db.id))
+				digest_text(&h, name)
+				value := persist_slot_value(db, &t.slots[slot].key, &t.slots[slot].val)
+				contents := digest_vset_partition(db, cast(vt.Vset)value.obj) if value.type == .Vectorset && value.obj != nil else digest_of_value(value)
+				blake2b.update(&h, contents[:])
+				digest_word(&h, u64(slot_deadline(db, &t, slot)))
+				digest_text(&h, marking[:])
+				digest_word(&h, 1 if owned else 0)
+				digest_text(&h, transmute([]u8)owner)
+				cp: ^Label_Copies
+				if copies != nil && len(copies^) > 0 {
+					cp = copies[string(name)]
+				}
+				digest_word(&h, digest_scope_rank(cp, db.label))
+				digest_accumulate(total, digest_close(&h))
+			}
+		}
+	}
+}
+
+@(private = "file")
+digest_sink_write :: proc(ctx: rawptr, data: []u8) {
+	blake2b.update((^blake2b.Context)(ctx), data)
+}
+
+@(private = "file")
+digest_vset_scopes: map[vt.Vset]Digest
+
+@(private = "file")
+digest_vset_ids: [dynamic]lb.Id
+
+@(private = "file")
+digest_vset_marking: [dynamic]u8
+
+@(private = "file")
+digest_vset_release :: proc() {
+	delete(digest_vset_scopes)
+	delete(digest_vset_ids)
+	delete(digest_vset_marking)
+	digest_vset_scopes = nil
+	digest_vset_ids = nil
+	digest_vset_marking = nil
+}
+
+@(private = "file")
+digest_vset_scope :: proc(total: ^Digest, label: lb.Id, owner: string, owned: bool) {
+	clear(&digest_vset_marking)
+	access_format(&digest_vset_marking, label)
+	h: blake2b.Context
+	digest_begin(&h, .Scope)
+	digest_text(&h, digest_vset_marking[:])
+	digest_word(&h, 1 if owned else 0)
+	digest_text(&h, transmute([]u8)owner)
+	digest_accumulate(total, digest_close(&h))
+}
+
+@(private = "file")
+digest_vset_scope_list :: proc(s: vt.Vset) -> Digest {
+	if scopes, done := digest_vset_scopes[s]; done {
+		return scopes
+	}
+	scopes: Digest
+	clear(&digest_vset_ids)
+	vt.labels_present(s, &digest_vset_ids)
+	for id in digest_vset_ids {
+		digest_vset_scope(&scopes, id, "", false)
+	}
+	if s.lab != nil && s.lab.owners != nil {
+		idx := s.lab.owners
+		for i in 0 ..< idx.slot_cap {
+			o := idx.slots[i].owner
+			if o == vt.SHARED {
+				continue
+			}
+			text, _ := owner_text(ow.Owner(o))
+			clear(&digest_vset_ids)
+			vt.owner_labels(s, o, &digest_vset_ids)
+			for id in digest_vset_ids {
+				digest_vset_scope(&scopes, id, text, true)
+			}
+		}
+	}
+	digest_vset_scopes[s] = scopes
+	return scopes
+}
+
+@(private = "file")
+digest_vset_partition :: proc(db: ^Db, s: vt.Vset) -> Digest {
+	scopes := digest_vset_scope_list(s)
+	h: blake2b.Context
+	digest_begin(&h, .Vectorset)
+	blake2b.update(&h, scopes[:])
+	scope := vt.Scope{label = db.label, owner = access_vset_scope(db)}
+	if plan, planned := vt.scoped_plan(s, scope, 0); planned {
+		digest_word(&h, u64(plan.size))
+		vt.scoped_write(s, scope, &plan, vt.Sink{ctx = &h, write = digest_sink_write})
+	}
+	return digest_close(&h)
+}
+
+@(private = "file")
+digest_quota :: proc(total: ^Digest, name: []u8, owned: bool, bytes: i64) {
+	h: blake2b.Context
+	digest_begin(&h, .Quota)
+	digest_word(&h, 1 if owned else 0)
+	digest_text(&h, name)
+	digest_word(&h, u64(bytes))
+	digest_accumulate(total, digest_close(&h))
+}
+
+persist_scoped_digest :: proc(final: ^[20]u8) {
+	defer digest_vset_release()
+	total: Digest
+	for i in 0 ..< len(label_dbs) {
+		ld := &label_dbs[i]
+		for p in ld.by_id {
+			if p != nil {
+				digest_scoped_db(&total, p, "", false, &ld.copies)
+			}
+		}
+	}
+	for e in owner_table.entries {
+		if e == nil {
+			continue
+		}
+		parts := make([dynamic]^Owner_Part, context.temp_allocator)
+		owner_parts_of(e, &parts)
+		for q in parts {
+			d := owner_db(q)
+			digest_owner_db = d
+			digest_scoped_db(&total, d, e.text, true, q.space.copies)
+		}
+		if e.keyspace.quota_set {
+			digest_quota(&total, transmute([]u8)e.text, true, e.keyspace.quota)
+		}
+	}
+	digest_owner_db = nil
+	for id, bytes in label_quotas {
+		marking := make([dynamic]u8, context.temp_allocator)
+		access_format(&marking, id)
+		digest_quota(&total, marking[:], false, i64(bytes))
+	}
+	if access_forget_seq > 0 {
+		h: blake2b.Context
+		digest_begin(&h, .Quota)
+		digest_word(&h, access_forget_seq)
+		digest_accumulate(&total, digest_close(&h))
+	}
+	for index, i in search_definitions_ordered() {
+		marking, owner, known := search_persist_scope(index.scope, true)
+		if !known {
+			store_fatal("a search definition has an invalid scope")
+		}
+		h: blake2b.Context
+		digest_begin(&h, .Search_Definition)
+		digest_word(&h, u64(i))
+		digest_text(&h, transmute([]u8)marking)
+		digest_text(&h, transmute([]u8)owner)
+		for arg in search_create_args_saved(index) {
+			digest_text(&h, transmute([]u8)arg)
+		}
+		digest_accumulate(&total, digest_close(&h))
+	}
+	for alias, i in search_aliases_ordered() {
+		marking, owner, known := search_persist_scope(alias.scope, true)
+		target_marking, target_owner, target_known := search_persist_scope(alias.target.scope, true)
+		if !known || !target_known {
+			store_fatal("a search alias has an invalid scope")
+		}
+		h: blake2b.Context
+		digest_begin(&h, .Search_Definition)
+		digest_word(&h, u64(i))
+		values := [7]string{"FT.ALIASADD", marking, owner, alias.name, target_marking, target_owner, alias.target.name}
+		for value in values {
+			digest_text(&h, transmute([]u8)value)
+		}
+		digest_accumulate(&total, digest_close(&h))
+	}
+	final^ = total
+}
+
+@(private = "file")
 persist_debug_reload :: proc(c: ^Conn, argv: [][]u8) {
 	merge, noflush, nosave := false, false, false
 	for arg in argv[2:] {
@@ -2320,6 +2695,10 @@ persist_raw_digest_value :: proc(c: ^Conn, keys: [][]u8) {
 			db = cur_db()
 		}
 		t, i := persist_raw_locate(db, key)
+		if i < 0 && labels_on {
+			l := lookup_make(key)
+			db, t, i = label_scope_other(db.id, key, &l)
+		}
 		if i >= 0 {
 			d = digest_of_value(persist_slot_value(db, &t.slots[i].key, &t.slots[i].val))
 		}
@@ -2337,6 +2716,10 @@ persist_debug :: proc(c: ^Conn, argv: [][]u8) -> bool {
 		return true
 	}
 	switch {
+	case labels_on && eq_nocase(sub, "digest-scopes") && len(argv) == 2:
+		d: [20]u8
+		persist_scoped_digest(&d)
+		reply_digest(c, &d)
 	case eq_nocase(sub, "reload"):
 		persist_debug_reload(c, argv)
 	case eq_nocase(sub, "digest") && len(argv) == 2:
