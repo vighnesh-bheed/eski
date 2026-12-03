@@ -320,6 +320,9 @@ rename_relocate :: proc(c: ^Conn, src, dst: []u8, overwrite: bool) {
 	if overwrite {
 		db_remove(dst)
 	}
+	if labels_on {
+		label_vset_detach_key(cur_db(), src)
+	}
 	db_rename(src, dst)
 	pst.dirty += 1
 	hash_rename(dst)

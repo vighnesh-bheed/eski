@@ -1,7 +1,9 @@
 package main
 
+import "core:crypto/siphash"
 import "core:sys/linux"
 import lb "label"
+import ow "owner"
 import "rdb"
 import "vmath"
 import vt "vsettype"
@@ -73,6 +75,52 @@ vset_seed_current :: proc() -> u64 {
 	return vset_seed
 }
 
+vset_creation_seed :: proc(dbi: int, key: []u8, label: lb.Id, owner: vt.Owner) -> u64 {
+	seed := vset_seed_current()
+	k: [16]u8
+	for i in 0 ..< 8 {
+		k[i] = u8(seed >> (8 * uint(i)))
+		k[8 + i] = u8((seed ~ VSET_SEED_TWEAK) >> (8 * uint(i)))
+	}
+	ctx: siphash.Context
+	siphash.init(&ctx, k[:], 2, 4)
+	head: [16]u8
+	for i in 0 ..< 8 {
+		head[i] = u8(u64(dbi) >> (8 * uint(i)))
+		head[8 + i] = u8(u64(len(key)) >> (8 * uint(i)))
+	}
+	siphash.update(&ctx, head[:])
+	siphash.update(&ctx, key)
+	mark: [2 + 8 * lb.COMPARTMENT_WORDS]u8
+	if l, found := lb.table_label(&label_table, label); found && labels_on {
+		mark[0] = l.level
+		mark[1] = l.trust
+		for w in 0 ..< lb.COMPARTMENT_WORDS {
+			for i in 0 ..< 8 {
+				mark[2 + 8 * w + i] = u8(l.compartments[w] >> (8 * uint(i)))
+			}
+		}
+	}
+	siphash.update(&ctx, mark[:])
+	text := ""
+	if owner != vt.SHARED {
+		text, _ = owner_text(ow.Owner(owner))
+	}
+	size: [8]u8
+	for i in 0 ..< 8 {
+		size[i] = u8(u64(len(text)) >> (8 * uint(i)))
+	}
+	siphash.update(&ctx, size[:])
+	siphash.update(&ctx, transmute([]u8)text)
+	out: u64
+	siphash.final(&ctx, &out)
+	return out | 1
+}
+
+vset_plain_seed :: proc(key: []u8) -> u64 {
+	return vset_creation_seed(cur_db().id, key, lb.BOTTOM_ID, vt.SHARED)
+}
+
 vset_rdb_sink_write :: proc(ctx: rawptr, data: []u8) {
 	sink := (^Vset_Rdb_Sink)(ctx)
 	if sink.sum {
@@ -131,12 +179,37 @@ Vset_Payload :: struct {
 	size: int,
 }
 
+vset_payload_plan :: proc(s: vt.Vset) -> (p: Vset_Payload) {
+	p.set = s
+	if s.lab == nil {
+		p.plan = vt.core_plan(s)
+		p.size = p.plan.size
+		return
+	}
+	a := label_vt_access()
+	v, ok := vset_view(s, &a)
+	if ok {
+		p.view = v
+		p.size = vt.view_serialized_size(&p.view)
+	}
+	return
+}
+
 vset_payload_write :: proc(p: ^Vset_Payload, sink: vt.Sink) {
 	if p.set.lab == nil {
 		vt.core_write(p.set, &p.plan, sink)
 	} else if p.size > 0 {
 		vt.view_serialize(&p.view, sink)
 	}
+}
+
+vset_value_length :: proc(s: vt.Vset) -> int {
+	n := vset_payload_plan(s).size
+	return vset_len_size(VSET_RDB_MODULE_ID) + 1 + vset_len_size(u64(n)) + n + 1
+}
+
+vset_serialized_length :: proc(obj: rawptr) -> int {
+	return vset_value_length(cast(vt.Vset)obj)
 }
 
 vset_decode_reason :: proc "contextless" (err: vt.Decode_Error) -> string {

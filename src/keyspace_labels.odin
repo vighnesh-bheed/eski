@@ -254,6 +254,15 @@ label_stream_server :: proc() {
 	owner_stream_cur_entry = nil
 }
 
+label_vt_access :: proc() -> vt.Access {
+	if owner_user() && access.owner_entry != nil {
+		s := owner_stream_current(access.owner_entry, access.id)
+		return vt.Access{label = access.id, owner = vt.Owner(access.owner), visibility = access.vis, table = &label_table, stream = &s.vset, top = access.top}
+	}
+	s := label_stream_of(access.id)
+	return vt.Access{label = access.id, visibility = access.vis, table = &label_table, stream = &s.vset, top = access.top}
+}
+
 keyspace_label_leave :: #force_inline proc() {
 	label_active = false
 	if owners_on && len(owner_touched) > 0 {
@@ -313,6 +322,14 @@ label_own_named :: proc(key: []u8) -> bool {
 	return false
 }
 
+label_in_use_text :: proc(head: string, l: lb.Id, o := ow.SHARED) -> string {
+	clear(&label_text)
+	sb_str(&label_text, head)
+	access_format(&label_text, l)
+	scope_format(&label_text, ow.Scope{l, o})
+	return string(label_text[:])
+}
+
 label_slot_live :: #force_inline proc "contextless" (p: ^Db, t: ^Table, i: int) -> bool {
 	if p.expires > 0 {
 		exp := slot_deadline(p, t, i)
@@ -344,6 +361,10 @@ label_copies_free :: proc(cp: ^Label_Copies) {
 	free(cp)
 }
 
+vset_scope_owner :: #force_inline proc "contextless" () -> ow.Owner {
+	return access.owner if owner_user() else ow.SHARED
+}
+
 label_vset_charges :: proc(s: vt.Vset, out: ^[dynamic]Vset_Charge, o: ow.Owner, shared: bool) {
 	clear(out)
 	if s == nil {
@@ -365,12 +386,68 @@ label_vset_charges :: proc(s: vt.Vset, out: ^[dynamic]Vset_Charge, o: ow.Owner, 
 	}
 }
 
+label_vset_part :: proc(dbi: int, id: lb.Id, o: ow.Owner) -> ^Db {
+	if ow.is_user(o) {
+		if p := owner_space_part(owner_space_of(owner_entry(o), dbi), id); p != nil {
+			owner_touch(owner_db(p))
+			return owner_db(p)
+		}
+		return nil
+	}
+	return label_part(dbi, id)
+}
+
+label_vset_settle :: proc(dbi: int, before: Vset_Snap, s: vt.Vset) {
+	label_vset_charges(s, &label_charges_after, before.owner, before.shared)
+	applied := 0
+	for b in before.charges {
+		after := 0
+		for a in label_charges_after {
+			if a.label == b.label && a.owner == b.owner {
+				after = a.bytes
+				break
+			}
+		}
+		if after != b.bytes {
+			if p := label_vset_part(dbi, b.label, b.owner); p != nil {
+				object_account(p, after - b.bytes)
+				applied += after - b.bytes
+			}
+		}
+	}
+	for a in label_charges_after {
+		seen := false
+		for b in before.charges {
+			if b.label == a.label && b.owner == a.owner {
+				seen = true
+				break
+			}
+		}
+		if !seen {
+			if p := label_vset_part(dbi, a.label, a.owner); p != nil {
+				object_account(p, a.bytes)
+				applied += a.bytes
+			}
+		}
+	}
+	db_used_memory += vt.memory_usage(s) - before.mem - applied
+}
+
+label_vset_take :: proc(s: vt.Vset) -> Vset_Snap {
+	return label_vset_snapshot(s, vset_scope_owner())
+}
+
 label_vset_snapshot :: proc(s: vt.Vset, o: ow.Owner) -> Vset_Snap {
 	shared := !ow.is_user(o) || !vt.labelled(s)
 	label_vset_charges(s, &label_charges_before, o, shared)
 	out := make([]Vset_Charge, len(label_charges_before), context.temp_allocator)
 	copy(out, label_charges_before[:])
 	return Vset_Snap{charges = out, mem = vt.memory_usage(s), owner = o, shared = shared}
+}
+
+label_vset_none :: proc() -> Vset_Snap {
+	o := vset_scope_owner()
+	return Vset_Snap{owner = o, shared = !ow.is_user(o)}
 }
 
 label_vset_alone :: proc(db: ^Db, s: vt.Vset) -> bool {
@@ -386,6 +463,43 @@ label_vset_alone :: proc(db: ^Db, s: vt.Vset) -> bool {
 		}
 	}
 	return !owners_on || vt.owner_count(s) == 0
+}
+
+label_vset_detach :: proc(db: ^Db, vp: ^Val_Handle) {
+	s := vt.Vset(rawptr(vp.ref.addr))
+	if label_vset_alone(db, s) {
+		return
+	}
+	o := db.owner if db.role & DB_ROLE_OWNER != 0 else ow.SHARED
+	before := label_vset_snapshot(s, o)
+	fresh: vt.Vset
+	err: vt.Error
+	if ow.is_user(o) {
+		fresh, _, err = vt.split_scope(s, db.label, vt.Owner(o))
+	} else {
+		fresh, _, err = vt.split_label(s, db.label)
+	}
+	if err != .None || fresh == nil {
+		return
+	}
+	label_vset_settle(db.id, before, s)
+	charge := vt.charges_total(fresh)
+	object_account(db, charge)
+	db_used_memory += vt.memory_usage(fresh) - charge
+	vp.ref.addr = uintptr(rawptr(fresh))
+}
+
+label_vset_detach_key :: proc(db: ^Db, key: []u8) {
+	l := lookup_make(key)
+	t, i := db_locate_slot(db, &l)
+	if i < 0 {
+		return
+	}
+	kp := &t.slots[i].key
+	vp := &t.slots[i].val
+	if kp.small.tag.val_form == FORM_OBJECT && vp.slab.info.type == .Vectorset {
+		label_vset_detach(db, vp)
+	}
 }
 
 label_block_scan_db :: proc(dbi: int) {

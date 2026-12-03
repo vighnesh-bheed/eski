@@ -1,5 +1,6 @@
 package main
 
+import "base:runtime"
 import cp "compute"
 import "core:mem"
 import "core:sys/linux"
@@ -134,6 +135,97 @@ compute_conn_closed :: proc(c: ^Conn) {
 		cp.cancel(&task.job)
 		c.compute = nil
 	}
+}
+
+compute_admits :: proc(c: ^Conn) -> bool {
+	if lua_active != nil || tx_exec_conn != nil || pst.in_child || c.fd < 0 || .Tracking in c.ps {
+		compute_fallbacks += 1
+		return false
+	}
+	return true
+}
+
+compute_capacity :: proc() -> bool {
+	return !pst.loading && !aof.loading && compute_pending < cp.CAPACITY && cp.active_workers(&compute_pool) > 0
+}
+
+compute_route :: proc(bytes: u128) -> (reserved: int, pooled: bool) {
+	if !compute_capacity() {
+		compute_fallbacks += 1
+		return 0, false
+	}
+	return compute_room(bytes)
+}
+
+compute_pages :: proc "contextless" (bytes: u128) -> (total: int, ok: bool) {
+	page := u128(mem.PAGE_SIZE)
+	rounded := (bytes + page - 1) / page * page
+	if rounded > u128(max(int)) {
+		return 0, false
+	}
+	return int(rounded), true
+}
+
+compute_room :: proc(bytes: u128) -> (rounded: int, ok: bool) {
+	total, fits := compute_pages(bytes)
+	if !fits || u128(total) > u128(compute_max_memory) || u128(compute_reserved) > u128(compute_max_memory) - u128(total) {
+		compute_fallbacks += 1
+		return 0, false
+	}
+	return total, true
+}
+
+compute_free_slot :: proc() -> int {
+	for old, i in compute_tasks {
+		if old == nil {
+			return i
+		}
+	}
+	return -1
+}
+
+compute_bind :: proc(c: ^Conn, task: ^Compute_Task) {
+	task.fd = c.fd
+	task.client_id = c.id
+	compute_next_token += 1
+	if compute_next_token == 0 {
+		compute_next_token += 1
+	}
+	task.token = compute_next_token
+	task.suppressed = c.reply & {.Off, .Skip} != {}
+	task.slot = compute_free_slot()
+	if labels_on {
+		task.scope = access_resume_capture()
+	}
+}
+
+compute_admitted :: proc(c: ^Conn, task: ^Compute_Task) {
+	compute_tasks[task.slot] = task
+	compute_pending += 1
+	if task.reserved == 0 {
+		task.reserved = len(task.region) + task.extra
+	}
+	compute_reserved += task.reserved
+	mem_note_peak()
+	compute_submitted += 1
+	c.compute = task
+	c.compute_token = task.token
+}
+
+compute_coordinate :: proc(c: ^Conn, task: ^Compute_Task) {
+	task.coordinated = true
+	task.slot = -1
+	task.reserved = 0
+	if compute_ready == nil {
+		compute_ready = make([dynamic]^Compute_Task, 0, 16, runtime.heap_allocator())
+	}
+	append(&compute_ready, task)
+	compute_coordinated += 1
+	compute_coordinated_bytes += len(task.region) + task.extra
+	mem_note_peak()
+	compute_submitted += 1
+	c.compute = task
+	c.compute_token = task.token
 }
 
 compute_release :: proc(task: ^Compute_Task) {

@@ -306,6 +306,30 @@ vset_original_argv :: proc(argv: [][]u8) -> ([][]u8, bool) {
 	return argv_buf[:argc], true
 }
 
+vset_probe :: proc(key: []u8) -> vt.Vset {
+	db := cur_db()
+	if db == nil {
+		return nil
+	}
+	l := lookup_make(key)
+	saved := store_no_touch
+	store_no_touch = true
+	t, i := db_locate_slot(db, &l)
+	store_no_touch = saved
+	if i < 0 {
+		return nil
+	}
+	if db.expires > 0 && slot_deadline(db, t, i) != 0 {
+		return nil
+	}
+	kp := &t.slots[i].key
+	vp := &t.slots[i].val
+	if kp.small.tag.val_form != FORM_OBJECT || vp.slab.info.type != .Vectorset {
+		return nil
+	}
+	return cast(vt.Vset)rawptr(vp.ref.addr)
+}
+
 vset_copy_argv :: proc(region: []u8, offset: ^int, argv: [][]u8) -> [][]u8 {
 	out := (cast([^][]u8)(&region[offset^]))[:len(argv)]
 	offset^ += len(argv) * size_of([]u8)
@@ -487,6 +511,62 @@ vset_reply_bytes :: proc(c: ^Conn, bytes: []u8) {
 	p := wb_reserve(c, n)
 	intrinsics.mem_copy_non_overlapping(p, raw_data(bytes), n)
 	c.wlen += n
+}
+
+vset_cas_submit :: proc(c: ^Conn, original: [][]u8, s: vt.Vset, add: ^vt.Add_Request, label: lb.Id, owner: vt.Owner, sc: ^vt.Scratch) -> bool {
+	if s == nil || !compute_admits(c) {
+		return false
+	}
+	plan: vt.Cas_Plan
+	target, failed := vt.cas_plan_begin(s, add, label, owner, labels_on, &plan, sc, runtime.heap_allocator())
+	if failed.err != .None || target == nil {
+		vt.cas_discard(&plan)
+		return false
+	}
+	bytes := u128(size_of(Vset_Cas_Task)) + vset_argv_bytes(original)
+	total, sized := compute_pages(bytes)
+	if !sized {
+		vt.cas_discard(&plan)
+		compute_fallbacks += 1
+		return false
+	}
+	reserved, pooled := compute_route(u128(total) + u128(vt.cas_plan_bytes(&plan)) + u128(vt.cas_cache_bytes(&plan, target)))
+	block := mem_alloc(total)
+	if block == nil {
+		vt.cas_discard(&plan)
+		compute_fallbacks += 1
+		return false
+	}
+	region := block[:total]
+	task := cast(^Vset_Cas_Task)raw_data(region)
+	task^ = Vset_Cas_Task{}
+	task.kind = .Vadd_Cas
+	task.region = region
+	offset := size_of(Vset_Cas_Task)
+	task.argv = vset_copy_argv(region, &offset, original)
+	task.plan = plan
+	task.target = target
+	compute_bind(c, task)
+	if pooled {
+		if vt.cas_plan_reserve(&task.plan, target) {
+			task.extra = vt.cas_plan_bytes(&task.plan)
+			task.reserved = reserved
+			task.job.procedure = cas_worker
+			task.job.data = task
+			vset_pin(task, s)
+			if cp.submit(&compute_pool, &task.job) {
+				compute_admitted(c, task)
+				return true
+			}
+			vset_unpin(task)
+		}
+		vt.cache_destroy(&task.plan.cache)
+		task.reserved = 0
+		compute_fallbacks += 1
+	}
+	task.extra = vt.cas_plan_bytes(&task.plan)
+	compute_coordinate(c, task)
+	return true
 }
 
 cas_worker :: proc "contextless" (job: ^cp.Job) {

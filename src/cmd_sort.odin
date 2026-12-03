@@ -868,6 +868,9 @@ sort_reply :: proc(c: ^Conn) {
 @(private = "file")
 sort_store :: proc(c: ^Conn, key: []u8) {
 	if len(sort_values) == 0 {
+		if sort_stepped_expired {
+			aof_sort_effect(c, key, nil)
+		}
 		if found, _ := db_remove(key); found {
 			signal_key(key)
 			notify(.Generic, "del", key)
@@ -882,6 +885,9 @@ sort_store :: proc(c: ^Conn, key: []u8) {
 		} else {
 			append(&sort_slices, sort_value_bytes(v))
 		}
+	}
+	if sort_stepped_expired {
+		aof_sort_effect(c, key, sort_slices[:])
 	}
 	list_sort_store(key, sort_slices[:])
 	signal_key(key)

@@ -6,6 +6,7 @@ import ht "hashtype"
 import lb "label"
 import ow "owner"
 import st "settype"
+import vt "vsettype"
 import zt "zsettype"
 
 ERR_OWNER_PARTITIONS :: "ERR owner partition limit reached"
@@ -432,6 +433,13 @@ owner_space_part :: proc "contextless" (s: ^Owner_Space, label: lb.Id) -> ^Owner
 		}
 	}
 	return nil
+}
+
+owner_space_at :: proc "contextless" (s: ^Owner_Space, i: int) -> ^Owner_Part {
+	if i == 0 {
+		return s.first.part
+	}
+	return s.more[i - 1].part
 }
 
 owner_ever_at :: proc "contextless" (s: ^Owner_Space, i: int) -> lb.Id {
@@ -904,6 +912,21 @@ owner_stream_commit :: proc() {
 	s^ = owner_stream_pending
 }
 
+owner_stream_current :: proc(e: ^Owner_Entry, id: lb.Id) -> ^Label_Stream {
+	if owner_stream_cur != nil && owner_stream_cur_entry == e && owner_stream_cur_label == id {
+		return owner_stream_cur
+	}
+	return owner_stream_of(e, id)
+}
+
+owner_stream_peek :: proc(e: ^Owner_Entry, id: lb.Id) -> ^Label_Stream {
+	if s := owner_stream_find(e, id); s != nil {
+		return s
+	}
+	owner_stream_seed(e, id, &owner_stream_probe)
+	return &owner_stream_probe
+}
+
 owner_text_hash :: proc "contextless" (text: string) -> u64 {
 	h: u64 = 0xCBF2_9CE4_8422_2325
 	for i in 0 ..< len(text) {
@@ -922,4 +945,100 @@ owner_object_unbind :: proc(vp: ^Val_Handle) {
 	case .Hash:
 		ht.maintenance_cancel(ht.Hash(obj))
 	}
+}
+
+owner_touch_take :: proc(p: ^Owner_Part) -> Owner_Touch {
+	for t, i in owner_touched {
+		if t.p == p {
+			ordered_remove(&owner_touched, i)
+			return t
+		}
+	}
+	d := owner_db(p)
+	return Owner_Touch{p = p, keys = db_size_of(d), bytes = owner_part_bytes(d), exp = d.expires, tabs = owner_part_tables(d)}
+}
+
+owner_part_flush :: proc(p: ^Owner_Part, lazy: bool, watch: bool) -> int {
+	t := owner_touch_take(p)
+	d := owner_db(p)
+	n := db_size_of(d)
+	if watch {
+		watch_flush(d)
+	}
+	db_flush_in(d, lazy)
+	owner_settle_part(t)
+	return n
+}
+
+owner_resize_tick :: proc(k: Owner_Active, deadline: i64) {
+	list := &owner_active[k]
+	budget := len(list)
+	next := &owner_active_next[k]
+	for budget > 0 && len(list) > 0 && now_ns() < deadline {
+		budget -= 1
+		if next^ >= len(list) {
+			next^ = 0
+		}
+		p := list[next^]
+		d := owner_db(p)
+		pending := false
+		if d.hreg != nil {
+			switch k {
+			case .Hash_Resize:
+				pending = d.hreg.resize_head != nil
+			case .Set_Resize:
+				pending = d.sctx.resize_head != nil
+			case .Zset_Resize:
+				pending = d.zctx.resize_head != nil
+			case .Expire, .Field, .Rehash:
+			}
+		}
+		if !pending {
+			owner_active_drop(p, k)
+			continue
+		}
+		next^ += 1
+		owner_touch(d)
+		for _ in 0 ..< 16 {
+			done := false
+			switch k {
+			case .Hash_Resize:
+				h, _ := ht.maintenance_step(d.hreg, ht.RESIZE_WRITE_SCANS, ht.RESIZE_WRITE_MOVES)
+				if h == nil {
+					done = true
+				} else {
+					hash_sync(d, h)
+				}
+			case .Set_Resize:
+				h, _ := st.maintenance_step(d.sctx, st.RESIZE_WRITE_SCANS, st.RESIZE_WRITE_MOVES)
+				if h == nil {
+					done = true
+				} else {
+					set_sync(d, h)
+				}
+			case .Zset_Resize:
+				h, _ := zt.maintenance_step(d.zctx, zt.RESIZE_WRITE_SCANS, zt.RESIZE_WRITE_MOVES)
+				if h == nil {
+					done = true
+				} else {
+					zset_sync(d, h)
+				}
+			case .Expire, .Field, .Rehash:
+				done = true
+			}
+			if done || now_ns() >= deadline {
+				break
+			}
+		}
+		owner_settle()
+	}
+}
+
+owner_scope_access :: proc(d: ^Db) -> vt.Access {
+	e := owner_entry(d.owner)
+	a := vt.Access{label = d.label, owner = vt.Owner(d.owner), visibility = access_visibility(d.label), table = &label_table}
+	if e != nil {
+		a.stream = &owner_stream_peek(e, d.label).vset
+	}
+	return a
 }

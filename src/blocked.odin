@@ -3,7 +3,9 @@ package main
 import "base:intrinsics"
 import "base:runtime"
 import "core:strings"
+import lb "label"
 import ld "ldfloat"
+import ow "owner"
 
 ERR_TIMEOUT_NOT_FLOAT :: "ERR timeout is not a float or out of range"
 
@@ -25,6 +27,9 @@ Block_State :: struct {
 	deadline:            i64,
 	keys:                [dynamic]string,
 	wake_on_key_removal: bool,
+	exact:               bool,
+	label:               lb.Id,
+	owner:               ow.Owner,
 	stream_ids:          [dynamic][2]u64,
 }
 
@@ -300,6 +305,9 @@ block_for_keys :: proc(c: ^Conn, type: Block_Type, keys: [][]u8, deadline: i64, 
 	clear(&bs.keys)
 	bs.deadline = deadline
 	bs.wake_on_key_removal = wake_on_key_removal
+	bs.label = access.id if labels_on else lb.BOTTOM_ID
+	bs.owner = access.owner if owners_on && ow.is_user(access.owner) else ow.SHARED
+	bs.exact = labels_on && label_cmd_writes
 	m := &block_keys[dbi]
 	outer: for k in keys {
 		kp, vp, inserted, _ := map_entry(m, string(k))
@@ -534,6 +542,14 @@ block_signal_existing :: proc(db: ^Db, key: []u8) {
 	}
 	dbi := block_db_index(db)
 	if dbi < 0 {
+		return
+	}
+	if labels_on {
+		l := lookup_make(key)
+		tt, i := db_locate_slot(db, &l)
+		if i >= 0 && label_slot_live(db, tt, i) {
+			block_signal_key(db, key, entry_type(db_view_slot(db, tt, i)))
+		}
 		return
 	}
 	t, found := block_key_type(dbi, string(key))
