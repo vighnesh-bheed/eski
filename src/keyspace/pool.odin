@@ -632,16 +632,16 @@ resume :: proc(p: ^Pool) -> bool {
 	return true
 }
 
-start_input :: proc "contextless" (p: ^Pool, work: proc(rawptr), data: rawptr) -> bool {
+start_input :: proc "contextless" (p: ^Pool, work: proc(rawptr), data: rawptr, wake := true) -> bool {
 	sync.mutex_lock(&p.mutex)
 	defer sync.mutex_unlock(&p.mutex)
+	shard := &p.shards[0]
 	if p.nthreads == 0 || p.stopping || p.pausing > 0 || p.halted || !p.accepting && !p.paused ||
-	   p.outstanding != 0 || p.input_work != nil || work == nil {
+	   p.outstanding != 0 || p.input_work != nil || work == nil || shard.parked && !wake {
 		return false
 	}
 	p.input_work, p.input_data = work, data
 	intrinsics.atomic_add_explicit(&p.attention, 1, .Release)
-	shard := &p.shards[0]
 	if shard.parked {
 		shard.parked = false
 		p.parked -= 1

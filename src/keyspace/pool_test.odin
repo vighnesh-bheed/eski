@@ -912,6 +912,40 @@ input_runs_follow_each_other_and_a_job_a_pause_and_a_stop_end_the_linger :: proc
 	testing.expect(t, record_free(&p, record))
 }
 
+@(test)
+input_without_wake_is_refused_by_a_parked_worker_and_taken_by_a_busy_one :: proc(t: ^testing.T) {
+	p: Pool
+	if !init(&p, 1, 1 << 20) { testing.expect(t, false); return }
+	defer destroy(&p)
+	count: Input_Count
+	pause(&p)
+	attention := intrinsics.atomic_load_explicit(&p.attention, .Acquire)
+	testing.expect(t, !start_input(&p, input_count_work, &count, false))
+	sync.mutex_lock(&p.mutex)
+	untouched := p.input_work == nil && p.input_data == nil && p.shards[0].parked && p.parked == 1
+	sync.mutex_unlock(&p.mutex)
+	testing.expect(t, untouched)
+	testing.expect_value(t, intrinsics.atomic_load_explicit(&p.attention, .Acquire), attention)
+	testing.expect(t, start_input(&p, input_count_work, &count))
+	join_input(&p)
+	testing.expect_value(t, count.runs, 1)
+	probe: Output_Work_Probe
+	sync.mutex_lock(&p.mutex)
+	p.crowded = false
+	sync.mutex_unlock(&p.mutex)
+	started := start_output(&p, output_work_probe, &probe, 1)
+	testing.expect(t, started)
+	if !started { return }
+	sync.park(&probe.entered)
+	busy := start_input(&p, input_count_work, &count, false)
+	sync.unpark(&probe.release)
+	join_output(&p)
+	join_input(&p)
+	testing.expect(t, busy)
+	testing.expect_value(t, count.runs, 2)
+	pause(&p)
+}
+
 Output_Work_Probe :: struct {
 	entered, release: sync.Parker,
 	tid:  linux.Pid,
