@@ -46,6 +46,7 @@ keyspace_capture_execute :: proc(job: ^ks.Job) {
 			item.charge = actual; item.before.object_charge = actual
 		}
 	}
+	for &item in undo[:count] { item.record.changed = false }
 	keyspace_execute_kernel(job)
 	if !task.failed {
 		for &item in undo[:count] {

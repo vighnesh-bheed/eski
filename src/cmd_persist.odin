@@ -11,6 +11,7 @@ import lr "lua_runtime"
 import st "settype"
 import sm "streamtype"
 import zt "zsettype"
+import vt "vsettype"
 import "sysclock"
 
 PERSIST_FAILED_SAVE_BACKOFF :: 5
@@ -138,7 +139,10 @@ persist_write_names := [?]string {
 	"setex", "setnx", "setrange", "sinterstore", "smove", "sort", "spop", "srem", "sunionstore", "swapdb", "unlink",
 	"xack", "xadd", "xautoclaim", "xclaim", "xdel", "xgroup", "xreadgroup", "xsetid", "xtrim", "zadd", "zdiffstore",
 	"zincrby", "zinterstore", "zmpop", "zpopmax", "zpopmin", "zrangestore", "zrem", "zremrangebylex",
-	"zremrangebyrank", "zremrangebyscore", "zunionstore",
+	"zremrangebyrank", "zremrangebyscore", "zunionstore", "VADD", "VREM", "VSETATTR",
+	"FT.CREATE", "FT.DROPINDEX", "FT.ALTER", "FT.ALIASADD", "FT.ALIASUPDATE", "FT.ALIASDEL",
+	"json.arrappend", "json.arrinsert", "json.arrpop", "json.arrtrim", "json.clear", "json.del", "json.forget",
+	"json.merge", "json.mset", "json.numincrby", "json.nummultby", "json.numpowby", "json.set", "json.strappend", "json.toggle",
 }
 
 @(private = "file")
@@ -308,6 +312,7 @@ persist_type_byte :: proc "contextless" (v: Slot_Value) -> u8 {
 	case .Stream:
 		return sm.rdb_type(cast(sm.Stream)v.obj)
 	case .Vectorset, .Json:
+		return rdb.TYPE_MODULE_2
 	}
 	return rdb.TYPE_STRING
 }
@@ -359,6 +364,64 @@ persist_table_ok :: #force_inline proc "contextless" (t: ^Table) -> bool {
 	return t.ctrl != nil && t.cap > 0 && t.live > 0
 }
 
+persist_write_slot :: proc(w: ^rdb.Writer, db: ^Db, t: ^Table, i: int, lru: bool, lfu: bool, processed: ^i64, labelled: bool) -> bool {
+	kp := &t.slots[i].key
+	vset := kp.small.tag.val_form == FORM_OBJECT && t.slots[i].val.slab.info.type == .Vectorset
+	if vset && labelled && !access_vset_savable(db, cast(vt.Vset)persist_slot_value(db, kp, &t.slots[i].val).obj) {
+		return false
+	}
+	if vset && !labelled && !persist_seed_written {
+		persist_write_seed(w)
+	}
+	expire := slot_deadline(db, t, i)
+	if expire != 0 {
+		rdb.put_u8(w, rdb.OPCODE_EXPIRETIME_MS)
+		rdb.put_ms(w, expire)
+	}
+	if lru || lfu {
+		e := persist_slot_entry(db, t, i)
+		if lru {
+			rdb.put_u8(w, rdb.OPCODE_IDLE)
+			rdb.put_len(w, u64(max(entry_idle_seconds(&e), 0)))
+		} else {
+			rdb.put_u8(w, rdb.OPCODE_FREQ)
+			rdb.put_u8(w, u8(clamp(entry_tally(&e), 0, 255)))
+		}
+	}
+	if vset && labelled {
+		rdb.put_type(w, rdb.TYPE_MODULE_2)
+		rdb.put_string(w, key_bytes(kp, &db.slab))
+		if !access_write_vset(w, db, cast(vt.Vset)persist_slot_value(db, kp, &t.slots[i].val).obj) {
+			return false
+		}
+	} else if !persist_write_value(w, key_bytes(kp, &db.slab), persist_slot_value(db, kp, &t.slots[i].val), true) {
+		return false
+	}
+	processed^ += 1
+	persist_child_progress(processed^)
+	return true
+}
+
+persist_write_table :: proc(w: ^rdb.Writer, db: ^Db, lru: bool, lfu: bool, processed: ^i64, labelled: bool) -> bool {
+	for bank in 0 ..< persist_table_count(db) {
+		t := &db.t[bank]
+		if !persist_table_ok(t) {
+			continue
+		}
+		for g: u64 = 0; g < t.groups; g += 1 {
+			bits := group_full(group_load(t.ctrl, g))
+			for bits != 0 {
+				i := int(g) * GROUP_SLOTS + int(intrinsics.count_trailing_zeros(bits))
+				bits &= bits - 1
+				if !persist_write_slot(w, db, t, i, lru, lfu, processed, labelled) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
 persist_write_rdb :: proc(w: ^rdb.Writer, aof_base: bool = false) -> bool {
 	persist_seed_written = false
 	rdb.put_header(w, persist_unix_now(), i64(mem_used()), aof_base)
@@ -376,40 +439,8 @@ persist_write_rdb :: proc(w: ^rdb.Writer, aof_base: bool = false) -> bool {
 		rdb.put_u8(w, rdb.OPCODE_RESIZEDB)
 		rdb.put_len(w, u64(size))
 		rdb.put_len(w, u64(max(db.expires, 0)))
-		for bank in 0 ..< persist_table_count(&db) {
-			t := &db.t[bank]
-			if !persist_table_ok(t) {
-				continue
-			}
-			for g: u64 = 0; g < t.groups; g += 1 {
-				bits := group_full(group_load(t.ctrl, g))
-				for bits != 0 {
-					i := int(g) * GROUP_SLOTS + int(intrinsics.count_trailing_zeros(bits))
-					bits &= bits - 1
-					kp := &t.slots[i].key
-					expire := slot_deadline(&db, t, i)
-					if expire != 0 {
-						rdb.put_u8(w, rdb.OPCODE_EXPIRETIME_MS)
-						rdb.put_ms(w, expire)
-					}
-					if lru || lfu {
-						e := persist_slot_entry(&db, t, i)
-						if lru {
-							rdb.put_u8(w, rdb.OPCODE_IDLE)
-							rdb.put_len(w, u64(max(entry_idle_seconds(&e), 0)))
-						} else {
-							rdb.put_u8(w, rdb.OPCODE_FREQ)
-							rdb.put_u8(w, u8(clamp(entry_tally(&e), 0, 255)))
-						}
-					}
-					v := persist_slot_value(&db, kp, &t.slots[i].val)
-					if !persist_write_value(w, key_bytes(kp, &db.slab), v, true) {
-						return false
-					}
-					processed += 1
-					persist_child_progress(processed)
-				}
-			}
+		if !persist_write_table(w, &db, lru, lfu, &processed, false) {
+			return false
 		}
 	}
 	rdb.put_trailer(w)
@@ -446,7 +477,12 @@ persist_save_internal :: proc(filename: string) -> bool {
 	defer {
 		if !pst.in_child { intrinsics.atomic_store_explicit(&persist_signal_saving, 0, .Release) }
 	}
-	fd, err := linux.open(ctemp, {.WRONLY, .CREAT, .TRUNC, .CLOEXEC}, {.IRUSR, .IWUSR, .IRGRP, .IROTH})
+	_, private := access_save_mode()
+	fmode: linux.Mode = {.IRUSR, .IWUSR} if private else {.IRUSR, .IWUSR, .IRGRP, .IROTH}
+	fd, err := linux.open(ctemp, {.WRONLY, .CREAT, .TRUNC, .CLOEXEC}, fmode)
+	if err == .NONE && private {
+		linux.fchmod(fd, {.IRUSR, .IWUSR})
+	}
 	if err != .NONE {
 		cwd: [PERSIST_PATH_MAX]u8
 		plog(LOG_WARNING, "Failed opening the temp RDB file ", temp, " (in server root dir ", persist_cwd(cwd[:]), ") for saving: ", errno_text(err))
@@ -469,7 +505,11 @@ persist_save_internal :: proc(filename: string) -> bool {
 	}
 	linux.close(fd)
 	if !good {
-		plog(LOG_WARNING, "Write error saving DB on disk: ", errno_text(write_errno))
+		if access_save_refused != "" {
+			plog(LOG_WARNING, "Refusing to save: ", access_save_refused)
+		} else {
+			plog(LOG_WARNING, "Write error saving DB on disk: ", errno_text(write_errno))
+		}
 		linux.unlink(ctemp)
 		return false
 	}
@@ -495,12 +535,16 @@ persist_rdb_save :: proc() -> bool {
 		plog(LOG_WARNING, "Background save already in progress")
 		return false
 	}
+	access_prepare_save()
 	good := persist_save_internal(persist_filename())
 	pst.stat_rdb_saves += 1
 	if good {
 		pst.dirty = 0
 		pst.lastsave = persist_unix_now()
 		pst.lastbgsave_err = false
+		access_snapshot_saved(access_forget_at_fork)
+	} else {
+		access_snapshot_failed()
 	}
 	persist_update_gate()
 	return good
@@ -511,6 +555,7 @@ persist_bgsave :: proc() -> bool {
 	if pst.child_pid > 0 {
 		return false
 	}
+	access_prepare_save()
 	pst.dirty_at_fork = pst.dirty
 	pst.bgsave_attempt_at = persist_unix_now()
 	persist_progress_prepare()
@@ -592,10 +637,13 @@ persist_rdb_child_finished :: proc(result: Persist_Child_Result, signal: int = 0
 		pst.dirty = max(pst.dirty - pst.dirty_at_fork, 0)
 		pst.lastsave = now
 		pst.lastbgsave_err = false
+		access_snapshot_saved(access_forget_at_fork)
 	case .Failed:
 		plog(LOG_WARNING, "Background saving error")
 		pst.lastbgsave_err = true
+		access_snapshot_failed()
 	case .Killed:
+		access_snapshot_failed()
 		digits: [24]u8
 		width := format_i64(&digits[0], i64(signal))
 		plog(LOG_WARNING, "Background saving terminated by signal ", string(digits[:width]))
@@ -1021,6 +1069,14 @@ Access_Hint :: struct {
 	value: i64,
 }
 
+@(private = "file")
+persist_load_settled :: proc(e: ^Entry, expire: i64, hint: Access_Hint) {
+	if expire != -1 {
+		entry_set_expire(e, expire)
+	}
+	persist_apply_access_hint(e, hint)
+}
+
 persist_apply_access_hint :: proc(e: ^Entry, hint: Access_Hint) {
 	counting := persist_policy_lfu()
 	switch hint.kind {
@@ -1388,7 +1444,9 @@ persist_rdb_load :: proc(merge: bool, at_startup: bool, preserve_libraries: bool
 	r.next_tick = r.tick_every
 	start := now_ns()
 	persist_skip_expired = true
+	access_load_startup = at_startup
 	result := persist_load_stream(&r, merge, preserve_libraries)
+	access_load_startup = false
 	persist_skip_expired = false
 	pst.loading_loaded = rdb.reader_offset(&r)
 	rdb.reader_destroy(&r)
@@ -1454,7 +1512,14 @@ persist_prepare_shutdown :: proc(flags_in: Shutdown_Flags) -> bool {
 		persist_kill_child()
 	}
 	aof_shutdown()
-	if .Nosave not_in flags && (.Save in flags || len(pst.save_params) > 0) {
+	forgotten := !pst.loading && access_forget_uncovered()
+	if forgotten && .Nosave in flags {
+		plog(LOG_WARNING, "Exiting without a save although OWNERS FORGET ran after the last snapshot: the data file still holds the data it removed")
+	}
+	if .Nosave not_in flags && (.Save in flags || len(pst.save_params) > 0 || forgotten) {
+		if forgotten && .Save not_in flags && len(pst.save_params) == 0 {
+			plog(LOG_NOTICE, "OWNERS FORGET ran after the last snapshot, so a snapshot is saved before exiting.")
+		}
 		plog(LOG_NOTICE, "Saving the final RDB snapshot before exiting.")
 		if !persist_rdb_save() {
 			if .Force in flags {
@@ -1554,6 +1619,7 @@ persist_startup :: proc() {
 	persist_install_signals()
 	pst.lastsave = persist_unix_now()
 	persist_update_gate()
+	access_startup_cleanup()
 	if !aof.started && !aof_startup() {
 		plog(LOG_WARNING, "Fatal error loading the DB, check server logs. Exiting.")
 		linux.exit_group(1)
@@ -1590,6 +1656,8 @@ cmd_save :: proc(c: ^Conn, argv: [][]u8) {
 	}
 	if persist_rdb_save() {
 		reply_ok(c)
+	} else if access_save_refused != "" {
+		reply_error_parts(c, "ERR ", access_save_refused)
 	} else {
 		reply_error(c, "ERR")
 	}
@@ -1751,6 +1819,11 @@ Digest_Tag :: enum u8 {
 	Hash,
 	Stream,
 	Key,
+	Vectorset,
+	Scope,
+	Quota,
+	Search_Definition,
+	Json,
 }
 
 @(private = "file")
@@ -1943,6 +2016,20 @@ digest_table :: proc(total: ^Digest, db: ^Db, t: ^Table) {
 	}
 }
 
+@(private = "file")
+digest_db :: proc(total: ^Digest, db: ^Db) {
+	if db_size_of(db) == 0 {
+		return
+	}
+	for &t in db.t[:persist_table_count(db)] {
+		if persist_table_ok(&t) {
+			digest_table(total, db, &t)
+		}
+	}
+}
+
+digest_owner_db: ^Db
+
 persist_dataset_digest :: proc(final: ^[20]u8) {
 	total: Digest
 	for &db in dbs {
@@ -1973,6 +2060,10 @@ persist_debug_reload :: proc(c: ^Conn, argv: [][]u8) {
 			reply_error(c, "ERR DEBUG RELOAD only supports the MERGE, NOFLUSH and NOSAVE options.")
 			return
 		}
+	}
+	if labels_on && (merge || noflush) {
+		reply_error(c, ACCESS_RELOAD_OPTIONS)
+		return
 	}
 	if !nosave {
 		if pst.child_pid > 0 && !pst.child_aof {
