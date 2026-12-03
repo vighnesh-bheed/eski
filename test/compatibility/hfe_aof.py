@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'test/threading'))
 sys.path.insert(0, str(ROOT / 'test/compatibility'))
 from support import Server, ServerError, info, wait_for
+import sealed_files
 
 BINARY = ROOT / 'bin/eski'
 KEYSPACE_THREADS = 0
@@ -337,16 +338,21 @@ def main():
     parser = argparse.ArgumentParser(description='Original canonical hash-field expiry AOF encoding and durability regressions.')
     parser.add_argument('--server', type=Path, default=BINARY)
     parser.add_argument('--keyspace-threads', type=int, choices=(0, 2), default=0)
+    parser.add_argument('--compute-threads', type=int, default=0)
+    parser.add_argument('--sealed', action='store_true', help='start the server with an encryption key and read its log through the key')
     args = parser.parse_args()
     BINARY = args.server.resolve()
     KEYSPACE_THREADS = args.keyspace_threads
     COMPUTE_THREADS = args.compute_threads
     if not BINARY.is_file():
         parser.error('existing server binary required')
+    if args.sealed:
+        sealed_files.use_key('field-expiry-aof')
+        KEY_ARGUMENTS = ('--encryption-key-file', str(sealed_files.lf.KEY_FILE))
     signal.signal(signal.SIGALRM, lambda *_: sys.exit(124))
     signal.alarm(60)
     result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(HashExpiryAof))
-    return 0 if result.wasSuccessful() else 1
+    return sealed_files.finish(result.wasSuccessful())
 
 
 if __name__ == '__main__':

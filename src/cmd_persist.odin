@@ -490,11 +490,18 @@ persist_save_internal :: proc(filename: string) -> bool {
 	}
 	w: rdb.Writer
 	rdb.writer_init_file(&w, fd, pst.compression, pst.checksum)
+	sw: Seal_File_Writer
+	if seal_on {
+		seal_writer_attach(&w, &sw, fd, .Snapshot, seal_salt())
+	}
 	if cfg.rdb_save_incremental_fsync {
 		w.sync_every = 4 << 20
 	}
 	good := persist_write_rdb(&w, false)
 	good = rdb.writer_flush(&w) && good
+	if seal_on {
+		good = seal_writer_close(&w, &sw) && good
+	}
 	write_errno := w.errno
 	rdb.writer_destroy(&w)
 	if good {
@@ -1490,6 +1497,14 @@ persist_rdb_load :: proc(merge: bool, at_startup: bool, preserve_libraries: bool
 	persist_update_gate()
 	r: rdb.Reader
 	rdb.reader_init_file(&r, fd, pst.checksum)
+	sr: Seal_File_Reader
+	if !seal_snapshot_attach(&r, &sr, fd, name) {
+		rdb.reader_destroy(&r)
+		pst.loading = false
+		pst.serve_while_loading = false
+		persist_update_gate()
+		return .Failed
+	}
 	r.progress = persist_loading_progress
 	r.tick_every = cfg.loading_events_interval_bytes if cfg.loading_events_interval_bytes > 0 else PERSIST_LOADING_EVENTS_BYTES
 	r.next_tick = r.tick_every
@@ -1500,6 +1515,7 @@ persist_rdb_load :: proc(merge: bool, at_startup: bool, preserve_libraries: bool
 	access_load_startup = false
 	persist_skip_expired = false
 	pst.loading_loaded = rdb.reader_offset(&r)
+	seal_reader_release(&r, &sr)
 	rdb.reader_destroy(&r)
 	pst.loading = false
 	pst.serve_while_loading = false
@@ -1540,6 +1556,7 @@ persist_finish_shutdown :: proc(flags: Shutdown_Flags) -> bool {
 		mem_registry_changed()
 	}
 	remove_pid_file()
+	seal_wipe_keys()
 	plog(LOG_WARNING, "Eski is now ready to exit, bye bye...")
 	runtime_operations_shutdown()
 	diagnostics_shutdown()

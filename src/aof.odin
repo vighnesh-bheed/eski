@@ -12,6 +12,7 @@ import ks "keyspace"
 import lt "listtype"
 import "rdb"
 import rx "rax"
+import "seal"
 import st "settype"
 import sm "streamtype"
 import zt "zsettype"
@@ -56,9 +57,13 @@ Aof_File_Kind :: enum u8 {
 }
 
 Aof_File :: struct {
-	name: [dynamic]u8,
-	seq:  i64,
-	kind: Aof_File_Kind,
+	name:     [dynamic]u8,
+	seq:      i64,
+	kind:     Aof_File_Kind,
+	sealed:   bool,
+	has_size: bool,
+	salt:     [seal.SALT_SIZE]u8,
+	size:     i64,
 }
 
 Aof_Manifest :: struct {
@@ -475,8 +480,12 @@ aof_write_all :: proc "contextless" (fd: linux.Fd, data: []u8) -> (written: int,
 
 aof_file_clone :: proc(f: Aof_File) -> Aof_File {
 	out := Aof_File {
-		seq  = f.seq,
-		kind = f.kind,
+		seq      = f.seq,
+		kind     = f.kind,
+		sealed   = f.sealed,
+		has_size = f.has_size,
+		salt     = f.salt,
+		size     = f.size,
 	}
 	append(&out.name, ..f.name[:])
 	return out
@@ -580,6 +589,14 @@ aof_manifest_line :: proc(b: ^[dynamic]u8, f: ^Aof_File) {
 		append(b, 'h')
 	case .Incr:
 		append(b, 'i')
+	}
+	if f.sealed {
+		append(b, " salt ")
+		seal_hex(b, f.salt[:])
+	}
+	if f.has_size {
+		append(b, " size ")
+		aof_put_decimal(b, f.size)
 	}
 	append(b, '\n')
 }
@@ -727,6 +744,9 @@ aof_manifest_parse :: proc(text: []u8, m: ^Aof_Manifest) -> (ok: bool, reason: s
 		have_name, have_seq, have_type := false, false, false
 		seq: i64 = 0
 		kind := Aof_File_Kind.Base
+		sealed, has_size := false, false
+		salt: [seal.SALT_SIZE]u8
+		size: i64 = 0
 		at := 0
 		for {
 			found, good := aof_manifest_token(line, &at, &tok)
@@ -741,6 +761,8 @@ aof_manifest_parse :: proc(text: []u8, m: ^Aof_Manifest) -> (ok: bool, reason: s
 			is_file := key == "file"
 			is_seq := key == "seq"
 			is_type := key == "type"
+			is_salt := seal_on && key == "salt"
+			is_size := seal_on && key == "size"
 			found, good = aof_manifest_token(line, &at, &tok)
 			if !found || !good {
 				aof_manifest_free(m)
@@ -776,6 +798,20 @@ aof_manifest_parse :: proc(text: []u8, m: ^Aof_Manifest) -> (ok: bool, reason: s
 					return false, "Unknown AOF file type"
 				}
 				have_type = true
+			case is_salt:
+				if !seal_unhex(tok[:], salt[:]) {
+					aof_manifest_free(m)
+					return false, "Invalid AOF file salt"
+				}
+				sealed = true
+			case is_size:
+				v, vok := parse_i64(tok[:])
+				if !vok || v < 0 {
+					aof_manifest_free(m)
+					return false, "Invalid AOF file size"
+				}
+				size = v
+				has_size = true
 			}
 		}
 		if !have_name || !have_seq || !have_type || len(name) == 0 {
@@ -789,8 +825,12 @@ aof_manifest_parse :: proc(text: []u8, m: ^Aof_Manifest) -> (ok: bool, reason: s
 			}
 		}
 		f := Aof_File {
-			seq  = seq,
-			kind = kind,
+			seq      = seq,
+			kind     = kind,
+			sealed   = sealed,
+			has_size = has_size,
+			salt     = salt,
+			size     = size,
 		}
 		append(&f.name, ..name[:])
 		switch kind {
@@ -876,6 +916,9 @@ aof_manifest_load_from_disk :: proc(m: ^Aof_Manifest) -> (exists: bool, ok: bool
 		plog(LOG_WARNING, "Fail to open AOF manifest ", string(mname[:]), ": ", errno_text(err))
 		return true, false
 	}
+	if !seal_manifest_open(&data, string(mname[:])) {
+		return true, false
+	}
 	good, reason := aof_manifest_parse(data[:], m)
 	if !good {
 		plog(LOG_WARNING, reason)
@@ -898,7 +941,18 @@ aof_write_file_atomic :: proc(name: string, data: []u8) -> bool {
 		plog(LOG_WARNING, "Can't open the AOF manifest file ", string(tname[:]), ": ", errno_text(err))
 		return false
 	}
-	_, werr := aof_write_all(fd, data)
+	werr: linux.Errno
+	if seal_on {
+		sealed: [dynamic]u8
+		defer delete(sealed)
+		if !seal_manifest_seal(data, &sealed) {
+			werr = .EFBIG
+		} else {
+			_, werr = aof_write_all(fd, sealed[:])
+		}
+	} else {
+		_, werr = aof_write_all(fd, data)
+	}
 	if werr == .NONE {
 		werr = linux.fsync(fd)
 	}
@@ -1430,9 +1484,128 @@ aof_log_write_error :: proc(err: linux.Errno) {
 	plog(LOG_WARNING, "Error writing to the AOF file: ", errno_text(err))
 }
 
+@(private = "file")
+aof_seal_streams: [2]seal.Sealer
+
+@(private = "file")
+aof_seal_at: int
+
+@(private = "file")
+aof_seal_pending: [dynamic]u8
+
+@(private = "file")
+aof_seal_covered: int
+
+@(private = "file")
+aof_seal_base_salt: [seal.SALT_SIZE]u8
+
+@(private = "file")
+aof_seal_cur :: proc "contextless" () -> ^seal.Sealer {
+	return &aof_seal_streams[aof_seal_at]
+}
+
+@(private = "file")
+aof_seal_next :: proc "contextless" () -> ^seal.Sealer {
+	return &aof_seal_streams[1 - aof_seal_at]
+}
+
+@(private = "file")
+aof_seal_drop_pending :: proc() {
+	clear(&aof_seal_pending)
+	aof_seal_covered = 0
+}
+
+aof_seal_prepare :: proc(fd: linux.Fd, name: string) -> bool {
+	next := aof_seal_next()
+	seal.sealer_init(next, &seal_keys.current, .Incremental, seal_salt())
+	if _, err := aof_write_all(fd, next.header[:]); err != .NONE {
+		plog(LOG_WARNING, "Can't write the encryption header of the append-only file ", name, ": ", errno_text(err))
+		seal.sealer_destroy(next)
+		return false
+	}
+	return true
+}
+
+@(private = "file")
+aof_seal_switch :: proc() -> bool {
+	seal.sealer_destroy(aof_seal_cur())
+	aof_seal_drop_pending()
+	if !aof_seal_next().ready {
+		return false
+	}
+	aof_seal_at = 1 - aof_seal_at
+	return true
+}
+
+aof_seal_close :: proc() {
+	seal.sealer_destroy(aof_seal_cur())
+	delete(aof_seal_pending)
+	aof_seal_pending = nil
+	aof_seal_covered = 0
+}
+
+@(private = "file")
+aof_note_sealed_failure :: proc(written: int, err: linux.Errno) {
+	if written > 0 && linux.ftruncate(aof.fd, aof_incr_bytes) != .NONE {
+		aof_account_written(written)
+		remove_range(&aof_seal_pending, 0, written)
+	}
+	aof_err_from_fsync = false
+	aof.write_errno = err
+	aof_log_write_error(err)
+	switch {
+	case aof.fsync == .Always:
+		plog(LOG_WARNING, "Can't recover from AOF write error when the AOF fsync policy is 'always'. Exiting...")
+		linux.exit_group(1)
+	case !aof.write_err:
+		aof.write_err = true
+		persist_update_gate()
+	}
+}
+
+@(private = "file")
+aof_write_sealed :: #force_no_inline proc() -> bool {
+	if pst.in_child {
+		return false
+	}
+	if aof_seal_covered < len(aof.buf) {
+		if !seal.seal_batch(aof_seal_cur(), aof.buf[aof_seal_covered:], &aof_seal_pending) {
+			aof_note_sealed_failure(0, .EINVAL)
+			return false
+		}
+		aof_seal_covered = len(aof.buf)
+	}
+	started := latency_start()
+	written, err := aof_write_all(aof.fd, aof_seal_pending[:])
+	latency_end("aof-write", started)
+	if err != .NONE {
+		aof_note_sealed_failure(written, err)
+		return false
+	}
+	aof_account_written(written)
+	aof_seal_drop_pending()
+	clear(&aof.buf)
+	aof_shrink_buf()
+	aof_clear_write_error()
+	return true
+}
+
 aof_write_buffer :: proc() -> bool {
 	if len(aof.buf) == 0 || aof.fd < 0 {
 		return true
+	}
+	when sysclock.SIMULATION {
+		if simulation_aof_sink != nil {
+			simulation_aof_sink(simulation_aof_db, aof.buf[:])
+			simulation_aof_db = i32(aof.selected_db)
+			aof_account_written(len(aof.buf))
+			clear(&aof.buf)
+			aof_shrink_buf()
+			return true
+		}
+	}
+	if seal_on {
+		return aof_write_sealed()
 	}
 	started := latency_start()
 	written, err := aof_write_all(aof.fd, aof.buf[:])
@@ -4035,11 +4208,18 @@ aof_write_base_to :: proc(path: cstring, preamble: bool) -> bool {
 	} else {
 		rdb.writer_init_file(&w, fd, false, false)
 	}
+	sw: seal.File_Writer
+	if seal_on {
+		seal_writer_attach(&w, &sw, fd, .Base, aof_seal_base_salt)
+	}
 	if aof.incremental_fsync {
 		w.sync_every = AOF_AUTOSYNC_BYTES
 	}
 	good := persist_write_rdb(&w, true) if preamble else aof_rewrite_commands(&w)
 	good = rdb.writer_flush(&w) && good
+	if seal_on {
+		good = seal_writer_close(&w, &sw) && good
+	}
 	werr := w.errno
 	rdb.writer_destroy(&w)
 	if good {
@@ -4099,6 +4279,9 @@ aof_close_fd :: proc() {
 	aof_bio_close(aof.fd)
 	aof.fd = -1
 	aof_incr_bytes = 0
+	if seal_on {
+		aof_seal_close()
+	}
 }
 
 aof_open_new_incr_for_rewrite :: proc() -> bool {
@@ -4106,9 +4289,17 @@ aof_open_new_incr_for_rewrite :: proc() -> bool {
 	defer delete(name)
 	if aof.state == .Awaiting_Base {
 		aof_temp_incr_name(&name)
+		if seal_on {
+			buf: [PERSIST_PATH_MAX]u8
+			linux.unlink(aof_cpath(string(name[:]), buf[:]))
+		}
 		fd, err := aof_open_incr(string(name[:]), true)
 		if err != .NONE {
 			plog(LOG_WARNING, "Can't open the append-only file ", string(name[:]), ": ", errno_text(err))
+			return false
+		}
+		if seal_on && !aof_seal_prepare(fd, string(name[:])) {
+			linux.close(fd)
 			return false
 		}
 		clear(&aof.buf)
@@ -4130,9 +4321,25 @@ aof_open_new_incr_for_rewrite :: proc() -> bool {
 		plog(LOG_WARNING, "Can't open the append-only file ", string(name[:]), ": ", errno_text(err))
 		return false
 	}
+	if seal_on && !aof_seal_prepare(fd, string(name[:])) {
+		linux.close(fd)
+		buf: [PERSIST_PATH_MAX]u8
+		linux.unlink(aof_cpath(string(name[:]), buf[:]))
+		return false
+	}
 	f := Aof_File {
 		seq  = seq,
 		kind = .Incr,
+	}
+	sized := -1
+	if seal_on {
+		f.sealed = true
+		f.salt = aof_seal_next().salt
+		if n := len(aof.manifest.incr); n > 0 && !aof.manifest.incr[n - 1].has_size {
+			sized = n - 1
+			aof.manifest.incr[sized].has_size = true
+			aof.manifest.incr[sized].size = aof_incr_bytes
+		}
 	}
 	append(&f.name, ..name[:])
 	append(&aof.manifest.incr, f)
@@ -4142,6 +4349,13 @@ aof_open_new_incr_for_rewrite :: proc() -> bool {
 		last := pop(&aof.manifest.incr)
 		aof_file_free(&last)
 		aof.manifest.incr_seq = prev_seq
+		if sized >= 0 {
+			aof.manifest.incr[sized].has_size = false
+			aof.manifest.incr[sized].size = 0
+		}
+		if seal_on {
+			seal.sealer_destroy(aof_seal_next())
+		}
 		linux.close(fd)
 		buf: [PERSIST_PATH_MAX]u8
 		linux.unlink(aof_cpath(string(name[:]), buf[:]))
@@ -4198,6 +4412,9 @@ aof_rewrite_background :: proc() -> bool {
 		access_prepare_save()
 	}
 	persist_progress_prepare()
+	if seal_on {
+		aof_seal_base_salt = seal_salt()
+	}
 	keyspace_before_fork()
 	compute_before_fork()
 	parent := linux.getpid()
@@ -4237,7 +4454,7 @@ aof_rewrite_background :: proc() -> bool {
 }
 
 aof_delete_history :: proc() {
-	if aof.disable_auto_gc || len(aof.manifest.history) == 0 {
+	if (aof.disable_auto_gc && !seal_force_gc && !access_forget_aof_unconfirmed()) || len(aof.manifest.history) == 0 {
 		return
 	}
 	names: [dynamic]Aof_File
@@ -4339,6 +4556,10 @@ aof_adopt_seed_incr :: proc(m: ^Aof_Manifest, incr_name: ^[dynamic]u8) -> bool {
 		seq  = seq,
 		kind = .Incr,
 	}
+	if seal_on {
+		fresh.sealed = true
+		fresh.salt = aof_seal_cur().salt
+	}
 	append(&fresh.name, ..incr_name[:])
 	append(&m.incr, fresh)
 	m.incr_seq = seq
@@ -4390,6 +4611,10 @@ aof_install_rewrite :: proc(pid: linux.Pid) -> bool {
 		seq  = seq,
 		kind = .Base,
 	}
+	if seal_on {
+		next.base.sealed = true
+		next.base.salt = aof_seal_base_salt
+	}
 	append(&next.base.name, ..base_name[:])
 	next.has_base = true
 	next.base_seq = seq
@@ -4419,8 +4644,101 @@ aof_install_rewrite :: proc(pid: linux.Pid) -> bool {
 }
 
 @(private = "file")
+aof_install_sync :: proc(pid: linux.Pid) -> bool {
+	seq := aof.manifest.incr_seq + 1
+	incr_name: [dynamic]u8
+	defer delete(incr_name)
+	aof_name(&incr_name, seq, "incr.aof")
+	ibuf: [PERSIST_PATH_MAX]u8
+	incr_path := aof_cpath(string(incr_name[:]), ibuf[:])
+	nbuf: [64]u8
+	temp := aof_temp_base_name(nbuf[:], pid, true)
+	tbuf: [80]u8
+	temp_path := persist_cstr(temp, tbuf[:])
+	linux.unlink(incr_path)
+	fd, err := aof_open_incr(string(incr_name[:]), true)
+	if err != .NONE {
+		plog(LOG_WARNING, "Can't open the append-only file ", string(incr_name[:]), ": ", errno_text(err))
+		linux.unlink(temp_path)
+		return false
+	}
+	if seal_on && !aof_seal_prepare(fd, string(incr_name[:])) {
+		linux.close(fd)
+		linux.unlink(incr_path)
+		linux.unlink(temp_path)
+		return false
+	}
+	abandon :: proc(fd: linux.Fd, incr_path: cstring) {
+		if seal_on {
+			seal.sealer_destroy(aof_seal_next())
+		}
+		linux.close(fd)
+		linux.unlink(incr_path)
+	}
+	next := aof_manifest_dup(&aof.manifest)
+	base_seq := next.base_seq + 1
+	base_name: [dynamic]u8
+	defer delete(base_name)
+	aof_name(&base_name, base_seq, "base.rdb" if aof.rewrite_preamble else "base.aof")
+	bbuf: [PERSIST_PATH_MAX]u8
+	base_path := aof_cpath(string(base_name[:]), bbuf[:])
+	if !aof_rename_temp("base", temp, temp_path, string(base_name[:]), base_path) {
+		aof_manifest_free(&next)
+		linux.unlink(temp_path)
+		abandon(fd, incr_path)
+		return false
+	}
+	if next.has_base {
+		aof_retire(&next, next.base)
+	}
+	next.base = Aof_File {
+		seq  = base_seq,
+		kind = .Base,
+	}
+	if seal_on {
+		next.base.sealed = true
+		next.base.salt = aof_seal_base_salt
+		if n := len(next.incr); n > 0 && !next.incr[n - 1].has_size {
+			next.incr[n - 1].has_size = true
+			next.incr[n - 1].size = aof_incr_bytes
+		}
+	}
+	append(&next.base.name, ..base_name[:])
+	next.has_base = true
+	next.base_seq = base_seq
+	aof_retire_incr_below(&next, max(i64))
+	fresh := Aof_File {
+		seq  = seq,
+		kind = .Incr,
+	}
+	if seal_on {
+		fresh.sealed = true
+		fresh.salt = aof_seal_next().salt
+	}
+	append(&fresh.name, ..incr_name[:])
+	append(&next.incr, fresh)
+	next.incr_seq = seq
+	if !aof_persist_manifest(&next) {
+		aof_manifest_free(&next)
+		linux.unlink(base_path)
+		abandon(fd, incr_path)
+		return false
+	}
+	aof_manifest_set(next)
+	aof_switch_fd(fd)
+	aof_rewrite_incr_seq = seq
+	aof_recompute_sizes()
+	aof_flush(true)
+	aof_delete_history()
+	return true
+}
+
+@(private = "file")
 aof_abandon_seed :: proc() {
 	clear(&aof.buf)
+	if seal_on {
+		aof_seal_drop_pending()
+	}
 	aof_close_fd()
 	aof_remove_temp_incr()
 }
@@ -4608,6 +4926,9 @@ aof_stop :: proc() {
 		aof_remove_temp_incr()
 	}
 	clear(&aof.buf)
+	if seal_on {
+		aof_seal_drop_pending()
+	}
 	clear(&aof.stage)
 	aof.stage_count = 0
 	aof.state = .Disabled
@@ -4630,6 +4951,12 @@ aof_create_on_start :: proc() -> bool {
 	tmp := aof_temp_base_name(tbuf[:], linux.getpid(), false)
 	cbuf: [80]u8
 	src := persist_cstr(tmp, cbuf[:])
+	if labels_on {
+		access_prepare_save()
+	}
+	if seal_on {
+		aof_seal_base_salt = seal_salt()
+	}
 	if !aof_write_base_to(src, aof.preamble) {
 		return false
 	}
@@ -4647,6 +4974,10 @@ aof_create_on_start :: proc() -> bool {
 	aof.manifest.base = Aof_File {
 		seq  = seq,
 		kind = .Base,
+	}
+	if seal_on {
+		aof.manifest.base.sealed = true
+		aof.manifest.base.salt = aof_seal_base_salt
 	}
 	append(&aof.manifest.base.name, ..name[:])
 	aof.manifest.has_base = true
@@ -4667,7 +4998,12 @@ aof_open_incr_on_start :: proc() -> bool {
 	}
 	fd: linux.Fd
 	err: linux.Errno
-	if n := len(aof.manifest.incr); n > 0 {
+	if n := len(aof.manifest.incr); seal_on && n > 0 && !aof.manifest.incr[n - 1].has_size {
+		closing := &aof.manifest.incr[n - 1]
+		closing.has_size = true
+		closing.size = aof_file_size(string(closing.name[:]))
+	}
+	if n := len(aof.manifest.incr); n > 0 && !seal_on {
 		last := string(aof.manifest.incr[n - 1].name[:])
 		fd, err = aof_open_incr(last, false)
 		if err != .NONE {
@@ -4685,9 +5021,17 @@ aof_open_incr_on_start :: proc() -> bool {
 			plog(LOG_WARNING, "Can't open the append-only file ", string(name[:]), ": ", errno_text(err))
 			return false
 		}
+		if seal_on && !aof_seal_prepare(fd, string(name[:])) {
+			linux.close(fd)
+			return false
+		}
 		f := Aof_File {
 			seq  = seq,
 			kind = .Incr,
+		}
+		if seal_on {
+			f.sealed = true
+			f.salt = aof_seal_next().salt
 		}
 		append(&f.name, ..name[:])
 		append(&aof.manifest.incr, f)
@@ -4748,6 +5092,7 @@ aof_upgrade_old_style :: proc() -> (did: bool, ok: bool) {
 aof_startup :: proc() -> bool {
 	aof.started = true
 	m: Aof_Manifest
+	seal_quiet = !aof.wanted
 	exists, ok := aof_manifest_load_from_disk(&m)
 	if !aof.wanted {
 		if exists && ok {
@@ -4883,6 +5228,8 @@ Aof_Reader :: struct {
 	split: [dynamic][]u8,
 	keep:  int,
 	err:   linux.Errno,
+	seal:  ^seal.File_Reader,
+	size:  i64,
 }
 
 Aof_Parse :: enum u8 {
@@ -4926,7 +5273,10 @@ aof_r_fill :: proc(r: ^Aof_Reader, need: int) -> bool {
 		want := max(AOF_READ_CHUNK, min(need - (old - r.pos), old))
 		non_zero_resize(&r.buf, old + want)
 		got := 0
-		for {
+		if r.seal != nil {
+			got = aof_r_fill_sealed(r, old, want)
+		}
+		for r.seal == nil {
 			n, err := linux.read(r.fd, r.buf[old:old + want])
 			if err == .EINTR {
 				continue
@@ -4944,6 +5294,15 @@ aof_r_fill :: proc(r: ^Aof_Reader, need: int) -> bool {
 		resize(&r.buf, old + got)
 	}
 	return true
+}
+
+@(private = "file")
+aof_r_fill_sealed :: #force_no_inline proc(r: ^Aof_Reader, old: int, want: int) -> int {
+	got := seal.read(r.seal, r.buf[old:old + want])
+	if got == 0 {
+		r.eof = true
+	}
+	return got
 }
 
 aof_r_offset :: #force_inline proc(r: ^Aof_Reader) -> i64 {
@@ -5013,6 +5372,9 @@ aof_r_command :: proc(r: ^Aof_Reader, argv: ^[dynamic][]u8) -> Aof_Parse {
 			size, sok := parse_i64(l[1:])
 			if !sok || size < 0 || size > 1 << 40 {
 				return .Bad
+			}
+			if r.seal == nil && r.size > 0 && size > r.size - aof_r_offset(r) - 2 {
+				return .Truncated
 			}
 			if !aof_r_fill(r, int(size) + 2) {
 				return .Truncated
@@ -5202,6 +5564,9 @@ aof_load_commands :: proc(r: ^Aof_Reader, name: string, is_last: bool, done_befo
 	count: i64 = 0
 	for {
 		res := aof_r_command(r, &aof_load_argv)
+		if r.seal != nil && (res == .Eof || res == .Truncated) {
+			return aof_seal_end(r, name, is_last, res == .Truncated || inside_transaction)
+		}
 		switch res {
 		case .Eof:
 			if inside_transaction {
@@ -5267,6 +5632,132 @@ aof_load_commands :: proc(r: ^Aof_Reader, name: string, is_last: bool, done_befo
 }
 
 @(private = "file")
+aof_seal_end :: proc(r: ^Aof_Reader, name: string, is_last: bool, inside: bool) -> Aof_Load_Outcome {
+	#partial switch r.seal.state {
+	case .End:
+		if inside {
+			plog(LOG_WARNING, "Bad file format reading the append only file ", name, ": its decrypted content ends inside a record or a transaction")
+			return .Aborted
+		}
+		return .Loaded
+	case .Torn:
+		if inside {
+			plog(LOG_WARNING, "Bad file format reading the append only file ", name, ": its decrypted content ends inside a record or a transaction before the incomplete segment")
+			return .Aborted
+		}
+		if r.seal.mode != .Live {
+			return .Aborted
+		}
+		plog(LOG_WARNING, "The last write batch of the encrypted append only file ", name, " is incomplete")
+		return aof_load_truncated(name, r.seal.cut, is_last)
+	}
+	return .Aborted
+}
+
+@(private = "file")
+aof_seal_open :: proc(fd: linux.Fd, f: ^Aof_File, size: i64, is_last: bool, sr: ^seal.File_Reader) -> Seal_Open {
+	name := string(f.name[:])
+	want: bit_set[seal.Kind] = {.Base} if f.kind == .Base else {.Incremental}
+	outcome, header, h, key, use := seal_classify(fd, "append-only file", name, want)
+	switch outcome {
+	case .Plain:
+		if seal_on {
+			if f.sealed {
+				seal_refuse_file("append-only file", name, "the manifest lists it as encrypted, but it is not")
+				return .Refused
+			}
+			seal_rewrap_aof = true
+		}
+		return .Plain
+	case .Refused:
+		return .Refused
+	case .Torn_Header:
+		seal_refuse_file("append-only file", name, SEAL_TEXT_HEADER)
+		return .Refused
+	case .Sealed:
+	}
+	if use == .Previous {
+		seal_rewrap_aof = true
+	}
+	if !f.sealed {
+		seal_refuse_file("append-only file", name, "the manifest lists no salt for this encrypted file")
+		return .Refused
+	}
+	if f.salt != h.salt {
+		seal_refuse_file("append-only file", name, "it is not the file the manifest lists, because its salt differs")
+		return .Refused
+	}
+	mode := seal.Mode.Closed
+	if f.kind != .Base {
+		switch {
+		case f.has_size:
+			if f.size != size {
+				l: Log_Line
+				ll_begin(&l, LOG_WARNING)
+				ll_str(&l, "Refusing to load the append-only file ")
+				ll_str(&l, name)
+				ll_str(&l, ": it is ")
+				ll_int(&l, size)
+				ll_str(&l, " bytes long and the manifest records ")
+				ll_int(&l, f.size)
+				ll_end(&l)
+				return .Refused
+			}
+			mode = .Bounded
+		case is_last:
+			mode = .Live
+		case:
+			seal_refuse_file("append-only file", name, "the manifest records no length for this encrypted file, which is not the newest")
+			return .Refused
+		}
+	}
+	seal_reading_name = name
+	seal.reader_init(sr, fd, size, key, header, h.kind, mode)
+	sr.on_fail = seal_reader_failed
+	return .Sealed
+}
+
+@(private = "file")
+aof_load_sealed :: proc(r: ^Aof_Reader, sr: ^seal.File_Reader, f: ^Aof_File, is_last: bool, done_before: i64) -> Aof_Load_Outcome {
+	name := string(f.name[:])
+	defer seal.reader_destroy(sr)
+	r.seal = sr
+	defer r.seal = nil
+	head := seal.peek(sr, 5)
+	if sr.state != .Open && sr.state != .End {
+		return .Aborted
+	}
+	if len(head) == 5 && string(head) == "REDIS" {
+		if f.kind != .Base {
+			plog(LOG_WARNING, "Bad file format reading the append only file ", name, ": make a backup of your AOF file, then repair it by hand. Eski has no AOF repair tool.")
+			return .Aborted
+		}
+		plog(LOG_NOTICE, "Reading RDB base file on AOF loading...")
+		rr: rdb.Reader
+		rdb.reader_init_file(&rr, r.fd, pst.checksum)
+		rr.seal = sr
+		rr.progress = persist_loading_progress
+		rr.tick_every = cfg.loading_events_interval_bytes if cfg.loading_events_interval_bytes > 0 else AOF_LOAD_EVENTS_BYTES
+		rr.next_tick = rr.tick_every
+		where_: [dynamic]u8
+		defer delete(where_)
+		aof_path(&where_, name)
+		persist_refuse_name = string(where_[:])
+		res := persist_load_stream(&rr, false)
+		persist_refuse_name = ""
+		rr.seal = nil
+		rdb.reader_destroy(&rr)
+		if res != .Ok {
+			plog(LOG_WARNING, "Error reading the RDB base file ", name, ", AOF loading aborted")
+			return .Aborted
+		}
+		persist_log_load_done()
+		return .Loaded
+	}
+	return aof_load_commands(r, name, is_last, done_before)
+}
+
+@(private = "file")
 aof_load_one :: proc(f: ^Aof_File, is_last: bool, done_before: i64) -> Aof_Load_Outcome {
 	name := string(f.name[:])
 	buf: [PERSIST_PATH_MAX]u8
@@ -5290,9 +5781,18 @@ aof_load_one :: proc(f: ^Aof_File, is_last: bool, done_before: i64) -> Aof_Load_
 		return .Blank
 	}
 	r := Aof_Reader {
-		fd = fd,
+		fd   = fd,
+		size = size,
 	}
 	defer aof_reader_free(&r)
+	sr: seal.File_Reader
+	switch aof_seal_open(fd, f, size, is_last, &sr) {
+	case .Refused, .Torn_Header:
+		return .Aborted
+	case .Sealed:
+		return aof_load_sealed(&r, &sr, f, is_last, done_before)
+	case .Plain:
+	}
 	magic: [5]u8
 	got, _ := linux.pread(fd, magic[:], 0)
 	if got == 5 && string(magic[:]) == "REDIS" {
