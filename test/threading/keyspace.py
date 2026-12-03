@@ -264,6 +264,66 @@ class Keyspace(unittest.TestCase):
                 self.assertEqual(after['keyspace_jobs_submitted']-before['keyspace_jobs_submitted'], count)
                 self.assertEqual(after['keyspace_barriers']-before['keyspace_barriers'], 1)
 
+    def test_buffered_short_reads_stay_on_the_coordinator_path(self):
+        client = self.server.client()
+        self.assertEqual(client.call('SADD', 'pair:set', 'member'), 1)
+        self.assertEqual(client.call('ZADD', 'pair:zset', 1, 'member'), 1)
+        self.assertEqual(client.call('HSET', 'pair:hash', 'field', 'value'), 1)
+        before = self.snapshot()
+        reads = [(('SISMEMBER', 'pair:set', 'member'), 1), (('ZSCORE', 'pair:zset', 'member'), b'1'),
+                 (('HGET', 'pair:hash', 'field'), b'value')]
+        for command, value in reads:
+            self.assertEqual(client.pipeline([command, command]), [value, value])
+        for command, value in reads:
+            self.assertEqual(client.call(*command), value)
+        after = self.snapshot()
+        self.assertEqual(after['keyspace_jobs_submitted']-before['keyspace_jobs_submitted'], 0)
+        self.assertEqual(after['keyspace_inline']-before['keyspace_inline'], 9)
+        self.assertEqual(after['keyspace_barriers']-before['keyspace_barriers'], 0)
+        self.assertEqual(after['keyspace_sync_fallbacks']-before['keyspace_sync_fallbacks'], 0)
+
+    def test_owned_records_keep_other_keys_off_the_record_path(self):
+        client = self.server.client()
+        for key in ('owned:set', 'other:set'):
+            self.assertEqual(client.call('SADD', key, 'member'), 1)
+        before = self.snapshot()
+        self.assertEqual(client.call('SCARD', 'owned:set'), 1)
+        self.assertEqual(client.pipeline([('SISMEMBER', 'other:set', 'member')]*2), [1, 1])
+        self.assertEqual(client.call('SISMEMBER', 'other:set', 'member'), 1)
+        self.assertIsNone(client.call('GET', 'other:string'))
+        self.assertEqual(client.pipeline([('SISMEMBER', 'owned:set', 'member')]*2), [1, 1])
+        self.assertEqual(client.pipeline([('SADD', 'owned:set', 'late'), ('SISMEMBER', 'owned:set', 'late'),
+                                          ('SISMEMBER', 'other:set', 'late')]), [1, 1, 0])
+        self.assertEqual(client.call('SISMEMBER', 'owned:set', 'late'), 1)
+        after = self.snapshot()
+        self.assertEqual(after['keyspace_jobs_submitted']-before['keyspace_jobs_submitted'], 4)
+        self.assertEqual(after['keyspace_inline']-before['keyspace_inline'], 7)
+        self.assertEqual(after['keyspace_barriers']-before['keyspace_barriers'], 1)
+        self.assertEqual(after['keyspace_sync_fallbacks']-before['keyspace_sync_fallbacks'], 0)
+
+    def test_lone_writes_beside_a_changed_record_take_the_ordinary_path(self):
+        client = self.server.client()
+        self.assertEqual(client.call('SADD', 'owned:set', 'member'), 1)
+        before = self.snapshot()
+        self.assertEqual(client.pipeline([('SADD', 'owned:set', 'first'), ('SADD', 'owned:set', 'second')]), [1, 1])
+        self.assertEqual(client.call('SET', 'other:string', 'value'), 'OK')
+        self.error(client, ('INCR', 'other:string'), 'not an integer')
+        self.assertEqual(client.call('HSET', 'other:hash', 'field', 'value'), 1)
+        self.assertEqual(client.call('EXPIRE', 'other:string', 100), 1)
+        self.assertEqual(client.call('GET', 'other:string'), b'value')
+        self.assertIn(client.call('TTL', 'other:string'), range(1, 101))
+        self.assertEqual(client.call('SISMEMBER', 'owned:set', 'second'), 1)
+        self.assertEqual(client.call('DBSIZE'), 3)
+        self.assertEqual(sorted(client.call('SMEMBERS', 'owned:set')), [b'first', b'member', b'second'])
+        self.assertEqual(client.call('GET', 'other:string'), b'value')
+        self.assertIn(client.call('TTL', 'other:string'), range(1, 101))
+        self.assertEqual(client.call('HGET', 'other:hash', 'field'), b'value')
+        after = self.snapshot()
+        self.assertEqual(after['keyspace_jobs_submitted']-before['keyspace_jobs_submitted'], 3)
+        self.assertEqual(after['keyspace_inline']-before['keyspace_inline'], 10)
+        self.assertEqual(after['keyspace_barriers']-before['keyspace_barriers'], 2)
+        self.assertEqual(after['keyspace_sync_fallbacks']-before['keyspace_sync_fallbacks'], 0)
+
     def test_coordinator_turns_drain_and_preserve_worker_dependencies_at_any_worker_count(self):
         for workers in (1, 2, 3):
             with self.subTest(workers=workers), server(workers=workers, arguments=('--maxmemory', '256mb')) as instance:
