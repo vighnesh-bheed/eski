@@ -1030,6 +1030,9 @@ entry_object_attach :: proc "contextless" (e: ^Entry, obj: rawptr, type: Obj_Typ
 	db.heap_objs += 1
 	db.heap_bytes += bytes
 	db_used_memory += bytes
+	if labels_on {
+		object_charge_attach(db, type, obj, bytes)
+	}
 	e.val = nil
 	e.cap = 0
 	e.raw_enc = false

@@ -247,6 +247,7 @@ maintenance_step :: proc "contextless" (reg: ^Registry, scans, moves: int) -> (h
 	} else {
 		table_shrink_if_needed(h.table)
 		maintenance_bind(h, reg)
+		settle(h)
 	}
 	return
 }
@@ -305,6 +306,9 @@ maintenance_memory :: proc "contextless" () -> (mapped, retired, metadata: int) 
 maintenance_effort :: proc "contextless" (h: Hash) -> int {
 	if h.encoding != .Hashtable {
 		return 0
+	}
+	if h.table == nil {
+		return 0 if h.lp == nil else int(compact_of(h).cap)
 	}
 	n := h.table.cap
 	if h.table.resize != nil {
