@@ -1,7 +1,9 @@
 package vsettype
 
+import "base:runtime"
 import "../hnsw"
 import lbl "../label"
+import "../rax"
 import "../vfilter"
 import "../vmath"
 
@@ -69,10 +71,41 @@ Partition :: struct {
 	graph:      hnsw.Index,
 }
 
+Vset_Object :: struct {
+	ledger:     Ledger,
+	using core: Partition,
+	names:      ^rax.Rax,
+	uid:        u64,
+	version:    u64,
+	dim:        int,
+	input_dim:  int,
+	lab:        ^Labelled,
+}
+
+Vset :: ^Vset_Object
+
+Write_Hook :: #type proc(s: Vset)
+
+write_hook: Write_Hook
+
+write_fence :: #force_inline proc(s: Vset) {
+	if write_hook != nil && s != nil {
+		write_hook(s)
+	}
+}
+
 Quant :: enum u8 {
 	Q8,
 	NOQUANT,
 	BIN,
+}
+
+Params :: struct {
+	quant:     Quant,
+	dim:       int,
+	input_dim: int,
+	m:         int,
+	seed:      u64,
 }
 
 INFO_FIELDS :: [9]string{"quant-type", "hnsw-m", "vector-dim", "projection-input-dim", "size", "max-level", "attributes-count", "vset-uid", "hnsw-max-node-uid"}
@@ -99,6 +132,17 @@ elem_quant :: #force_inline proc "contextless" (e: vmath.Elem) -> Quant {
 	return .Q8
 }
 
+params_valid :: proc "contextless" (p: Params) -> bool {
+	if p.quant > .BIN || !vmath.dim_valid(p.dim) || p.m < M_MIN || p.m > M_MAX {
+		return false
+	}
+	return p.input_dim == 0 || (p.input_dim >= p.dim && vmath.dim_valid(p.input_dim))
+}
+
+allocator_of :: #force_inline proc "contextless" (s: Vset) -> runtime.Allocator {
+	return ledger_allocator(&s.ledger)
+}
+
 part_full :: #force_inline proc "contextless" (p: ^Part_Head) -> ^Partition {
 	if p == nil || p.kind == .Compact {
 		return nil
@@ -123,6 +167,88 @@ graph_params :: proc "contextless" (m: int, seed: u64) -> hnsw.Params {
 	return gp
 }
 
+part_init :: proc(p: ^Partition, quant: vmath.Elem, dim: int, m: int, seed: u64, alloc: runtime.Allocator) -> Error {
+	if vmath.arena_init(&p.arena, quant, .Cosine, dim, alloc) != nil {
+		return .Out_Of_Memory
+	}
+	if hnsw.init(&p.graph, graph_params(m, seed), graph_distance, p, alloc) != .None {
+		vmath.arena_destroy(&p.arena)
+		return .Invalid_Parameter
+	}
+	return .None
+}
+
+create :: proc(p: Params) -> (s: Vset, err: Error) {
+	if !params_valid(p) {
+		return nil, .Invalid_Parameter
+	}
+	s = cast(Vset)runtime.heap_alloc(size_of(Vset_Object), true)
+	if s == nil {
+		return nil, .Out_Of_Memory
+	}
+	blocks_note(1)
+	s.ledger.bytes = usable_size(s)
+	s.dim = p.dim
+	s.input_dim = p.input_dim
+	if err = part_init(&s.core, quant_elem(p.quant), p.dim, p.m, p.seed if p.seed != 0 else rand64(), allocator_of(s)); err != .None {
+		runtime.heap_free(s)
+		blocks_note(-1)
+		return nil, err
+	}
+	s.names = rax.create()
+	s.uid = next_uid()
+	return s, .None
+}
+
+part_element_release :: proc(s: Vset, p: ^Part_Head, e: ^Element) {
+	if e.name != nil {
+		part_free(s, p, e.name)
+	}
+	if e.attr.blob != nil {
+		vfilter.attribute_destroy(&e.attr, part_allocator(s, p))
+		p.attributes -= 1
+	}
+	e^ = {}
+}
+
+part_release_all :: proc(s: Vset, p: ^Part_Head) {
+	for i in 0 ..< p.count {
+		part_element_release(s, p, &p.elements[p.order[i]])
+	}
+	part_free(s, p, p.elements)
+	part_free(s, p, p.order)
+	p.elements = nil
+	p.order = nil
+	p.element_cap = 0
+	p.order_cap = 0
+	p.count = 0
+	if full := part_full(p); full != nil {
+		hnsw.destroy(&full.graph)
+	}
+	vmath.arena_destroy(&p.arena)
+}
+
+destroy :: proc(s: Vset) {
+	write_fence(s)
+	if s == nil {
+		return
+	}
+	if s.lab != nil {
+		labelled_destroy(s)
+	}
+	part_release_all(s, &s.core)
+	rax.destroy(s.names)
+	runtime.heap_free(s)
+	blocks_note(-1)
+}
+
+ledger_balance :: proc "contextless" (s: Vset) -> int {
+	if s == nil {
+		return 0
+	}
+	return s.ledger.bytes - usable_size(s) - block_bytes(s)
+}
+
 part_block_bytes :: proc "contextless" (p: ^Part_Head) -> int {
 	n := usable_size(p.elements) + usable_size(p.order) + usable_size(p.arena.block)
 	if full := part_full(p); full != nil {
@@ -137,13 +263,48 @@ part_block_bytes :: proc "contextless" (p: ^Part_Head) -> int {
 	return n
 }
 
+block_bytes :: proc "contextless" (s: Vset) -> int {
+	n := part_block_bytes(&s.core)
+	if s.lab != nil {
+		n += labelled_block_bytes(s)
+	}
+	return n
+}
+
+card :: #force_inline proc "contextless" (s: Vset) -> int {
+	if s == nil {
+		return 0
+	}
+	if s.lab != nil {
+		return s.lab.total
+	}
+	return s.count
+}
+
+dim :: #force_inline proc "contextless" (s: Vset) -> int {
+	return s.dim
+}
+
+quant :: #force_inline proc "contextless" (s: Vset) -> Quant {
+	return elem_quant(s.arena.elem)
+}
+
 quant_name :: proc "contextless" (q: Quant) -> string {
 	return vmath.elem_name(quant_elem(q))
+}
+
+element_name :: #force_inline proc "contextless" (s: Vset, slot: u32) -> []u8 {
+	e := &s.elements[slot]
+	return e.name[:e.len]
 }
 
 part_element_name :: #force_inline proc "contextless" (p: ^Part_Head, slot: u32) -> []u8 {
 	e := &p.elements[slot]
 	return e.name[:e.len]
+}
+
+element_attribute :: proc "contextless" (s: Vset, slot: u32) -> (text: string, ok: bool) {
+	return part_element_attribute(&s.core, slot)
 }
 
 part_element_attribute :: proc "contextless" (p: ^Part_Head, slot: u32) -> (text: string, ok: bool) {
@@ -154,6 +315,17 @@ part_element_attribute :: proc "contextless" (p: ^Part_Head, slot: u32) -> (text
 	return vfilter.attribute_text(e.attr), true
 }
 
+find :: proc "contextless" (s: Vset, name: []u8) -> (slot: u32, ok: bool) {
+	if s == nil || s.lab != nil {
+		return NIL_SLOT, false
+	}
+	v, found := rax.find(s.names, name)
+	if !found {
+		return NIL_SLOT, false
+	}
+	return u32(uintptr(v) - 1), true
+}
+
 grow_capacity :: #force_inline proc "contextless" (cap: int) -> int {
 	if cap < 16 {
 		return max(1, cap * 2)
@@ -162,6 +334,49 @@ grow_capacity :: #force_inline proc "contextless" (cap: int) -> int {
 		return cap + cap / 2
 	}
 	return cap + cap / 4
+}
+
+ensure_slot :: proc(s: Vset) -> Error {
+	return part_ensure_slot(s, &s.core)
+}
+
+part_ensure_slot :: proc(s: Vset, p: ^Part_Head) -> Error {
+	if p.count >= SLOT_MAX {
+		return .Out_Of_Memory
+	}
+	if p.arena.free == NIL_SLOT && p.arena.high == p.arena.cap {
+		if vmath.arena_reserve(&p.arena, min(grow_capacity(int(p.arena.cap)), SLOT_MAX)) != nil {
+			return .Out_Of_Memory
+		}
+	}
+	if p.mode != .Flat {
+		g := part_graph(p)
+		if g.free_head == hnsw.NONE && g.slots == g.cap {
+			if hnsw.reserve_capacity(g, min(grow_capacity(g.cap), SLOT_MAX)) != .None {
+				return .Out_Of_Memory
+			}
+		}
+	}
+	high := int(p.arena.high) + 1
+	if high > int(p.element_cap) {
+		cap := max(high, grow_capacity(int(p.element_cap)))
+		q := part_resize(s, p, p.elements, int(p.element_cap) * size_of(Element), cap * size_of(Element), align_of(Element), true)
+		if q == nil {
+			return .Out_Of_Memory
+		}
+		p.elements = ([^]Element)(q)
+		p.element_cap = u32(cap)
+	}
+	if p.count + 1 > int(p.order_cap) {
+		cap := max(p.count + 1, grow_capacity(int(p.order_cap)))
+		q := part_resize(s, p, p.order, int(p.order_cap) * size_of(u32), cap * size_of(u32), align_of(u32), false)
+		if q == nil {
+			return .Out_Of_Memory
+		}
+		p.order = ([^]u32)(q)
+		p.order_cap = u32(cap)
+	}
+	return .None
 }
 
 part_refresh_prefetch :: proc(p: ^Partition) {

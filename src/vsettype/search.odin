@@ -65,6 +65,47 @@ make_hit :: #force_inline proc "contextless" (p: ^Part_Head, q: vmath.Query, slo
 	return Hit{score = vmath.arena_query_score(&p.arena, q, slot), seq = p.elements[slot].seq, slot = slot, part = p.id}
 }
 
+build_query :: proc(s: Vset, req: ^Search_Request, sc: ^Scratch) -> (q: vmath.Query, f: Failure) {
+	buf, got := scratch_query(sc, vmath.query_bytes(&s.arena))
+	if !got {
+		return {}, failure(.Out_Of_Memory)
+	}
+	ok: bool
+	switch req.kind {
+	case .Element:
+		slot, found := find(s, req.element)
+		if !found {
+			return {}, failure(.Element_Not_Found)
+		}
+		tmp, made := scratch_floats(sc, s.dim)
+		if !made {
+			return {}, failure(.Out_Of_Memory)
+		}
+		q, ok = vmath.query_rebuild(&s.arena, slot, tmp, buf)
+	case .Vector:
+		n := len(req.vector)
+		if n == s.dim {
+			q, ok = vmath.query_encode(&s.arena, req.vector, buf)
+		} else if s.input_dim > 0 {
+			if n != s.input_dim {
+				return {}, failure(.Projection_Input_Mismatch, n, s.input_dim)
+			}
+			tmp, made := scratch_floats(sc, s.dim)
+			if !made {
+				return {}, failure(.Out_Of_Memory)
+			}
+			project(req.vector, s.input_dim, s.dim, tmp)
+			q, ok = vmath.query_encode(&s.arena, tmp, buf)
+		} else {
+			return {}, failure(.Dimension_Mismatch, n, s.dim)
+		}
+	}
+	if !ok {
+		return {}, failure(.Out_Of_Memory)
+	}
+	return q, {}
+}
+
 filter_compile :: proc(f: ^Filter, expression: string, sc: ^Scratch) -> Failure {
 	program, near, cerr := vfilter.compile(expression, sc.allocator)
 	switch cerr {
@@ -165,6 +206,10 @@ heap_push_bounded :: proc(h: ^[dynamic]Hit, x: Hit, k: int) {
 	}
 }
 
+exact_scan :: proc(s: Vset, q: vmath.Query, k: int, accept: ^Accept_Context, sc: ^Scratch, out: ^[dynamic]Hit) -> Failure {
+	return part_exact_scan(&s.core, q, k, accept, sc, out)
+}
+
 part_exact_scan :: proc(p: ^Part_Head, q: vmath.Query, k: int, accept: ^Accept_Context, sc: ^Scratch, out: ^[dynamic]Hit) -> Failure {
 	heap := &sc.hits
 	clear(heap)
@@ -195,6 +240,17 @@ saturating_mul :: #force_inline proc "contextless" (a: int, b: int) -> int {
 	return a * b
 }
 
+search :: proc(s: Vset, req: ^Search_Request, scratch: ^Scratch, out: ^[dynamic]Hit) -> Failure {
+	guard: Scratch_Guard
+	sc := guard_begin(&guard, scratch)
+	defer guard_end(&guard)
+	q, f := build_query(s, req, sc)
+	if f.err != .None {
+		return f
+	}
+	return search_query(s, q, req, sc, out)
+}
+
 filter_check :: proc(req: ^Search_Request, sc: ^Scratch) -> Failure {
 	if !req.use_filter {
 		return {}
@@ -203,6 +259,64 @@ filter_check :: proc(req: ^Search_Request, sc: ^Scratch) -> Failure {
 	f := filter_compile(&filter, req.filter, sc)
 	filter_destroy(&filter, sc)
 	return f
+}
+
+search_query :: proc(s: Vset, q: vmath.Query, req: ^Search_Request, sc: ^Scratch, out: ^[dynamic]Hit) -> Failure {
+	f: Failure
+	filter: Filter
+	defer filter_destroy(&filter, sc)
+	actx := Accept_Context{part = &s.core, filter = &filter}
+	accept: ^Accept_Context
+	if req.use_filter {
+		if f = filter_compile(&filter, req.filter, sc); f.err != .None {
+			return f
+		}
+		accept = &actx
+	}
+	count := req.count if req.count > 0 else COUNT_DEFAULT
+	k := min(count, s.count)
+	start := len(out)
+	if accept != nil && filter_never(&filter) {
+		k = 0
+	}
+	if k > 0 {
+		if req.truth {
+			if f = exact_scan(s, q, k, accept, sc, out); f.err != .None {
+				return f
+			}
+		} else {
+			budget := req.filter_ef if req.filter_ef > 0 else saturating_mul(count, FILTER_EF_FACTOR)
+			if f = graph_search(s, q, k, req.ef, accept, budget, sc, out); f.err != .None {
+				return f
+			}
+		}
+	}
+	if req.use_epsilon {
+		floor := 1 - req.epsilon
+		w := start
+		for i in start ..< len(out) {
+			if out[i].score >= floor {
+				out[w] = out[i]
+				w += 1
+			}
+		}
+		resize(out, w)
+	}
+	return {}
+}
+
+graph_search :: proc(s: Vset, q: vmath.Query, k: int, search_ef: int, accept: ^Accept_Context, budget: int, sc: ^Scratch, out: ^[dynamic]Hit) -> Failure {
+	n, f := part_graph_candidates(&s.core, q, k, search_ef, accept, accept_hook, budget, sc)
+	if f.err != .None {
+		return f
+	}
+	start := len(out)
+	reserve(out, start + n)
+	for c in sc.candidates[:n] {
+		append(out, make_hit(&s.core, q, c.id))
+	}
+	slice.sort_by(out[start:], hit_better)
+	return {}
 }
 
 part_graph_candidates :: proc(p: ^Partition, q: vmath.Query, k: int, search_ef: int, actx: rawptr, accept: hnsw.Accept_Proc, budget: int, sc: ^Scratch) -> (n: int, f: Failure) {
