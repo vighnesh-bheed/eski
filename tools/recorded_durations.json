@@ -1,0 +1,209 @@
+{
+ "note": "Seconds each stage, functional step and plan step took on the named machine. Preflight sums them into a planning figure for another host; they are durations of whole steps, not measurements of the server.",
+ "records": [
+  {
+   "covers": {
+    "functional/packages": [
+     "functional/packages-debug",
+     "functional/packages-sanitizer",
+     "functional/packages-release",
+     "functional/packages-drivers"
+    ]
+   },
+   "functional": {
+    "conformance-off": 216.84,
+    "documentation": 0.07,
+    "labelled": 896.61,
+    "owners-only-user": 933.58,
+    "owners-shared": 905.85,
+    "owners-user": 925.88,
+    "packages": 2624.65,
+    "scripting-off": 7.98,
+    "search-advanced-reference": 2.97,
+    "search-capture": 1.77,
+    "search-clients": 20.54,
+    "search-consistency": 28.51,
+    "search-generated-reference": 11.75,
+    "search-oracle": 13.95,
+    "search-pipeline-reference": 3.17,
+    "search-smoke": 1.92,
+    "smoke-off": 656.27,
+    "strict-check": 16.33,
+    "vector-replies-off": 1.67,
+    "vectorset-off": 51.33
+   },
+   "later": {
+    "cpus": "CPUs 6 to 13",
+    "recorded": "2026-11-21",
+    "source": "single-step runs of test/functional/check.py on the same machine and a later revision, added when the steps were added; search-generated-reference ran every case and failed on the differences it reports",
+    "steps": [
+     "search-consistency",
+     "search-generated-reference",
+     "search-oracle"
+    ]
+   },
+   "machine": {
+    "cpu": "Intel Core Ultra 7 265H laptop, 16 CPUs, 62 GiB, Fedora 44, kernel 7.2.10",
+    "cpus": "CPUs 0 to 5, server CPU 0, client CPUs 2 and 3"
+   },
+   "name": "full correctness",
+   "partial": {
+    "diagnostics-build": "the archives were already built in that checkout",
+    "functional/documentation": "failed at once in that revision",
+    "functional/packages": "ended at its first failing driver; the drivers after it did not run",
+    "functional/search-capture": "failed at once in that revision",
+    "lua-build": "the archives were already built in that checkout"
+   },
+   "plan_profile": null,
+   "profile": "full",
+   "recorded": "2026-11-18",
+   "revision": "6a8857903bdc59dc82e468eb752e1e9451750a21",
+   "source": "a full correctness run of tools/rented_run.py on another revision of this tree; the machine also served other work",
+   "stages": {
+    "change-log-build": 0.37,
+    "change-log-probe": 0.32,
+    "diagnostics-build": 0.06,
+    "lua-build": 0.03,
+    "native": 10.39,
+    "release-build": 53.97,
+    "search-json-probe": 0.92,
+    "simulation-build": 3.23,
+    "virtual": 25.59
+   }
+  },
+  {
+   "functional": {
+    "conformance-threads": 362.72,
+    "labelled-threads": 1150.94,
+    "owners-only-user-threads": 1149.88,
+    "owners-shared-threads": 1133.05,
+    "owners-user-threads": 1167.01,
+    "packages-drivers-threads": 336.93,
+    "scripting-threads": 17.22,
+    "search-capture-threads": 6.33,
+    "search-smoke-threads": 9.49,
+    "smoke-threads": 758.42,
+    "vector-replies-threads": 3.07,
+    "vectorset-threads": 89.59
+   },
+   "machine": {
+    "cpu": "Intel Core Ultra 7 265H laptop, 16 CPUs, 62 GiB, Fedora 44, kernel 7.2.10",
+    "cpus": "CPUs 6 to 13, the efficiency cores, without a server or client CPU split"
+   },
+   "name": "threaded functional steps",
+   "partial": {},
+   "plan_profile": null,
+   "profile": "full",
+   "recorded": "2026-11-21",
+   "revision": "ea5d9916615eb21831644ae6052bee9e2d73383f",
+   "source": "each threaded step of test/functional/check.py run once through --steps on a release build of this revision with the change that added the threaded pass; three of the four label and owner mode steps ran while other driver runs of the same work and other work shared the machine",
+   "supplements": "full correctness"
+  },
+  {
+   "functional": {
+    "packages-drivers-address": 2480.0,
+    "packages-drivers-thread": 2339.01
+   },
+   "machine": {
+    "cpu": "Intel Core Ultra 7 265H laptop, 16 CPUs, 62 GiB, Fedora 44, kernel 7.2.10",
+    "cpus": "CPUs 6 to 13, the efficiency cores, without a server or client CPU split"
+   },
+   "name": "sanitizer driver steps",
+   "partial": {},
+   "plan_profile": null,
+   "profile": "full",
+   "recorded": "2026-11-21",
+   "revision": "ea5d9916615eb21831644ae6052bee9e2d73383f",
+   "source": "the two sanitizer driver groups of test/run_packages.sh on servers built from this revision with the change that added them: each figure is the group's first run (the thread one through test/functional/check.py --steps, the address one through the runner directly, both at the same time) plus a later run of the eleven driver items added to the groups afterwards (kill matrix, log byte comparison, persistence drivers plain and sealed); the two items added last, a few seconds each, are not included; the drivers group gained the same eleven items, about 1,070 seconds on this machine, which the full record's packages figure does not include",
+   "supplements": "full correctness"
+  },
+  {
+   "functional": {
+    "fuzz-parsers": 66.96
+   },
+   "machine": {
+    "cpu": "Intel Core Ultra 7 265H laptop, 16 CPUs, 62 GiB, Fedora 44, kernel 7.2.10",
+    "cpus": "CPUs 6 to 13, the efficiency cores, without a server or client CPU split"
+   },
+   "name": "parser fuzzing step",
+   "partial": {},
+   "plan_profile": null,
+   "profile": "full",
+   "recorded": "2026-11-22",
+   "revision": "ea5d9916615eb21831644ae6052bee9e2d73383f",
+   "source": "one run of test/functional/check.py --steps fuzz-parsers at the default budget (--fuzz-scale 1) on this revision with the change that added the step, including the runner's build of the address sanitizer server; three wire targets failed on the defects they report and stopped at their first failure, so a passing run takes longer by the rest of their rounds, about 30 seconds on this machine",
+   "supplements": "full correctness"
+  },
+  {
+   "functional": {
+    "search-runner-tests": 0.11,
+    "search-smoke": 8.38
+   },
+   "machine": {
+    "cpu": "Intel Core Ultra 7 265H laptop, 16 CPUs, 62 GiB, Fedora 44, kernel 7.2.10",
+    "cpus": "CPUs 6 to 13, server CPU 6, client CPUs 8 and 9"
+   },
+   "name": "rehearsal",
+   "partial": {},
+   "plan": {
+    "access-owner-bytes": 1.02,
+    "access-owner-forms": 0.41,
+    "access-owner-scale": 5.08,
+    "access-owner-vset": 7.49,
+    "access-scripts-labelled": 0.31,
+    "access-scripts-off": 0.32,
+    "access-scripts-owners": 0.31,
+    "aggregate": 3.12,
+    "aof-append": 1.07,
+    "change-log-append": 1.17,
+    "full-text": 3.67,
+    "graph-load": 0.41,
+    "hybrid": 3.22,
+    "internal-hash-resize": 3.83,
+    "internal-set-resize": 4.13,
+    "internal-sort": 7.83,
+    "internal-store": 141.7,
+    "internal-zset-resize": 4.04,
+    "json-commands": 5.18,
+    "noise-floor": 61.59,
+    "persistence-engines": 25.71,
+    "save-load": 2.22,
+    "search-hash": 7.68,
+    "search-json": 2.37,
+    "search-json-fields": 3.17,
+    "simulation-rate": 0.42,
+    "stock-exam": 246.66,
+    "stock-fill": 73.18,
+    "stock-spec": 169.69,
+    "trace-access": 6.83,
+    "trace-change-log": 6.78,
+    "trace-json": 6.78,
+    "trace-persistence": 7.03,
+    "trace-search": 6.98,
+    "trace-stock": 9.13,
+    "trace-vector-sets": 6.98,
+    "vector-search": 3.37,
+    "vector-sets": 3.67,
+    "vector-sets-threads": 0.72
+   },
+   "plan_profile": "rehearsal",
+   "profile": "rehearsal",
+   "recorded": "2026-11-18",
+   "revision": "1263129c5d9e89b41d66697dc90fe438e99220fe",
+   "source": "a rehearsal of tools/rented_run.py with the rehearsal plan from a fresh clone; the machine also served other work",
+   "stages": {
+    "change-log-build": 0.47,
+    "change-log-probe": 0.31,
+    "debug-build": 80.56,
+    "diagnostics-build": 0.16,
+    "lua-build": 3.17,
+    "native": 0.32,
+    "release-build": 67.67,
+    "search-json-probe": 2.82,
+    "simulation-build": 4.02,
+    "virtual": 0.16
+   }
+  }
+ ],
+ "schema": "eski-recorded-durations-v1"
+}
