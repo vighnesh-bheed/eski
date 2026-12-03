@@ -153,3 +153,85 @@ algorithm_registry_refuses_duplicates_and_forgets :: proc(t: ^testing.T) {
 	testing.expect(t, !fi.language_supported(.German))
 	testing.expect(t, fi.vector_algorithm(.Svs_Vamana) != nil && fi.vector_algorithm(.Svs_Vamana).refused)
 }
+
+@(test)
+algorithm_registry_end_to_end :: proc(t: ^testing.T) {
+	if len(dbs) == 0 {
+		db_init()
+	}
+	db_cur = &dbs[0]
+	db_flush_all()
+	search_definitions_clear()
+	registry_test_counts = {}
+	{
+		c := Conn{fd = -1, db = db_cur, resp = 2, wcap = 65536}
+		c.wbuf = cast([^]u8)runtime.heap_alloc(c.wcap)
+		defer runtime.heap_free(c.wbuf)
+		testing.expect_value(t, set_test_call(&c, cmd_ft_create, []string{"FT.CREATE", "early", "LANGUAGE", "german", "SCHEMA", "t", "TEXT"}), "+OK\r\n")
+		testing.expect_value(t, set_test_call(&c, cmd_ft_search, []string{"FT.SEARCH", "early", "haus", "LANGUAGE", "german"}),
+			"-SEARCH_OPTION_INVALID LANGUAGE german is not supported\r\n")
+		testing.expect_value(t, set_test_call(&c, cmd_ft_dropindex, []string{"FT.DROPINDEX", "early"}), "+OK\r\n")
+	}
+	if !registry_test_register(t) {
+		registry_test_unregister()
+		return
+	}
+	defer registry_test_unregister()
+	defer search_definitions_clear()
+	defer db_flush_all()
+	c := Conn{fd = -1, db = db_cur, resp = 2, wcap = 1 << 20}
+	c.wbuf = cast([^]u8)runtime.heap_alloc(c.wcap)
+	defer runtime.heap_free(c.wbuf)
+	unknown := set_test_call(&c, cmd_ft_search, []string{"FT.SEARCH", "none", "x", "SCORER", "NOSUCH"})
+	testing.expect(t, strings.has_prefix(unknown, "-"))
+	created := set_test_call(&c, cmd_ft_create, []string{
+		"FT.CREATE", "reg", "ON", "HASH", "PREFIX", "1", "reg:", "SCHEMA", "t", "TEXT",
+		"v", "VECTOR", "testflat", "8", "TYPE", "FLOAT32", "DIM", "2", "DISTANCE_METRIC", "L2", "BLOCK_SIZE", "64",
+	})
+	testing.expect_value(t, created, "+OK\r\n")
+	cosine := set_test_call(&c, cmd_ft_create, []string{
+		"FT.CREATE", "reg2", "SCHEMA", "v", "VECTOR", "TESTFLAT", "6", "TYPE", "FLOAT32", "DIM", "2", "DISTANCE_METRIC", "COSINE",
+	})
+	testing.expect_value(t, cosine, "-SEARCH_PARSE_ARGS Bad arguments for vector similarity TESTFLAT index `DISTANCE_METRIC`: Unknown argument\r\n")
+	int8 := set_test_call(&c, cmd_ft_create, []string{
+		"FT.CREATE", "reg2", "SCHEMA", "v", "VECTOR", "TESTFLAT", "6", "TYPE", "INT8", "DIM", "2", "DISTANCE_METRIC", "L2",
+	})
+	testing.expect_value(t, int8, "-SEARCH_PARSE_ARGS Bad arguments for vector similarity TESTFLAT index `TYPE`: Unknown argument\r\n")
+	hnsw_only := set_test_call(&c, cmd_ft_create, []string{
+		"FT.CREATE", "reg2", "SCHEMA", "v", "VECTOR", "TESTFLAT", "8", "TYPE", "FLOAT32", "DIM", "2", "DISTANCE_METRIC", "L2", "M", "4",
+	})
+	testing.expect_value(t, hnsw_only, "-SEARCH_PARSE_ARGS Bad arguments for algorithm TESTFLAT: M\r\n")
+	one := "\x00\x00\x80?\x00\x00\x00\x00"
+	two := "\x00\x00\x00\x00\x00\x00\x80?"
+	testing.expect_value(t, set_test_call(&c, cmd_hset, []string{"HSET", "reg:1", "t", "hello hello world", "v", one}), ":2\r\n")
+	testing.expect_value(t, set_test_call(&c, cmd_hset, []string{"HSET", "reg:2", "t", "other words", "v", two}), ":2\r\n")
+	testing.expect(t, registry_test_counts.sources >= 1 && registry_test_counts.adds >= 2)
+	info := set_test_call(&c, cmd_ft_info, []string{"FT.INFO", "reg"})
+	registry_test_has(t, info, "+algorithm\r\n+TESTFLAT\r\n")
+	knn := set_test_call(&c, cmd_ft_search, []string{"FT.SEARCH", "reg", "*=>[KNN 1 @v $q]", "PARAMS", "2", "q", one, "RETURN", "0", "DIALECT", "2"})
+	testing.expect_value(t, knn, "*2\r\n:1\r\n$5\r\nreg:1\r\n")
+	testing.expect(t, registry_test_counts.searches >= 1)
+	scored := set_test_call(&c, cmd_ft_search, []string{"FT.SEARCH", "reg", "hello", "SCORER", "TESTSCORE", "WITHSCORES", "NOCONTENT"})
+	testing.expect_value(t, scored, "*3\r\n:1\r\n$5\r\nreg:1\r\n$2\r\n14\r\n")
+	hybrid := set_test_call(&c, cmd_ft_hybrid, []string{
+		"FT.HYBRID", "reg", "SEARCH", "hello", "VSIM", "@v", "$q", "COMBINE", "testsum", "0", "PARAMS", "2", "q", one,
+	})
+	registry_test_has(t, hybrid, "$5\r\nreg:1\r\n$7\r\n__score\r\n$3\r\n110\r\n")
+	registry_test_has(t, hybrid, "$5\r\nreg:2\r\n$7\r\n__score\r\n$2\r\n10\r\n")
+	explained := set_test_call(&c, cmd_ft_hybrid, []string{
+		"FT.HYBRID", "reg", "SEARCH", "hello", "VSIM", "@v", "$q", "COMBINE", "TESTSUM", "0", "EXPLAINSCORE", "PARAMS", "2", "q", one,
+	})
+	registry_test_has(t, explained, "final score: text 100 + vector 10 = 110")
+	registry_test_has(t, explained, "Hybrid score (TESTSUM)")
+	refused := set_test_call(&c, cmd_ft_hybrid, []string{
+		"FT.HYBRID", "reg", "SEARCH", "hello", "VSIM", "@v", "$q", "COMBINE", "TESTSUM", "2", "CONSTANT", "1", "PARAMS", "2", "q", one,
+	})
+	testing.expect_value(t, refused, "-SEARCH_PARSE_ARGS CONSTANT: Unknown argument\r\n")
+	testing.expect_value(t, set_test_call(&c, cmd_ft_dropindex, []string{"FT.DROPINDEX", "reg"}), "+OK\r\n")
+	testing.expect_value(t, set_test_call(&c, cmd_ft_create, []string{"FT.CREATE", "de", "ON", "HASH", "PREFIX", "1", "de:", "LANGUAGE", "german", "SCHEMA", "t", "TEXT"}), "+OK\r\n")
+	testing.expect_value(t, set_test_call(&c, cmd_hset, []string{"HSET", "de:1", "t", "hauser"}), ":1\r\n")
+	testing.expect_value(t, set_test_call(&c, cmd_hset, []string{"HSET", "de:2", "t", "garten"}), ":1\r\n")
+	testing.expect_value(t, set_test_call(&c, cmd_ft_search, []string{"FT.SEARCH", "de", "haus", "LANGUAGE", "german", "NOCONTENT"}), "*2\r\n:1\r\n$4\r\nde:1\r\n")
+	testing.expect_value(t, set_test_call(&c, cmd_ft_search, []string{"FT.SEARCH", "de", "haus", "NOCONTENT"}), "*2\r\n:1\r\n$4\r\nde:1\r\n")
+	testing.expect_value(t, set_test_call(&c, cmd_ft_dropindex, []string{"FT.DROPINDEX", "de"}), "+OK\r\n")
+}
