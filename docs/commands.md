@@ -40,6 +40,11 @@ Regenerate with `python3 -I test/readme_tables.py`; verify with `python3 -I test
 | `CLIENT TRACKINGINFO` | — | Returns information about server-assisted client-side caching for the connection. |
 | `CLIENT UNBLOCK` | `<client-id> [(TIMEOUT \| ERROR)]` | Unblocks a client blocked by a blocking command from a different connection. |
 | `CLIENT UNPAUSE` | — | Resumes processing commands from paused clients. |
+| `CONTEXT` | — | A container for commands that manage label contexts. |
+| `CONTEXT CREATE` | `[LEVEL <marking>] [TRUST <trust>]` | Creates a context with a fixed label, bound to the current login, and returns its handle. |
+| `CONTEXT DROP` | `<handle>` | Ends a context. |
+| `CONTEXT HELP` | — | Returns helpful text about the different subcommands. |
+| `CONTEXT INFO` | `<handle>` | Returns the marking and trust of a context. |
 | `ECHO` | `<message>` | Returns the given string. |
 | `HELLO` | `[<protover> [AUTH <username> <password>] [SETNAME <clientname>]]` | Handshakes with the server. |
 | `PING` | `[<message>]` | Returns the server's liveliness response. |

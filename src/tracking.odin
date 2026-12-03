@@ -503,6 +503,7 @@ trk_enable_prefix :: proc(c: ^Conn, st: ^Ps_State, p: []u8) {
 	at := trk_client_prefix_at(st, bs.prefix)
 	inject_at(&st.trk_prefixes, at, bs.prefix)
 	trk_metadata_adjust(bs, 1)
+	trk_metadata_hold(st, bs, 1)
 	client_metadata_sync(c)
 }
 
@@ -630,6 +631,7 @@ tracking_disable :: proc(c: ^Conn) {
 			}
 		}
 		trk_metadata_adjust(bs, 1)
+		trk_metadata_hold(st, bs, -1)
 		if len(bs.clients) == 0 {
 			trk_free_bcast(idx)
 		}
@@ -1036,9 +1038,11 @@ trk_client_prefix_at :: proc(st: ^Ps_State, p: []u8) -> int {
 
 trk_metadata_adjust :: proc(bs: ^Trk_Prefix, sign: int) {
 	if len(bs.clients) == 0 { return }
-	c := bs.clients[0]
-	c.pubsub.metadata_shared += sign * (size_of(Trk_Prefix) + len(bs.prefix) + cap(bs.clients) * size_of(^Conn) + cap(bs.batch) * size_of(Trk_Batch_Key) + bs.batch_bytes + client_map_memory(bs.seen))
-	client_metadata_sync(c)
+	client_shared_entries += sign * (size_of(Trk_Prefix) + (cap(bs.clients) - len(bs.clients)) * size_of(^Conn) + cap(bs.batch) * size_of(Trk_Batch_Key) + bs.batch_bytes + client_map_memory(bs.seen))
+}
+
+trk_metadata_hold :: proc "contextless" (st: ^Ps_State, bs: ^Trk_Prefix, sign: int) {
+	st.metadata_held += sign * (size_of(^Conn) + len(bs.prefix))
 }
 
 tracking_release_idle :: proc() {

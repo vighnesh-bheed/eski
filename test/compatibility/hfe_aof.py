@@ -44,6 +44,43 @@ def read_commands(directory):
     return result
 
 
+def server_ms(client):
+    seconds, micros = client.call('TIME')
+    return int(seconds) * 1000 + int(micros) // 1000
+
+
+def after_deadline(client, deadline):
+    wait_for(lambda: server_ms(client) > deadline, label='the server clock to pass the field deadline')
+
+
+def dump_and_restore(c, key):
+    payload = c.call('DUMP', key)
+    return c.call('RESTORE', 'x-restored', 0, payload)
+
+
+OVER_EXPIRED_FIELD = (
+    ('hset', lambda c, k: c.call('HSET', k, 'f1', 'n', 'f4', 'x')),
+    ('hmset', lambda c, k: c.call('HMSET', k, 'f1', 'n')),
+    ('hsetnx', lambda c, k: c.call('HSETNX', k, 'f1', 'n')),
+    ('hincrby', lambda c, k: c.call('HINCRBY', k, 'f1', 5)),
+    ('hincrbyfloat', lambda c, k: c.call('HINCRBYFLOAT', k, 'f1', '1.5')),
+    ('hdel', lambda c, k: c.call('HDEL', k, 'f1', 'f2')),
+    ('hexpire', lambda c, k: c.call('HEXPIRE', k, 900, 'FIELDS', 2, 'f1', 'f2')),
+    ('hexpire-nx', lambda c, k: c.call('HEXPIRE', k, 900, 'NX', 'FIELDS', 3, 'f1', 'f2', 'f3')),
+    ('hexpire-xx', lambda c, k: c.call('HEXPIRE', k, 900, 'XX', 'FIELDS', 3, 'f1', 'f2', 'f3')),
+    ('hexpire-gt', lambda c, k: c.call('HPEXPIRE', k, 999999, 'GT', 'FIELDS', 3, 'f1', 'f2', 'f3')),
+    ('hexpire-lt', lambda c, k: c.call('HPEXPIRE', k, 1000, 'LT', 'FIELDS', 3, 'f1', 'f2', 'f3')),
+    ('hexpireat-past', lambda c, k: c.call('HPEXPIREAT', k, 1, 'FIELDS', 3, 'f1', 'f2', 'f3')),
+    ('hpersist', lambda c, k: c.call('HPERSIST', k, 'FIELDS', 3, 'f1', 'f2', 'f3')),
+    ('hrandfield', lambda c, k: (c.call('HRANDFIELD', k, -5), c.call('HSET', k, 'f9', 9))),
+    ('rename', lambda c, k: c.call('RENAME', k, 'x-renamed')),
+    ('copy', lambda c, k: c.call('COPY', k, 'x-copied')),
+    ('move', lambda c, k: c.call('MOVE', k, 1)),
+    ('dump', dump_and_restore),
+    ('hget', lambda c, k: (c.call('HGET', k, 'f1'), c.call('HSET', k, 'f1', 'again'))),
+)
+
+
 class HashExpiryAof(unittest.TestCase):
     def setUp(self):
         self.server = Server(BINARY, workers=0, arguments=('--keyspace-threads', str(KEYSPACE_THREADS), '--appendonly', 'yes',

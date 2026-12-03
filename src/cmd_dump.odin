@@ -234,6 +234,9 @@ restore_options :: proc(c: ^Conn, args: [][]u8) -> (opts: Restore_Options, ok: b
 
 @(private = "file")
 restore_deep :: proc(c: ^Conn) -> bool {
+	if labels_on {
+		return true
+	}
 	if !persist_deep_sanitize(true) {
 		return false
 	}

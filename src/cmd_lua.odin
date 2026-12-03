@@ -79,7 +79,7 @@ lua_outer_readonly :: proc(cmd: ^Command, argv: [][]u8) -> bool {
 		_, flags, _, err := lua_source_plan(argv[1])
 		return err == "" && flags & LUA_FLAG_NO_WRITES != 0
 	}
-	if cmd.handler == cmd_evalsha {
+	if cmd.handler == cmd_evalsha && !labels_on {
 		digest, good := lua_digest_parse(argv[1])
 		if good {
 			if entry := lua_cache_find(digest); entry != nil {

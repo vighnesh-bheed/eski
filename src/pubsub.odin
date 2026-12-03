@@ -97,6 +97,7 @@ ps_detach :: proc(c: ^Conn, e: ^Ps_Entry) {
 		}
 	}
 	ps_metadata_adjust(e, 1)
+	ps_metadata_hold(c.pubsub, e, -1)
 	client_metadata_sync(c)
 	if len(e.subs) == 0 {
 		ps_free_entry(e)
@@ -134,6 +135,7 @@ ps_subscribe :: proc(c: ^Conn, kind: Ps_Kind, name: []u8) -> bool {
 	append(&e.subs, c)
 	append(&st.lists[kind], e)
 	ps_metadata_adjust(e, 1)
+	ps_metadata_hold(st, e, 1)
 	client_metadata_sync(c)
 	return true
 }

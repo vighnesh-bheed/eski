@@ -251,7 +251,7 @@ config_table_init :: proc() {
 		{name = "cluster-require-full-coverage", type = .Bool, def = 1, store = &cfg.cluster_require_full_coverage},
 		{name = "rdb-save-incremental-fsync", type = .Bool, def = 1, store = &cfg.rdb_save_incremental_fsync},
 		{name = "aof-load-truncated", type = .Bool, def = 1, store = &aof.load_truncated},
-		{name = "aof-use-rdb-preamble", type = .Bool, def = 1, store = &aof.preamble},
+		{name = "aof-use-rdb-preamble", type = .Bool, def = 1, store = &aof.preamble, apply = label_preamble_apply},
 		{name = "aof-timestamp-enabled", type = .Bool, def = 0, store = &aof.timestamps},
 		{name = "cluster-replica-no-failover", alias = "cluster-slave-no-failover", type = .Bool, def = 0, store = &cfg.cluster_replica_no_failover},
 		{name = "replica-lazy-flush", alias = "slave-lazy-flush", type = .Bool, def = 0, store = &cfg.replica_lazy_flush},

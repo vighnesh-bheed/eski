@@ -84,6 +84,9 @@ def validate_receipt(name, path):
         raise RuntimeError(f'{name}: manifest disagrees with kernel inventory')
     executables = {'lean': PROOFS / name / '.lake' / 'build' / 'bin' / (name + '_model'),
                    'odin': path.parent / 'odin_bridge'}
+    if name == 'label':
+        executables['arrival_odin'] = path.parent / 'arrival_bridge'
+        executables['key_odin'] = path.parent / 'key_bridge'
     if any(receipt['executable_sha256'].get(binary) != digest(executable) for binary, executable in executables.items()):
         raise RuntimeError(f'{name}: executable changed after comparisons')
     evidence = receipt.get('area_evidence')

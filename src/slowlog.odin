@@ -1,6 +1,8 @@
 package main
 
 import "core:container/queue"
+import lb "label"
+import ow "owner"
 
 SLOWLOG_KEPT_ARGS :: 32
 SLOWLOG_KEPT_BYTES :: 128
@@ -15,6 +17,8 @@ Slowlog_Entry :: struct {
 	buf:   []u8,
 	peer:  []u8,
 	name:  []u8,
+	label: lb.Id,
+	owner: ow.Owner,
 }
 
 @(private = "file")
