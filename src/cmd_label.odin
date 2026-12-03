@@ -961,6 +961,14 @@ cmd_context :: proc(c: ^Conn, argv: [][]u8) {
 }
 
 @(private = "file")
+label_commands := [?]Command{{"label", cmd_label, -2}, {"context", cmd_context, -2}}
+
+@(init)
+register_label_commands :: proc "contextless" () {
+	register_commands(label_commands[:])
+}
+
+@(private = "file")
 acl_label_text :: proc(rule: []u8) -> []u8 {
 	out := make([]u8, len(rule), context.temp_allocator)
 	for b, i in rule {

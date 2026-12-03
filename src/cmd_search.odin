@@ -10,6 +10,12 @@ ERR_SEARCH_UNKNOWN :: "SEARCH_ARG_UNRECOGNIZED Unknown argument"
 ERR_SEARCH_UNBUILDABLE :: "SEARCH_QUERY_BAD Invalid index schema"
 ERR_SEARCH_PERMISSIONS :: "NOPERM User does not have the required permissions to query the index"
 
+search_metadata_command :: #force_inline proc "contextless" (cmd: ^Command) -> bool {
+	return cmd.handler == cmd_ft_create || cmd.handler == cmd_ft_dropindex ||
+		cmd.handler == cmd_ft_alter || cmd.handler == cmd_ft_aliasadd ||
+		cmd.handler == cmd_ft_aliasupdate || cmd.handler == cmd_ft_aliasdel
+}
+
 search_reply_missing :: proc(c: ^Conn, name: string) {
 	reply_error(c, fmt.tprintf("SEARCH_INDEX_NOT_FOUND Index not found: %s", name))
 }
@@ -22,4 +28,76 @@ search_reply_string :: proc(c: ^Conn, value: string) {
 		}
 	}
 	reply_simple(c, value)
+}
+
+search_acl_allows :: proc(c: ^Conn, index: ^Search_Index) -> bool {
+	if c.user == nil {
+		return true
+	}
+	for prefix in index.spec.prefixes {
+		if !acl_read_covers_prefix(c.user, transmute([]u8)prefix) {
+			return false
+		}
+	}
+	return true
+}
+
+cmd_ft_create :: proc(c: ^Conn, argv: [][]u8) {
+	if c.db.id != 0 {
+		reply_error(c, ERR_SEARCH_DB)
+		return
+	}
+	name := string(argv[1])
+	scope := search_scope()
+	if search_find(name, scope) != nil {
+		reply_error(c, ERR_SEARCH_EXISTS)
+		return
+	}
+	spec, err := search_create_parse(argv)
+	if err != "" {
+		reply_error(c, err)
+		return
+	}
+	if !search_definition_buildable(spec.definition, spec.on_json) {
+		reply_error(c, ERR_SEARCH_UNBUILDABLE)
+		return
+	}
+	if refusal := search_definition_admit(scope, search_definition_bytes(name, &spec)); refusal != "" {
+		reply_error(c, refusal)
+		return
+	}
+	search_index_create(name, scope, spec)
+	if lua_active != nil {
+		lua_active.wrote = true
+	}
+	reply_ok(c)
+}
+
+cmd_ft_dropindex :: proc(c: ^Conn, argv: [][]u8) {
+	del_docs := len(argv) == 3 && eq_nocase(argv[2], "dd")
+	if len(argv) > 2 && !del_docs {
+		reply_error(c, ERR_SEARCH_UNKNOWN)
+		return
+	}
+	name := string(argv[1])
+	scope := search_scope()
+	index := search_find(name, scope)
+	if index == nil {
+		search_reply_missing(c, name)
+		return
+	}
+	if !search_acl_allows(c, index) {
+		reply_error(c, ERR_SEARCH_PERMISSIONS)
+		return
+	}
+	if index.scope != scope {
+		reply_error(c, label_in_use_text("INUSE index in use at ", index.scope.label, index.scope.owner))
+		return
+	}
+	search_index_drop(index, del_docs)
+	pst.dirty += 1
+	if lua_active != nil {
+		lua_active.wrote = true
+	}
+	reply_ok(c)
 }

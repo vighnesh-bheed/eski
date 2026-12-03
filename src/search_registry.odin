@@ -1,5 +1,6 @@
 package main
 
+import "core:strings"
 import fi "ftindex"
 import lb "label"
 import ow "owner"
@@ -60,6 +61,108 @@ search_scope_collect :: proc(scopes: map[lb.Id]^Search_Scope, reader: lb.Id, res
 	}
 }
 
+search_find_exact :: proc(name: string, scope: ow.Scope) -> ^Search_Index {
+	scopes, known := search_registry[scope.owner]
+	if known {
+		if entry := scopes[scope.label]; entry != nil {
+			return entry.indexes[name]
+		}
+	}
+	return nil
+}
+
+search_find_definition :: proc(name: string, reader: ow.Scope) -> ^Search_Index {
+	if index := search_find_exact(name, reader); index != nil {
+		return index
+	}
+	if reader.owner != ow.SHARED {
+		if index := search_find_exact(name, ow.Scope{reader.label, ow.SHARED}); index != nil {
+			return index
+		}
+	}
+	best: ^Search_Index
+	if reader.owner == ow.EVERY {
+		for _, scopes in search_registry {
+			search_find_at(scopes, name, reader, &best)
+		}
+	} else {
+		if scopes, found := search_registry[reader.owner]; found {
+			search_find_at(scopes, name, reader, &best)
+		}
+		if reader.owner != ow.SHARED {
+			if scopes, found := search_registry[ow.SHARED]; found {
+				search_find_at(scopes, name, reader, &best)
+			}
+		}
+	}
+	return best
+}
+
+@(private = "file")
+search_find_at :: proc(scopes: map[lb.Id]^Search_Scope, name: string, reader: ow.Scope, best: ^^Search_Index) {
+	for marking, entry in scopes {
+		if !access_dominates(reader.label, marking) {
+			continue
+		}
+		index := entry.indexes[name]
+		if index == nil {
+			continue
+		}
+		if best^ == nil {
+			best^ = index
+			continue
+		}
+		rank := scope_compare(reader.owner, index.scope, best^.scope)
+		if rank > 0 || (rank == 0 && index.age < best^.age) {
+			best^ = index
+		}
+	}
+}
+
+search_index_create :: proc(name: string, scope: ow.Scope, spec: Search_Create, scan := true) -> ^Search_Index {
+	index := new(Search_Index, vt.ledger_allocator(&search_memory))
+	index.real.root = &search_memory
+	allocator := vt.charge_allocator(&index.real)
+	owned := spec
+	def, err := fi.clone_definition(&owned.definition, allocator)
+	if err != .None {
+		store_fatal("out of memory")
+	}
+	owned.definition = def
+	owned.prefixes = make([]string, len(spec.prefixes), allocator)
+	for prefix, i in spec.prefixes {
+		owned.prefixes[i] = strings.clone(prefix, allocator)
+	}
+	owned.attributes = make([]Search_Attribute, len(spec.attributes), allocator)
+	copy(owned.attributes, spec.attributes)
+	search_age += 1
+	index.name = strings.clone(name, allocator)
+	index.scope = scope
+	index.age = search_age
+	index.spec = owned
+	index.held = search_definition_bytes(name, &owned)
+	search_scope_charge(scope, index.held)
+	if search_registry == nil {
+		search_registry = make(map[ow.Owner]map[lb.Id]^Search_Scope, vt.ledger_allocator(&search_memory))
+	}
+	scopes, known := search_registry[scope.owner]
+	if !known {
+		scopes = make(map[lb.Id]^Search_Scope, vt.ledger_allocator(&search_memory))
+	}
+	bucket := scopes[scope.label]
+	if bucket == nil {
+		bucket = new(Search_Scope, vt.ledger_allocator(&search_memory))
+		bucket.indexes = make(map[string]^Search_Index, vt.ledger_allocator(&search_memory))
+		scopes[scope.label] = bucket
+		search_registry[scope.owner] = scopes
+	}
+	bucket.indexes[index.name] = index
+	if scan && !spec.skip_initial_scan {
+		search_scan(index)
+	}
+	return index
+}
+
 @(private = "file")
 search_index_release :: proc(index: ^Search_Index) {
 	search_alias_drop_target(index)
@@ -74,6 +177,34 @@ search_index_release :: proc(index: ^Search_Index) {
 	delete(index.spec.attributes, allocator)
 	delete(index.name, allocator)
 	free(index, vt.ledger_allocator(&search_memory))
+}
+
+search_index_drop :: proc(index: ^Search_Index, delete_documents: bool) {
+	scopes := search_registry[index.scope.owner]
+	bucket := scopes[index.scope.label]
+	delete_key(&bucket.indexes, index.name)
+	marking, owner := index.scope.label, index.scope.owner
+	if delete_documents {
+		search_delete_documents(index)
+	}
+	search_index_release(index)
+	if len(bucket.indexes) == 0 {
+		delete(bucket.indexes)
+		free(bucket, vt.ledger_allocator(&search_memory))
+		delete_key(&scopes, marking)
+		if len(scopes) == 0 {
+			delete(scopes)
+			delete_key(&search_registry, owner)
+			search_release_empty_registry()
+		} else {
+			if cap(scopes) / 4 > len(scopes) {
+				shrink(&scopes)
+			}
+			search_registry[owner] = scopes
+		}
+	} else if cap(bucket.indexes) / 4 > len(bucket.indexes) {
+		shrink(&bucket.indexes)
+	}
 }
 
 search_owner_has_definitions :: proc(owner: ow.Owner) -> bool {

@@ -132,3 +132,77 @@ drain_pipe :: proc(fd: linux.Fd, out: ^[dynamic]u8) {
 		append(out, ..chunk[:n])
 	}
 }
+
+@(test)
+a_failed_sealed_write_is_retried_with_the_same_bytes :: proc(t: ^testing.T) {
+	saved_on, saved_keys, saved_fsync := seal_on, seal_keys, aof.fsync
+	keys: Seal_Keys
+	for i in 0 ..< seal.KEY_SIZE {
+		keys.current.bytes[i] = u8(3 * i + 1)
+	}
+	seal.key_set_id(&keys.current)
+	seal_keys = &keys
+	seal_on = true
+	aof.fsync = .No
+	pipes: [2]linux.Fd
+	testing.expect_value(t, linux.pipe2(&pipes, {.NONBLOCK, .CLOEXEC}), linux.Errno.NONE)
+	defer {
+		aof_seal_close()
+		aof.fd = -1
+		delete(aof.buf)
+		aof.buf = nil
+		aof.write_err = false
+		linux.close(pipes[0])
+		linux.close(pipes[1])
+		seal_on = saved_on
+		seal_keys = saved_keys
+		aof.fsync = saved_fsync
+	}
+	testing.expect(t, aof_seal_prepare(pipes[1], "pipe"))
+	aof_switch_fd(pipes[1])
+	stream: [dynamic]u8
+	defer delete(stream)
+	expected: [dynamic]u8
+	defer delete(expected)
+	append(&expected, ..aof.buf[:])
+	first := make([]u8, 3 * seal.SEGMENT_MAX + 999, context.temp_allocator)
+	for &b, i in first {
+		b = u8(i * 13 + 5)
+	}
+	append(&aof.buf, ..first)
+	append(&expected, ..first)
+	testing.expect(t, !aof_write_buffer())
+	testing.expect(t, aof.write_err)
+	drain_pipe(pipes[0], &stream)
+	second := transmute([]u8)string("*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n")
+	append(&aof.buf, ..second)
+	append(&expected, ..second)
+	rounds := 0
+	for !aof_write_buffer() {
+		drain_pipe(pipes[0], &stream)
+		rounds += 1
+		testing.expect(t, rounds < 100)
+		if rounds >= 100 {
+			return
+		}
+	}
+	drain_pipe(pipes[0], &stream)
+	testing.expect(t, rounds > 0)
+	testing.expect_value(t, len(aof.buf), 0)
+	file, err := linux.memfd_create("retry", {})
+	testing.expect_value(t, err, linux.Errno.NONE)
+	defer linux.close(file)
+	seal.write_all(file, stream[:])
+	header: [seal.HEADER_SIZE]u8
+	copy(header[:], stream[:seal.HEADER_SIZE])
+	r: seal.File_Reader
+	seal.reader_init(&r, file, i64(len(stream)), &keys.current, header, .Incremental, .Live)
+	defer seal.reader_destroy(&r)
+	back := make([]u8, len(expected) + 10, context.temp_allocator)
+	n := seal.read(&r, back)
+	testing.expect_value(t, r.state, seal.State.End)
+	testing.expect_value(t, n, len(expected))
+	testing.expect(t, string(back[:n]) == string(expected[:]))
+	testing.expect_value(t, r.index, u64(5))
+	testing.expect_value(t, len(stream), seal.HEADER_SIZE + len(expected) + 5 * seal.SEGMENT_OVERHEAD)
+}

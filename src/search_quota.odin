@@ -240,3 +240,47 @@ search_part_charge_bytes :: proc(part: ^Search_Partition, vector_fields: []int =
 	}
 	return bytes
 }
+
+search_definition_admit :: proc(scope: ow.Scope, bytes: int) -> string {
+	if !labels_on || aof.loading || pst.loading {
+		return ""
+	}
+	if scope.owner != ow.SHARED {
+		e := owner_entry(scope.owner)
+		if e == nil {
+			return ERR_OWNER_INVALID
+		}
+		limit := owner_quota_of(e)
+		if limit <= 0 {
+			return ""
+		}
+		room := limit - i64(bytes)
+		if room < 0 {
+			return ERR_OWNER_QUOTA_OOM
+		}
+		if i64(owner_used_live(e)) > room {
+			retained := owner_quota_expire(e, nil)
+			evict_in_owner(e, room, retained)
+			if i64(owner_used_live(e)) - retained > room {
+				return ERR_OWNER_QUOTA_OOM
+			}
+		}
+		return ""
+	}
+	limit, found := label_quotas[scope.label]
+	if !found {
+		return ""
+	}
+	room := limit - bytes
+	if room < 0 {
+		return ERR_LABEL_QUOTA_OOM
+	}
+	if label_used(scope.label) > room {
+		label_quota_expire(scope.label)
+		evict_in_label(scope.label, room)
+		if label_used(scope.label) > room {
+			return ERR_LABEL_QUOTA_OOM
+		}
+	}
+	return ""
+}

@@ -373,6 +373,49 @@ label_enter_get :: #force_inline proc(c: ^Conn) -> bool {
 	return true
 }
 
+label_write_check :: proc(cmd: ^Command, spec: ^Cmd_Spec, argv: [][]u8) -> string {
+	if .Module in spec.flags && cmd.handler != cmd_json {
+		return ""
+	}
+	clear(&label_refs)
+	find_keys(spec, argv, &label_refs)
+	all_write := cmd.name == "xreadgroup"
+	copying := cmd.handler == cmd_copy
+	for ref in label_refs {
+		if ref.pos <= 0 || ref.pos >= len(argv) {
+			continue
+		}
+		if copying && ref.pos == 2 {
+			continue
+		}
+		if !all_write && ref.flags != {} && ref.flags & LABEL_WRITE_FLAGS == {} && !(cmd.handler == cmd_json && .Rw in ref.flags) {
+			continue
+		}
+		if l, o, found := label_write_conflict(db_cur, argv[ref.pos]); found {
+			if label_creates_only(cmd, argv, ref.pos) {
+				continue
+			}
+			return label_in_use_text(ERR_LABEL_NAME_IN_USE, l, o)
+		}
+	}
+	return ""
+}
+
+label_creates_only :: proc(cmd: ^Command, argv: [][]u8, pos: int) -> bool {
+	h := cmd.handler
+	switch {
+	case h == cmd_setnx, h == cmd_msetnx:
+		return true
+	case h == cmd_renamenx:
+		return pos == 2
+	case h == cmd_set:
+		return set_creates_only(argv)
+	case h == cmd_json:
+		return json_set_creates_only(argv)
+	}
+	return false
+}
+
 label_own_named :: proc(key: []u8) -> bool {
 	for name in label_own_names {
 		if bytes_eq(name, key) {
@@ -380,6 +423,27 @@ label_own_named :: proc(key: []u8) -> bool {
 		}
 	}
 	return false
+}
+
+label_write_conflict :: proc(own: ^Db, key: []u8) -> (lb.Id, ow.Owner, bool) {
+	if len(label_own_names) > 0 && label_own_named(key) {
+		return lb.ID_NONE, ow.SHARED, false
+	}
+	l := lookup_make(key)
+	if label_live_in(own, &l) {
+		return lb.ID_NONE, ow.SHARED, false
+	}
+	p: ^Db
+	i: int
+	if owner_user() {
+		p, _, i = owner_locate_other(own.id, key, &l, access.id, access.owner_entry, access.vis)
+	} else {
+		p, _, i = label_locate_other(own.id, key, &l, access.id, access.vis)
+	}
+	if i < 0 {
+		return lb.ID_NONE, ow.SHARED, false
+	}
+	return p.label, p.owner, true
 }
 
 label_in_use_text :: proc(head: string, l: lb.Id, o := ow.SHARED) -> string {

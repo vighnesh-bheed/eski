@@ -296,6 +296,13 @@ access_forget_warn_snapshot :: proc() {
 	plog(LOG_WARNING, "OWNERS FORGET ran while snapshots are not in use, and the data file ", persist_filename(), " was neither read nor written by this server, so it can hold the data it removed; delete it, or save a snapshot, which replaces it")
 }
 
+access_forget_in_aof_value :: proc() -> u64 {
+	if aof.state == .Disabled && !aof_log_files_present() {
+		return access_forget_seq
+	}
+	return access_forget_aof_confirmed
+}
+
 access_forget_aof_uncovered :: proc() -> bool {
 	return owners_on && aof.state != .Disabled && access_forget_seq > access_forget_in_aof
 }

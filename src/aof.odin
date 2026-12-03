@@ -1612,6 +1612,7 @@ aof_feed_argv_direct :: proc(dbid: int, argv: [][]u8) {
 
 aof_stage_commit :: proc(wrap: bool) {
 	defer {
+		aof_dels_reset()
 		clear(&aof.stage)
 		aof.stage_count = 0
 		if cap(aof.stage) > 1 << 20 {
@@ -1732,7 +1733,7 @@ aof_hash_field_expired :: proc(h: ht.Hash, field: []u8) {
 	registry := hash_key_ref_registry(ref)
 	if registry == nil || registry.owner == nil || !aof.feed { return }
 	db := cast(^Db)registry.owner
-	b := aof_sink(db.id, 3)
+	b := aof_sink_part(db, 3)
 	aof_put_str(b, "HDEL")
 	aof_put_arg(b, hash_key_ref_bytes(ref))
 	aof_put_arg(b, field)
@@ -1742,7 +1743,7 @@ aof_propagate_del :: proc(db: ^Db, key: []u8, lazy: bool) {
 	if !aof.feed || db == nil {
 		return
 	}
-	b := aof_sink(db.id, 2)
+	b := aof_sink_part(db, 2)
 	aof_put_str(b, "UNLINK" if lazy else "DEL")
 	aof_put_arg(b, key)
 }
@@ -2540,7 +2541,7 @@ aof_kind_of :: proc(cmd: ^Command) -> Aof_Kind {
 
 @(private = "file")
 aof_emit_del :: proc(db: ^Db, key: []u8) {
-	b := aof_sink(db.id, 2)
+	b := aof_sink_part(db, 2)
 	aof_put_str(b, "DEL")
 	aof_put_arg(b, key)
 }
@@ -2579,8 +2580,8 @@ aof_precheck_keys :: proc(c: ^Conn, cmd: ^Command, argv: [][]u8) {
 			continue
 		}
 		exists, expired := db_key_state(db, key)
-		if exists && expired {
-			aof_emit_del(db, key)
+		if exists && expired && !aof_del_pending(db, key) {
+			aof_emit_del_noted(db, key)
 		}
 	}
 }
@@ -2748,6 +2749,7 @@ aof_is_queueing :: proc(c: ^Conn, kind: Aof_Kind) -> bool {
 aof_cmd_prepare :: proc(c: ^Conn, cmd: ^Command, argv: [][]u8) {
 	aof_snap = {}
 	aof_snap_cmd = nil
+	aof_cmd_operator = false
 	if cmd == nil || len(argv) == 0 {
 		return
 	}
@@ -2756,6 +2758,9 @@ aof_cmd_prepare :: proc(c: ^Conn, cmd: ^Command, argv: [][]u8) {
 		return
 	}
 	aof_snap_cmd = cmd
+	if labels_on {
+		aof_cmd_operator = aof_operator_command(cmd, argv)
+	}
 	aof_precheck_keys(c, cmd, argv)
 	#partial switch kind {
 	case .Xreadgroup:
@@ -3950,6 +3955,10 @@ aof_after_command :: proc(c: ^Conn, cmd: ^Command, flags: Persist_Cmd_Flags, arg
 	aof_explicit = false
 	aof_snap = {}
 	aof_snap_cmd = nil
+	aof_cmd_operator = false
+	if labels_on {
+		aof_skips_reset()
+	}
 }
 
 @(private = "file")
@@ -4487,6 +4496,25 @@ aof_rewrite_commands :: proc(w: ^rdb.Writer) -> bool {
 		tmp[k + 1] = '\n'
 		rdb.put_raw(w, tmp[:k + 2])
 	}
+	for index in search_definitions_ordered() {
+		args := search_create_args_saved(index)
+		aof_w_header(w, len(args))
+		for arg in args {
+			aof_w_str(w, arg)
+		}
+		if w.failed {
+			return false
+		}
+	}
+	for alias in search_aliases_ordered() {
+		aof_w_header(w, 3)
+		aof_w_str(w, "FT.ALIASADD")
+		aof_w_str(w, alias.name)
+		aof_w_str(w, alias.target.name)
+		if w.failed {
+			return false
+		}
+	}
 	processed: i64 = 0
 	for &db, id in dbs {
 		if db_size_of(&db) == 0 {
@@ -4599,12 +4627,62 @@ aof_switch_fd :: proc(fd: linux.Fd) {
 			fresh = sb.size == 0
 		}
 	}
+	if seal_on {
+		fresh = aof_seal_switch() && fd >= 0
+	}
+	if fresh {
+		aof_open_records()
+	}
 	if old >= 0 && old != fd {
 		if aof.fsync != .No {
 			aof_bio_fsync(old)
 		}
 		aof_bio_close(old)
 	}
+}
+
+aof_marker_into :: proc(b: ^[dynamic]u8) {
+	mode, _ := access_save_mode()
+	append(b, "*4\r\n")
+	aof_put_str(b, AOF_MARKER)
+	aof_put_str(b, AOF_MARKER_VERSION)
+	aof_put_str(b, "1" if mode.labelled else "0")
+	aof_put_str(b, "1" if mode.owners else "0")
+}
+
+aof_seed_into :: proc(b: ^[dynamic]u8, seed: u64) {
+	digits: [24]u8
+	n := len(digits)
+	v := seed
+	for {
+		n -= 1
+		digits[n] = '0' + u8(v % 10)
+		v /= 10
+		if v == 0 {
+			break
+		}
+	}
+	append(b, "*2\r\n")
+	aof_put_str(b, AOF_SEED_RECORD)
+	aof_put_arg(b, digits[n:])
+}
+
+@(private = "file")
+aof_open_records :: proc() {
+	if labels_on || access_save_forced {
+		aof_marker_into(&aof.buf)
+	}
+	if seed, held := vset_seed_get(); held {
+		aof_seed_into(&aof.buf, seed)
+	}
+}
+
+aof_seed_drawn :: proc(seed: u64) {
+	if !aof.feed || aof.fd < 0 || pst.loading || pst.in_child {
+		return
+	}
+	aof_emit_timestamp()
+	aof_seed_into(&aof.buf, seed)
 }
 
 @(private = "file")
@@ -5399,6 +5477,8 @@ aof_rewrite_succeeded :: proc(pid: linux.Pid) {
 	aof.last_rewrite_err = false
 	aof_retry_at = 0
 	aof_retry_reported = false
+	access_aof_rewritten(aof.forget_at_start)
+	aof_forget_confirm()
 	plog(LOG_NOTICE, "Background AOF rewrite finished successfully")
 }
 
@@ -5493,6 +5573,7 @@ aof_start :: proc() -> bool {
 	if !aof_make_dir() {
 		return false
 	}
+	aof_private_modes()
 	aof.state = .Awaiting_Base
 	aof.last_fsync_ms = aof_now_ms()
 	if (pst.child_pid > 0 && !pst.child_aof) || aof_in_exec() || pst.loading {
@@ -5700,6 +5781,7 @@ aof_upgrade_old_style :: proc() -> (did: bool, ok: bool) {
 	}
 	aof_fsync_dir()
 	aof_manifest_set(m)
+	aof_private_modes()
 	plog(LOG_NOTICE, "Successfully migrated an old-style AOF into the AOF directory")
 	return true, true
 }
@@ -5709,6 +5791,8 @@ aof_startup :: proc() -> bool {
 	m: Aof_Manifest
 	seal_quiet = !aof.wanted
 	exists, ok := aof_manifest_load_from_disk(&m)
+	seal_quiet = false
+	aof_manifest_found = exists && ok
 	if !aof.wanted {
 		if exists && ok {
 			aof_manifest_set(m)
@@ -5736,6 +5820,7 @@ aof_startup :: proc() -> bool {
 					return false
 				}
 				aof_fsync_dir()
+				aof_private_modes()
 				plog(LOG_NOTICE, "Completed interrupted old-style AOF migration into the AOF directory")
 			}
 		}
@@ -5747,6 +5832,7 @@ aof_startup :: proc() -> bool {
 		}
 	}
 	aof.state = .Enabled
+	aof_cleanup_stale()
 	if aof.manifest.has_base || len(aof.manifest.incr) > 0 {
 		t0 := now_ns()
 		#partial switch aof_load_all(true) {
@@ -5764,7 +5850,12 @@ aof_startup :: proc() -> bool {
 	if !aof_open_incr_on_start() {
 		return false
 	}
+	aof_private_modes()
 	aof_delete_history()
+	if seal_on {
+		aof_drain_jobs()
+	}
+	aof_forget_confirm()
 	aof_feed_refresh()
 	persist_update_gate()
 	return true
@@ -5790,6 +5881,7 @@ aof_cron :: proc() {
 	}
 	aof_bio_collect()
 	aof_delete_history()
+	aof_forget_confirm()
 	if aof.state == .Awaiting_Base && !aof_rewriting() && !aof.rewrite_scheduled {
 		aof.rewrite_scheduled = true
 	}
@@ -6053,6 +6145,21 @@ aof_exec_one :: proc(c: ^Conn, argv: [][]u8, name: string) -> bool {
 		c.db = &dbs[id]
 		return true
 	}
+	if eq_nocase(argv[0], AOF_SEED_LOWER) {
+		return aof_replay_seed(argv, name)
+	}
+	if eq_nocase(argv[0], AOF_MARKER_LOWER) {
+		if !labels_on {
+			return aof_reject(name, AOF_REJECT_LABELLED_FILE)
+		}
+		return aof_reject(name, "the access marker is not the first record of the file")
+	}
+	if labels_on {
+		return aof_replay_labelled(c, argv, name)
+	}
+	if len(argv) >= 2 && eq_nocase(argv[0], "label") && eq_nocase(argv[1], "as") {
+		return aof_reject(name, AOF_REJECT_LABELLED_FILE)
+	}
 	cmd := lookup_command(argv[0])
 	if cmd == nil || cmd.handler == nil {
 		plog(LOG_WARNING, "Unknown command '", string(argv[0]), "' reading the append only file ", name)
@@ -6080,6 +6187,12 @@ aof_run_handler :: proc(c: ^Conn, cmd: ^Command, argv: [][]u8, name: string) -> 
 		last := c.wlen
 		if last >= 2 && c.wbuf[last - 2] == '\r' && c.wbuf[last - 1] == '\n' { last -= 2 }
 		plog(LOG_WARNING, "Error executing '", cmd.name, "' while reading AOF ", name, ": ", string(c.wbuf[1:last]))
+		if labels_on || search_metadata_command(cmd) {
+			c.wlen = 0
+			c.wpos = 0
+			reason := "a record failed at replay, so the file and the data disagree about a scope" if labels_on else "a search definition record failed at replay"
+			return aof_reject(name, reason)
+		}
 		if cfg.propagation_error_behavior == 1 {
 			plog(LOG_WARNING, "Fatal AOF command execution error: propagation-error-behavior is panic")
 			panic("AOF command execution failed with propagation-error-behavior panic")
@@ -6092,6 +6205,325 @@ aof_run_handler :: proc(c: ^Conn, cmd: ^Command, argv: [][]u8, name: string) -> 
 		persist_debug_delay(cfg.key_load_delay)
 	}
 	return true
+}
+
+aof_parse_seed :: proc(text: []u8) -> (v: u64, ok: bool) {
+	if len(text) == 0 || len(text) > 20 || text[0] == '0' {
+		return 0, false
+	}
+	for b in text {
+		if b < '0' || b > '9' {
+			return 0, false
+		}
+		d := u64(b - '0')
+		if v > (max(u64) - d) / 10 {
+			return 0, false
+		}
+		v = v * 10 + d
+	}
+	return v, true
+}
+
+@(private = "file")
+aof_replay_seed :: proc(argv: [][]u8, name: string) -> bool {
+	if len(argv) != 2 {
+		return aof_reject(name, "a vector set seed record has the wrong number of arguments")
+	}
+	v, ok := aof_parse_seed(argv[1])
+	if !ok {
+		return aof_reject(name, "a vector set seed record does not hold a seed")
+	}
+	if held, have := vset_seed_get(); have && held != v {
+		return aof_reject(name, "a vector set seed record disagrees with the seed the dataset already holds")
+	}
+	vset_seed_put(v)
+	return true
+}
+
+Aof_Scope_Text :: struct {
+	marking: []u8,
+	word:    Aof_Word,
+	owner:   []u8,
+}
+
+aof_loader_only :: proc(name: []u8) -> bool {
+	return eq_nocase(name, "select") || eq_nocase(name, "multi") || eq_nocase(name, "exec") || eq_nocase(name, "discard") || eq_nocase(name, AOF_MARKER_LOWER) || eq_nocase(name, AOF_SEED_LOWER)
+}
+
+aof_scheme_setting :: proc(name: []u8) -> bool {
+	return eq_nocase(name, "label-levels") || eq_nocase(name, "label-compartments") || eq_nocase(name, "label-trust-levels")
+}
+
+aof_operator_record :: proc(argv: [][]u8) -> bool {
+	n := len(argv)
+	if n == 0 {
+		return false
+	}
+	head := argv[0]
+	switch {
+	case eq_nocase(head, "function"):
+		return n >= 2 && (eq_nocase(argv[1], "load") || eq_nocase(argv[1], "delete") || eq_nocase(argv[1], "flush") || eq_nocase(argv[1], "restore"))
+	case eq_nocase(head, "swapdb"):
+		return n == 3
+	case eq_nocase(head, "owners"):
+		return owners_on && ((n == 3 && eq_nocase(argv[1], "forget")) || (n == 5 && eq_nocase(argv[1], "quota") && eq_nocase(argv[3], "limit")))
+	case eq_nocase(head, "label"):
+		return (n == 5 || n == 7) && eq_nocase(argv[1], "quota") && eq_nocase(argv[n - 2], "limit")
+	case eq_nocase(head, "config"):
+		return n == 4 && eq_nocase(argv[1], "set") && aof_scheme_setting(argv[2])
+	}
+	return false
+}
+
+@(private = "file")
+aof_operator_name :: proc(argv: [][]u8) -> bool {
+	head := argv[0]
+	switch {
+	case eq_nocase(head, "function"), eq_nocase(head, "swapdb"), eq_nocase(head, "owners"), eq_nocase(head, "config"):
+		return true
+	case eq_nocase(head, "label"):
+		return len(argv) >= 2 && eq_nocase(argv[1], "quota")
+	}
+	return false
+}
+
+aof_parse_scope :: proc(argv: [][]u8) -> (scope: Aof_Scope_Text, inner: [][]u8, reason: string) {
+	if len(argv) < 4 {
+		return {}, nil, "a scoped record names no command"
+	}
+	scope.marking = argv[2]
+	i := 3
+	switch {
+	case eq_nocase(argv[i], "owner"):
+		if !owners_on {
+			return {}, nil, "a record names an owner, and owner mode is off on this server"
+		}
+		if i + 1 >= len(argv) || !ow.text_valid(argv[i + 1]) {
+			return {}, nil, "a record names a malformed owner id"
+		}
+		scope.word = .User
+		scope.owner = argv[i + 1]
+		i += 2
+	case eq_nocase(argv[i], "shared"):
+		if !owners_on {
+			return {}, nil, "a record names shared data, and owner mode is off on this server"
+		}
+		scope.word = .Shared
+		i += 1
+	}
+	if i >= len(argv) {
+		return {}, nil, "a scoped record names no command"
+	}
+	inner = argv[i:]
+	switch {
+	case eq_nocase(inner[0], "label") && len(inner) >= 2 && (eq_nocase(inner[1], "as") || eq_nocase(inner[1], "session")):
+		return {}, nil, "a scope prefix wraps another scope prefix"
+	case aof_loader_only(inner[0]):
+		return {}, nil, "a scope prefix wraps a record that only the loader reads"
+	case aof_operator_name(inner):
+		return {}, nil, "a scope prefix wraps an operator record"
+	}
+	cmd := lookup_command(inner[0])
+	if cmd == nil || cmd.handler == nil {
+		return {}, nil, "a scoped record names an unknown command"
+	}
+	if lua_is_eval(cmd) || cmd.handler == cmd_migrate {
+		return {}, nil, "a scoped record names a command the log never holds"
+	}
+	declassify := cmd.handler == cmd_label && len(inner) >= 2 && eq_nocase(inner[1], "declassify")
+	if .Write not_in persist_cmd_flags(cmd) && cmd.handler != cmd_pfcount && !declassify {
+		return {}, nil, "a scoped record names a command that changes no data"
+	}
+	return scope, inner, ""
+}
+
+aof_maintenance_form :: proc(inner: [][]u8) -> bool {
+	switch {
+	case len(inner) == 2 && (eq_nocase(inner[0], "del") || eq_nocase(inner[0], "unlink")):
+		return true
+	case len(inner) == 3 && eq_nocase(inner[0], "hdel"):
+		return true
+	}
+	return false
+}
+
+@(private = "file")
+aof_replay_labelled :: proc(c: ^Conn, argv: [][]u8, name: string) -> bool {
+	if len(argv) >= 2 && eq_nocase(argv[0], "label") && eq_nocase(argv[1], "as") {
+		return aof_replay_scoped(c, argv, name)
+	}
+	if !aof_operator_record(argv) {
+		return aof_reject(name, "a record carries no scope and is not an operator record")
+	}
+	cmd := lookup_command(argv[0])
+	if cmd == nil || cmd.handler == nil || (cmd.arity > 0 && len(argv) != cmd.arity) || (cmd.arity < 0 && len(argv) < -cmd.arity) {
+		return aof_reject(name, "an operator record names an unknown command or has the wrong number of arguments")
+	}
+	if !access_resume_enter(access_resume_operator()) {
+		return aof_reject(name, "the operator scope cannot be set")
+	}
+	defer access_resume_leave()
+	db_cur = c.db
+	return aof_run_handler(c, cmd, argv, name)
+}
+
+@(private = "file")
+aof_replay_scoped :: proc(c: ^Conn, argv: [][]u8, name: string) -> bool {
+	scope, inner, reason := aof_parse_scope(argv)
+	if reason != "" {
+		return aof_reject(name, reason)
+	}
+	l, failure := lb.parse(&label_scheme, string(scope.marking))
+	if failure.error != .None {
+		return aof_reject(name, "a record's marking does not parse in the label scheme")
+	}
+	owner := ow.SHARED
+	if scope.word == .User {
+		e, err := owner_intern(scope.owner)
+		if err != .None || e == nil {
+			return aof_reject(name, "a record names an owner the server cannot hold")
+		}
+		owner = e.number
+	}
+	cmd := lookup_command(inner[0])
+	if (cmd.arity > 0 && len(inner) != cmd.arity) || (cmd.arity < 0 && len(inner) < -cmd.arity) {
+		return aof_reject(name, "a scoped record has the wrong number of arguments")
+	}
+	resume := Access_Resume{label = l, owner = owner, owner_named = scope.word != .None, operator = scope.word == .None || !owners_on}
+	if !access_resume_enter(resume) {
+		return aof_reject(name, "a record's scope cannot be set")
+	}
+	defer access_resume_leave()
+	defer clear(&label_own_names)
+	if search_metadata_command(cmd) {
+		db_cur = c.db
+		label_cmd_writes = true
+		return aof_run_handler(c, cmd, inner, name)
+	}
+	spec := cmd_spec_lookup(cmd, inner)
+	writes := label_command_writes(cmd, spec)
+	maintenance := aof_maintenance_form(inner)
+	look := lookup_make(inner[1]) if len(inner) > 1 else Lookup{}
+	saved_from := len(aof_gone_copies)
+	if maintenance {
+		own, _ := access_resume_partition(c.db, false)
+		if !label_live_in(own, &look) {
+			return true
+		}
+		if aof_replay_in_group {
+			if cp := label_copies_find(own, inner[1]); cp != nil {
+				append(&aof_gone_copies, ..cp.copies[:])
+			}
+		}
+	} else if writes && spec != nil {
+		access_resume_partition(c.db, false)
+		aof_spare_names(c.db.id, spec, inner, cmd.handler == cmd_json)
+		if label_write_check(cmd, spec, inner) != "" {
+			return aof_reject(name, "a record writes a name that another scope holds, which the running server refuses")
+		}
+	}
+	if _, refusal := access_resume_partition(c.db, writes); refusal != "" {
+		return aof_reject(name, "a record needs a partition beyond label-partitions-max or owner-partitions-max")
+	}
+	if !aof_run_handler(c, cmd, inner, name) {
+		return false
+	}
+	if !aof_replay_in_group {
+		return true
+	}
+	if maintenance {
+		if label_live_in(db_cur, &look) {
+			resize(&aof_gone_copies, saved_from)
+			return true
+		}
+		from := len(aof_gone_keys)
+		append(&aof_gone_keys, ..inner[1])
+		append(&aof_gone, Aof_Gone{c.db.id, access.id, access.owner, from, len(aof_gone_keys), saved_from, len(aof_gone_copies), false})
+	} else if len(aof_gone) > 0 {
+		aof_gone_restore(c.db.id)
+	}
+	return true
+}
+
+@(private = "file")
+aof_gone_restore :: proc(dbi: int) {
+	for &g in aof_gone {
+		if g.restored || g.dbi != dbi || g.label != access.id || g.owner != access.owner {
+			continue
+		}
+		key := aof_gone_keys[g.from:g.to]
+		look := lookup_make(key)
+		if !label_live_in(db_cur, &look) {
+			continue
+		}
+		g.restored = true
+		cp := label_copies_find(db_cur, key)
+		if cp == nil {
+			continue
+		}
+		for &x in cp.copies {
+			for y in aof_gone_copies[g.copies_from:g.copies_to] {
+				if x.label == y.label {
+					x.seq = y.seq
+					break
+				}
+			}
+		}
+	}
+}
+
+@(private = "file")
+Aof_Gone :: struct {
+	dbi:         int,
+	label:       lb.Id,
+	owner:       ow.Owner,
+	from:        int,
+	to:          int,
+	copies_from: int,
+	copies_to:   int,
+	restored:    bool,
+}
+
+@(private = "file")
+aof_replay_in_group: bool
+
+@(private = "file")
+aof_gone: [dynamic]Aof_Gone
+
+@(private = "file")
+aof_gone_keys: [dynamic]u8
+
+@(private = "file")
+aof_gone_refs: [dynamic]Key_Ref
+
+@(private = "file")
+aof_gone_copies: [dynamic]Label_Copy
+
+@(private = "file")
+aof_gone_reset :: proc() {
+	aof_replay_in_group = false
+	clear(&aof_gone)
+	clear(&aof_gone_keys)
+	clear(&aof_gone_copies)
+}
+
+@(private = "file")
+aof_spare_names :: proc(dbi: int, spec: ^Cmd_Spec, argv: [][]u8, json: bool) {
+	if len(aof_gone) == 0 || (.Module in spec.flags && !json) {
+		return
+	}
+	find_keys(spec, argv, &aof_gone_refs)
+	for ref in aof_gone_refs {
+		if ref.pos <= 0 || ref.pos >= len(argv) || (ref.flags != {} && ref.flags & LABEL_WRITE_FLAGS == {} && !(json && .Rw in ref.flags)) {
+			continue
+		}
+		for g in aof_gone {
+			if g.dbi == dbi && g.label == access.id && g.owner == access.owner && bytes_eq(aof_gone_keys[g.from:g.to], argv[ref.pos]) {
+				append(&label_own_names, argv[ref.pos])
+				break
+			}
+		}
+	}
 }
 
 aof_exec :: proc(c: ^Conn, cmd: ^Command, argv: [][]u8) {
@@ -6123,6 +6555,9 @@ aof_q_push :: proc(argv: [][]u8) {
 
 @(private = "file")
 aof_q_run :: proc(c: ^Conn, name: string) -> bool {
+	aof_gone_reset()
+	aof_replay_in_group = true
+	defer aof_gone_reset()
 	off, li := 0, 0
 	for n in aof_q_argc {
 		clear(&aof_q_argv)
@@ -6137,6 +6572,67 @@ aof_q_run :: proc(c: ^Conn, name: string) -> bool {
 		}
 	}
 	clear(&aof_q_argv)
+	return true
+}
+
+@(private = "file")
+aof_group_set: bool
+
+@(private = "file")
+aof_group_word: Aof_Word
+
+@(private = "file")
+aof_group_marking: [dynamic]u8
+
+@(private = "file")
+aof_group_owner: [dynamic]u8
+
+@(private = "file")
+aof_group_reset :: proc() {
+	aof_group_set = false
+	aof_group_word = .None
+	clear(&aof_group_marking)
+	clear(&aof_group_owner)
+}
+
+@(private = "file")
+aof_group_admit :: proc(argv: [][]u8, name: string) -> bool {
+	if !(len(argv) >= 2 && eq_nocase(argv[0], "label") && eq_nocase(argv[1], "as")) {
+		return true
+	}
+	scope, inner, reason := aof_parse_scope(argv)
+	if reason != "" {
+		return aof_reject(name, reason)
+	}
+	if aof_maintenance_form(inner) {
+		return true
+	}
+	if !aof_group_set {
+		aof_group_set = true
+		aof_group_word = scope.word
+		append(&aof_group_marking, ..scope.marking)
+		append(&aof_group_owner, ..scope.owner)
+		return true
+	}
+	if aof_group_word != scope.word || !bytes_eq(aof_group_marking[:], scope.marking) || !bytes_eq(aof_group_owner[:], scope.owner) {
+		return aof_reject(name, "a transaction's records name two scopes")
+	}
+	return true
+}
+
+@(private = "file")
+aof_marker_check :: proc(argv: [][]u8, name: string) -> bool {
+	if !eq_nocase(argv[0], AOF_MARKER_LOWER) {
+		return aof_reject(name, "the file does not start with the access marker that a server with a label scheme or owner mode writes")
+	}
+	if len(argv) != 4 || !bytes_eq(argv[1], transmute([]u8)string(AOF_MARKER_VERSION)) {
+		return aof_reject(name, "the access marker has a form or version this server does not read")
+	}
+	labelled := "1" if label_scheme_labelled else "0"
+	owners := "1" if owners_on else "0"
+	if !bytes_eq(argv[2], transmute([]u8)labelled) || !bytes_eq(argv[3], transmute([]u8)owners) {
+		return aof_reject(name, "the access marker names another mode than this server's; start the server with the label scheme and owner mode the file was written with")
+	}
 	return true
 }
 
@@ -6208,6 +6704,20 @@ aof_load_commands :: proc(r: ^Aof_Reader, name: string, is_last: bool, done_befo
 		case .Ok:
 		}
 		argv := aof_load_argv[:]
+		aof_rec_offset = valid
+		if labels_on {
+			if count == 0 {
+				if !aof_marker_check(argv, name) {
+					return .Aborted
+				}
+				valid = aof_r_offset(r)
+				count += 1
+				continue
+			}
+			if inside_transaction && !aof_loader_only(argv[0]) && !aof_group_admit(argv, name) {
+				return .Aborted
+			}
+		}
 		switch {
 		case eq_nocase(argv[0], "multi"):
 			if !inside_transaction {
@@ -6215,6 +6725,7 @@ aof_load_commands :: proc(r: ^Aof_Reader, name: string, is_last: bool, done_befo
 			}
 			inside_transaction = true
 			aof_q_reset()
+			aof_group_reset()
 		case eq_nocase(argv[0], "exec"):
 			if inside_transaction {
 				aof_rec_offset = before_multi
@@ -6591,8 +7102,36 @@ aof_debug_loadaof :: proc(c: ^Conn) {
 			aof_manifest_free(&m)
 		}
 	}
-	db_flush_all()
+	if labels_on && aof.manifest.has_base {
+		path: [dynamic]u8
+		defer delete(path)
+		aof_path(&path, string(aof.manifest.base.name[:]))
+		if msg := access_file_probe(string(path[:])); msg != "" {
+			plog(LOG_WARNING, "Refusing to load the append-only base ", string(aof.manifest.base.name[:]), ": it ", msg)
+			reply_error(c, ERR_AOF_LOAD)
+			return
+		}
+	}
+	seq := access_forget_seq
+	if labels_on {
+		access_flush_everything()
+		access_forget_seq = 0
+	} else {
+		db_flush_all()
+	}
+	search_definitions_clear()
 	res := aof_load_all(false)
+	if labels_on {
+		if access_forget_seq < seq {
+			access_forget_seq = seq
+		}
+		}
+	if res != .Loaded && res != .Blank && res != .Truncated_Tail {
+		if labels_on {
+			access_flush_everything()
+		}
+		search_definitions_clear()
+	}
 	if aof.fd >= 0 {
 		aof_recompute_sizes()
 		aof.fsynced_size = aof.current_size

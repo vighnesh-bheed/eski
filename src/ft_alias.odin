@@ -1,6 +1,7 @@
 package main
 
 import "core:slice"
+import "core:strings"
 import ow "owner"
 import vt "vsettype"
 
@@ -28,8 +29,54 @@ search_scope_precedes :: proc(reader, left, right: ow.Scope, left_age, right_age
 	return left_age < right_age
 }
 
+search_alias_find :: proc(name: string, reader: ow.Scope) -> ^Search_Alias {
+	best: ^Search_Alias
+	for scope, bucket in search_aliases {
+		if labels_on && !scope_sees(reader, scope) {
+			continue
+		}
+		if alias := bucket.names[name]; alias != nil && (best == nil || search_scope_precedes(reader, alias.scope, best.scope, alias.age, best.age)) {
+			best = alias
+		}
+	}
+	return best
+}
+
+search_resolve :: proc(name: string, reader: ow.Scope) -> (^Search_Index, ^Search_Alias) {
+	index := search_find_definition(name, reader)
+	alias := search_alias_find(name, reader)
+	if alias != nil && (index == nil || search_scope_precedes(reader, alias.scope, index.scope, alias.age, index.age)) {
+		return alias.target, alias
+	}
+	return index, nil
+}
+
+search_find :: proc(name: string, reader: ow.Scope) -> ^Search_Index {
+	index, _ := search_resolve(name, reader)
+	return index
+}
+
 search_alias_bytes :: proc(name: string) -> int {
 	return 1024 + 2 * len(name)
+}
+
+search_alias_create :: proc(name: string, scope: ow.Scope, target: ^Search_Index) -> ^Search_Alias {
+	a := vt.ledger_allocator(&search_memory)
+	if search_aliases == nil {
+		search_aliases = make(map[ow.Scope]^Search_Alias_Bucket, a)
+	}
+	bucket := search_aliases[scope]
+	if bucket == nil {
+		bucket = new(Search_Alias_Bucket, a)
+		bucket.names = make(map[string]^Search_Alias, a)
+		search_aliases[scope] = bucket
+	}
+	alias := new(Search_Alias, a)
+	search_age += 1
+	alias^ = {name = strings.clone(name, a), scope = scope, target = target, age = search_age, held = search_alias_bytes(name)}
+	bucket.names[alias.name] = alias
+	search_scope_charge(scope, alias.held)
+	return alias
 }
 
 search_alias_drop :: proc(alias: ^Search_Alias) {
@@ -88,6 +135,80 @@ search_alias_owner_present :: proc(owner: ow.Owner) -> bool {
 		}
 	}
 	return false
+}
+
+cmd_ft_aliasadd :: proc(c: ^Conn, argv: [][]u8) {
+	search_alias_change(c, argv, false)
+}
+
+cmd_ft_aliasupdate :: proc(c: ^Conn, argv: [][]u8) {
+	search_alias_change(c, argv, true)
+}
+
+search_alias_change :: proc(c: ^Conn, argv: [][]u8, update: bool) {
+	scope := search_scope()
+	target, indirect := search_resolve(string(argv[2]), scope)
+	if target == nil {
+		search_reply_missing(c, string(argv[2]))
+		return
+	}
+	if indirect != nil {
+		reply_error(c, "SEARCH_INDEX_NOT_FOUND Unknown index name (or name is an alias itself)")
+		return
+	}
+	if !search_acl_allows(c, target) {
+		reply_error(c, ERR_SEARCH_PERMISSIONS)
+		return
+	}
+	name := string(argv[1])
+	current, alias := search_resolve(name, scope)
+	if current != nil && alias == nil {
+		reply_error(c, "SEARCH_INDEX_NOT_FOUND Alias does not belong to provided spec" if update else "SEARCH_ALIAS_CONFLICT Alias conflicts with an existing index name")
+		return
+	}
+	if alias != nil {
+		if !update {
+			reply_error(c, "SEARCH_INDEX_EXISTS Alias already exists")
+			return
+		}
+		if alias.scope != scope {
+			reply_error(c, label_in_use_text("INUSE index in use at ", alias.scope.label, alias.scope.owner))
+			return
+		}
+		if !search_acl_allows(c, alias.target) {
+			reply_error(c, ERR_SEARCH_PERMISSIONS)
+			return
+		}
+		alias.target = target
+	} else {
+		if why := search_definition_admit(scope, search_alias_bytes(name)); why != "" {
+			reply_error(c, why)
+			return
+		}
+		search_alias_create(name, scope, target)
+	}
+	search_metadata_changed()
+	reply_ok(c)
+}
+
+cmd_ft_aliasdel :: proc(c: ^Conn, argv: [][]u8) {
+	scope := search_scope()
+	index, alias := search_resolve(string(argv[1]), scope)
+	if alias == nil {
+		reply_error(c, "Alias does not exist" if index == nil else "SEARCH_INDEX_NOT_FOUND Alias does not belong to provided spec")
+		return
+	}
+	if !search_acl_allows(c, index) {
+		reply_error(c, ERR_SEARCH_PERMISSIONS)
+		return
+	}
+	if alias.scope != scope {
+		reply_error(c, label_in_use_text("INUSE index in use at ", alias.scope.label, alias.scope.owner))
+		return
+	}
+	search_alias_drop(alias)
+	search_metadata_changed()
+	reply_ok(c)
 }
 
 search_metadata_changed :: proc() {

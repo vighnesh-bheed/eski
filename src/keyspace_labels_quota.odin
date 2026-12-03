@@ -109,6 +109,18 @@ label_used :: proc(id: lb.Id) -> int {
 	return total
 }
 
+label_quota_expire :: proc(id: lb.Id) {
+	if aof.loading || pst.loading || expiry_deletion_paused() {
+		return
+	}
+	now := expire_now()
+	for i in 0 ..< len(label_dbs) {
+		if p := label_part(i, id); p != nil {
+			db_quota_expire(p, now)
+		}
+	}
+}
+
 debug_charge_skew :: proc(c: ^Conn, arg: []u8) {
 	delta, ok := parse_i64(arg)
 	if !ok {

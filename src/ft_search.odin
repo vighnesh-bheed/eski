@@ -77,6 +77,19 @@ Search_Sort_Value :: struct {
 	text:    string,
 }
 
+search_query_index :: proc(c: ^Conn, name: string, reader: ow.Scope) -> ^Search_Index {
+	index := search_find(name, reader)
+	if index == nil {
+		search_reply_missing(c, name)
+		return nil
+	}
+	if !search_acl_allows(c, index) {
+		reply_error(c, ERR_SEARCH_PERMISSIONS)
+		return nil
+	}
+	return index
+}
+
 search_ranked_window :: proc(sort: ^Search_Sort, knn: bool, scorer: fi.Scorer_Kind) -> bool {
 	return sort.kind == .Score && !knn && !sort.scoped && !sort.desc && !search_order_whole() && !fi.scorer_needs(scorer, .Normalised)
 }

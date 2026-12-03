@@ -185,3 +185,13 @@ ft_cursor_forget_owner :: proc(owner: ow.Owner) {
 		cursor = next
 	}
 }
+
+ft_cursor_remove_user :: proc(user: ^Acl_User) {
+	for cursor := ft_cursors; cursor != nil; {
+		next := cursor.next
+		if cursor.owner.user == user {
+			ft_cursor_delete(cursor)
+		}
+		cursor = next
+	}
+}
