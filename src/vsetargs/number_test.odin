@@ -5,6 +5,21 @@ import "core:strings"
 import "core:testing"
 
 @(test)
+number_vectors_round_exactly :: proc(t: ^testing.T) {
+	matched := 0
+	for c in NUMBER_CASES {
+		value, ok := parse_double(transmute([]u8)c.text)
+		good := ok == c.accepted && (!ok || transmute(u64)value == c.bits)
+		if good {
+			matched += 1
+		} else {
+			testing.expectf(t, false, "%q: got %v %016x, want %v %016x", c.text, ok, transmute(u64)value, c.accepted, c.bits)
+		}
+	}
+	log.infof("number vectors: %d of %d", matched, len(NUMBER_CASES))
+}
+
+@(test)
 integers_follow_the_strict_grammar :: proc(t: ^testing.T) {
 	cases := [?]struct {
 		text:  string,
