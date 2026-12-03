@@ -1035,6 +1035,16 @@ json_edited_pack_leaves_a_tree_the_record_cannot_hold :: proc(t: ^testing.T) {
 }
 
 @(private = "file")
+json_test_store :: proc(t: ^testing.T, space: ^jsondoc.Workspace, name, text: string) -> ^Json_Object {
+	object := json_object_new()
+	testing.expect_value(t, json_execute(object, .Set, {"$", text}, 2, space.allocator).reply.text, "OK")
+	jsondoc.workspace_reset(space)
+	entry, _ := db_upsert(transmute([]u8)name)
+	json_object_attach(entry, object)
+	return object
+}
+
+@(private = "file")
 json_test_write :: proc(space: ^jsondoc.Workspace, object: ^Json_Object, op: jsondoc.Operation, args: ..string) {
 	bytes, charge := object.bytes, json_object_content_memory(object)
 	json_execute(object, op, args, 2, space.allocator)
@@ -1051,4 +1061,131 @@ json_test_pass :: proc(seconds: int) {
 			json_pack_cron()
 		}
 	}
+}
+
+@(test)
+json_path_written_documents_are_packed_again_once_quiet :: proc(t: ^testing.T) {
+	if len(dbs) == 0 {
+		db_init()
+	}
+	db_cur = &dbs[0]
+	db_flush_all()
+	space: jsondoc.Workspace
+	testing.expect(t, jsondoc.workspace_init(&space))
+	defer jsondoc.workspace_destroy(&space)
+	saved_now, saved_pack, saved_child := access_seconds_now, json_pack, pst.child_pid
+	defer {
+		json_heap_budget = -1
+		access_seconds_now = saved_now
+		json_pack = saved_pack
+		pst.child_pid = saved_child
+		db_cur = &dbs[0]
+		db_flush_all()
+	}
+	json_pack = {}
+	access_seconds_now = 8190
+	object := json_test_store(t, &space, "doc", JSON_TEST_ROW)
+	packed := object.bytes
+	heap, used := db_cur.heap_bytes, db_used_memory
+	testing.expect(t, object.encoded && !object.waiting)
+	testing.expect_value(t, json_pack.wanted, 0)
+	json_pack_cron()
+	testing.expect(t, !json_pack.open)
+
+	access_seconds_now = 8191
+	json_test_write(&space, object, .Num_Incr, "$.num", "1")
+	tree := object.bytes
+	testing.expect(t, !object.encoded && object.waiting && tree > packed)
+	testing.expect_value(t, json_pack.wanted, 1)
+	testing.expect_value(t, db_cur.heap_bytes - heap, tree - packed)
+	testing.expect_value(t, db_used_memory - used, tree - packed)
+	json_test_pass(JSON_PACK_QUIET - 1)
+	testing.expect(t, !object.encoded && object.waiting)
+	testing.expect_value(t, object.bytes, tree)
+	pst.child_pid = 1
+	json_test_pass(2)
+	testing.expect(t, !object.encoded && object.waiting)
+	pst.child_pid = saved_child
+	json_test_pass(1)
+	testing.expect(t, object.encoded && !object.waiting)
+	testing.expect_value(t, object.bytes, packed)
+	testing.expect_value(t, db_cur.heap_bytes, heap)
+	testing.expect_value(t, db_used_memory, used)
+	testing.expect_value(t, json_execute(object, .Get, {"$.num"}, 2, space.allocator).reply.text, "[4212]")
+	jsondoc.workspace_reset(&space)
+
+	json_test_write(&space, object, .Arr_Append, "$.tags", `"k9"`)
+	testing.expect(t, !object.encoded && object.waiting)
+	json_test_pass(JSON_PACK_QUIET)
+	testing.expect(t, object.encoded && !object.editing)
+	testing.expect_value(t, db_cur.heap_bytes - heap, object.bytes - packed)
+	testing.expect_value(t, db_used_memory - used, object.bytes - packed)
+	testing.expect_value(t, json_execute(object, .Get, {"$.tags"}, 2, space.allocator).reply.text, `[["k2","k6","k9"]]`)
+	jsondoc.workspace_reset(&space)
+
+	json_test_write(&space, object, .Arr_Append, "$.tags", `"a tag of more than eight bytes"`)
+	pointer, held := object.doc.root, object.bytes
+	testing.expect(t, object.waiting)
+	json_test_pass(JSON_PACK_QUIET + 4)
+	testing.expect(t, !object.encoded && !object.waiting && object.doc.root == pointer)
+	testing.expect_value(t, object.bytes, held)
+	testing.expect_value(t, json_pack.wanted, 0)
+
+	json_test_write(&space, object, .Arr_Pop, "$.tags")
+	testing.expect(t, object.waiting)
+	json_heap_budget = 0
+	json_test_pass(JSON_PACK_QUIET)
+	json_heap_budget = -1
+	testing.expect(t, !object.encoded && !object.waiting)
+	json_test_pass(JSON_PACK_QUIET)
+	testing.expect(t, !object.encoded)
+	json_test_write(&space, object, .Num_Incr, "$.num", "1")
+	json_test_pass(JSON_PACK_QUIET)
+	testing.expect(t, object.encoded)
+	testing.expect_value(t, json_execute(object, .Get, {"$.tags"}, 2, space.allocator).reply.text, `[["k2","k6","k9"]]`)
+	testing.expect_value(t, json_execute(object, .Get, {"$.num"}, 2, space.allocator).reply.text, "[4213]")
+	jsondoc.workspace_reset(&space)
+
+	other := json_test_store(t, &space, "gone", JSON_TEST_USER)
+	json_test_write(&space, other, .Toggle, "$.active")
+	testing.expect(t, other.waiting && json_pack.wanted != 0)
+	found, _ := db_remove(transmute([]u8)string("gone"))
+	testing.expect(t, found)
+	json_test_pass(JSON_PACK_QUIET + 4)
+	testing.expect_value(t, json_pack.wanted, 0)
+	testing.expect(t, object.encoded)
+
+	db_cur = &dbs[3]
+	far := json_test_store(t, &space, "far", JSON_TEST_USER)
+	apart, total := db_cur.heap_bytes, db_used_memory
+	json_test_write(&space, far, .Toggle, "$.active")
+	testing.expect(t, far.waiting && db_cur.heap_bytes > apart)
+	db_cur = &dbs[0]
+	json_test_pass(JSON_PACK_QUIET)
+	testing.expect(t, far.encoded)
+	testing.expect_value(t, dbs[3].heap_bytes, apart)
+	testing.expect_value(t, db_used_memory, total)
+
+	numbers := strings.builder_make(context.temp_allocator)
+	strings.write_string(&numbers, `{"n":1,"v":[`)
+	for i in 0 ..< 2200 {
+		fmt.sbprintf(&numbers, "%s%d", "," if i > 0 else "", i % 100)
+	}
+	strings.write_string(&numbers, "]}")
+	large := json_test_store(t, &space, "large", strings.to_string(numbers))
+	testing.expect(t, !large.encoded && large.doc.root.charge > JSON_RECORD_CHARGE)
+	json_test_pass(JSON_PACK_QUIET + 4)
+	testing.expect_value(t, json_pack.wanted, 0)
+	json_test_write(&space, large, .Num_Incr, "$.n", "1")
+	testing.expect(t, !large.waiting)
+	testing.expect_value(t, json_pack.wanted, 0)
+
+	removed, _ := db_remove(transmute([]u8)string("large"))
+	testing.expect(t, removed)
+	removed, _ = db_remove(transmute([]u8)string("doc"))
+	testing.expect(t, removed)
+	db_cur = &dbs[3]
+	removed, _ = db_remove(transmute([]u8)string("far"))
+	testing.expect(t, removed)
+	db_cur = &dbs[0]
 }

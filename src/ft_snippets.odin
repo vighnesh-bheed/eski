@@ -2,6 +2,7 @@ package main
 
 import "core:mem"
 import "core:strings"
+import dt "doctable"
 import fi "ftindex"
 import fq "ftquery"
 import ht "hashtype"
@@ -83,6 +84,32 @@ search_snippet_select :: proc(opt: ^Search_Snippet_Options, source, name: string
 	return false
 }
 
+search_snippet_validate :: proc(index: ^Search_Index, request: ^Search_Request) -> string {
+	if index.spec.on_json && !request.has_return && !request.no_content &&
+	   (request.snippet.highlight.on || request.snippet.summary.on) {
+		return "SEARCH_QUERY_BAD HIGHLIGHT/SUMMARIZE on JSON indexes requires RETURN with explicit field names"
+	}
+	if request.has_return || request.no_content {
+		return ""
+	}
+	variants := [2]^Search_Snippet_Options{&request.snippet.summary, &request.snippet.highlight}
+	for variant in variants {
+		for name in variant.fields {
+			found := false
+			for field in index.spec.definition.fields {
+				if field.name == string(name) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return ft_error("SEARCH_PROP_NOT_FOUND No such property `", string(name), "`")
+			}
+		}
+	}
+	return ""
+}
+
 SEARCH_SNIPPET_DEFER_ROWS :: 256
 
 search_snippet_defer :: proc(request: ^Search_Request, parsed: ^fq.Parsed, knn: bool) {
@@ -131,7 +158,120 @@ search_snippet_deadline :: proc(request: ^Search_Request) {
 	request.snippet.deadline = start + min(timeout, (max(u64) - start) / 1_000_000) * 1_000_000
 }
 
+Search_Page_View :: struct {
+	view:  Search_Query_View,
+	ids:   []u32,
+	shift: uint,
+}
+
+#assert(offset_of(Search_Query_View, state) == 0)
+
+#assert(offset_of(Search_Page_View, view) == 0)
+
 SEARCH_PAGE_HASH :: u32(0x9E3779B1)
+
+search_page_accept :: proc(ctx: rawptr, data: ^fi.Index, id: u32, key: string) -> bool {
+	page := (^Search_Page_View)(ctx)
+	mask := u32(len(page.ids) - 1)
+	at := (id * SEARCH_PAGE_HASH) >> page.shift
+	for {
+		held := page.ids[at & mask]
+		if held == id {
+			break
+		}
+		if held == 0 {
+			search_work_note(.Page_Rejects)
+			return false
+		}
+		at += 1
+	}
+	return search_accept_document(ctx, data, id, key)
+}
+
+search_page_ids :: proc(page: ^Search_Page_View, rows: []Search_Row) {
+	if len(page.view.view.indexes) != 1 || page.view.view.ctx != rawptr(page) {
+		return
+	}
+	data := page.view.view.indexes[0]
+	for &row in rows {
+		doc := dt.get(&data.docs, row.id)
+		if doc == nil || doc.key != row.key {
+			return
+		}
+	}
+	bits: uint = 1
+	for 1 << bits < 2 * len(rows) {
+		bits += 1
+	}
+	page.ids = make([]u32, 1 << bits, context.temp_allocator)
+	page.shift = 32 - bits
+	mask := u32(len(page.ids) - 1)
+	for &row in rows {
+		at := (row.id * SEARCH_PAGE_HASH) >> page.shift
+		for page.ids[at & mask] != 0 && page.ids[at & mask] != row.id {
+			at += 1
+		}
+		page.ids[at & mask] = row.id
+	}
+	page.view.view.accept = search_page_accept
+}
+
+search_snippet_matches :: proc(c: ^Conn, page: ^Search_Page_View, index: ^Search_Index, request: ^Search_Request, rows: []Search_Row) -> bool {
+	a := context.temp_allocator
+	view := &page.view
+	search_work_note(.Second_Passes)
+	keys := make([][]u8, len(rows), a)
+	for &row, i in rows {
+		keys[i] = transmute([]u8)row.key
+	}
+	if !search_query_view_open(view, index, search_scope(), request.timeout_ms, keys) {
+		reply_error(c, SEARCH_OUT_OF_MEMORY)
+		return false
+	}
+	if view.state.deadline != 0 && request.snippet.deadline != 0 {
+		view.state.deadline = request.snippet.deadline
+	}
+	when ODIN_TEST {
+		search_deadline_seen[1] = view.state.deadline
+	}
+	search_page_ids(page, rows)
+	options := request.execute_options
+	options.unscored_wildcard = request.has_in_keys
+	options.track_matches = true
+	options.view = &view.view
+	options.builtin_patterns = true
+	for data in view.view.indexes {
+		result, problem, query_error := fi.execute(data, request.snippet.parsed, options)
+		if problem == .None && search_deadline_reached(&view.state) {
+			problem = .Timeout
+		}
+		if problem != .None {
+			search_execution_error(c, problem, query_error)
+			fi.result_destroy(&result)
+			return false
+		}
+		if len(result.matches) == 0 {
+			fi.result_destroy(&result)
+			continue
+		}
+		scope := view.state.scopes[data]
+		for &row in rows {
+			if row.scope != scope {
+				continue
+			}
+			if id, found := dt.lookup(&data.docs, row.key); found {
+				if words, tracked := result.matches[id]; tracked {
+					row.matches = words
+				}
+			}
+		}
+		if view.results == nil {
+			view.results = make([dynamic]fi.Result, a)
+		}
+		append(&view.results, result)
+	}
+	return true
+}
 
 Search_Span :: struct {
 	start, end: int,
@@ -159,6 +299,127 @@ search_snippet_work :: proc(snippet: ^Search_Snippet) -> ^Search_Snippet_Work {
 		snippet.work = work
 	}
 	return snippet.work
+}
+
+search_snippet_value :: proc(index: ^Search_Index, snippet: ^Search_Snippet, row: ^Search_Row, source, name, value: string) -> string {
+	variant := snippet.highlight.on || snippet.summary.on
+	if !variant || value == "" {
+		return value
+	}
+	highlight := search_snippet_select(&snippet.highlight, source, name)
+	summary := search_snippet_select(&snippet.summary, source, name)
+	if !highlight && !summary {
+		return value
+	}
+	field: ^fi.Field
+	for &item in index.spec.definition.fields {
+		if item.kind == .Text && item.name == name && item.source == source {
+			field = &item
+			break
+		}
+	}
+	if field == nil {
+		return value
+	}
+	fragments := snippet.summary.fragments.? or_else 3
+	opening := max(1, snippet.summary.length.? or_else 20)
+	if len(row.matches) == 0 && !summary {
+		return value
+	}
+	if summary && fragments <= 0 {
+		return ""
+	}
+	a := context.temp_allocator
+	work := search_snippet_work(snippet)
+	text.doc_tokenizer_reset(&work.tok, transmute([]u8)value)
+	clear(&work.words)
+	clear(&work.matches)
+	token: text.Token
+	stemmer := work.stemmers[index.spec.definition.language]
+	stemming := !field.no_stem && stemmer != nil
+	clusters, last_end := 0, 0
+	for text.doc_tokenizer_next(&work.tok, &token) {
+		if summary {
+			if len(row.matches) == 0 && len(work.words) == opening {
+				break
+			}
+			if clusters == fragments && token.start - last_end > SEARCH_SNIPPET_GAP {
+				break
+			}
+		}
+		search_work_note(.Tokens)
+		append(&work.words, Search_Span{token.start, token.end})
+		if len(row.matches) == 0 {
+			continue
+		}
+		clear(&work.folded)
+		text.fold(token.text, token.tail, &work.folded)
+		hit := false
+		stemmed, stem_ok := false, false
+		stem: []u8
+		for match in row.matches {
+			if match == string(work.folded[:]) {
+				hit = true
+				break
+			}
+			if stemming && len(match) > 0 && match[0] == text.STEM_PREFIX {
+				if !stemmed {
+					resize(&work.stem_buf, 2 * len(work.folded) + 16)
+					stem, stem_ok = stemmer(work.folded[:], work.stem_buf[:])
+					stemmed = true
+				}
+				if stem_ok && string(stem) == match[1:] {
+					hit = true
+					break
+				}
+			}
+		}
+		if hit {
+			if len(work.matches) == 0 || token.start - last_end > SEARCH_SNIPPET_GAP {
+				clusters += 1
+			}
+			last_end = token.end
+			append(&work.matches, len(work.words) - 1)
+		}
+	}
+	words, matches := work.words[:], work.matches[:]
+	tags := snippet.highlight.tags.? or_else [2]string{"<b>", "</b>"}
+	if !highlight {
+		tags = {}
+	}
+	out := strings.builder_make(a)
+	if !summary {
+		search_snippet_append(&out, value, words, matches, {0, len(value)}, tags)
+		return strings.to_string(out)
+	}
+	separator := snippet.summary.separator.? or_else "... "
+	length := min(10, snippet.summary.length.? or_else 20)
+	if len(matches) == 0 {
+		if len(words) != 0 {
+			n := min(len(words), opening)
+			strings.write_string(&out, value[:words[n-1].end])
+			strings.write_string(&out, separator)
+		}
+		return strings.to_string(out)
+	}
+	for at, emitted := 0, 0; at < len(matches) && emitted < fragments; emitted += 1 {
+		next := at + 1
+		for next < len(matches) && words[matches[next]].start - words[matches[next-1]].end <= SEARCH_SNIPPET_GAP {
+			next += 1
+		}
+		first, last := matches[at], matches[next-1]
+		span := Search_Span{words[first].start, words[last].end}
+		for i := first - 1; i >= 0 && words[first].start - words[i].start <= length; i -= 1 {
+			span.start = words[i].start
+		}
+		for i := last + 1; i < len(words) && words[i].end - words[last].end < length; i += 1 {
+			span.end = words[i].end
+		}
+		search_snippet_append(&out, value, words, matches[at:next], span, tags)
+		strings.write_string(&out, separator)
+		at = next
+	}
+	return strings.to_string(out)
 }
 
 search_snippet_append :: proc(out: ^strings.Builder, value: string, words: []Search_Span, matches: []int, span: Search_Span, tags: [2]string) {

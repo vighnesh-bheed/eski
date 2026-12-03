@@ -259,9 +259,16 @@ command_flags :: proc(cmd: ^Command, argv: [][]u8) -> Cmd_Flags {
 	return spec.flags
 }
 
+command_denies_oom :: proc(cmd: ^Command, argv: [][]u8) -> bool {
+	if .Denyoom in command_flags(cmd, argv) {
+		return true
+	}
+	return lua_is_eval(cmd) && lua_outer_denyoom(cmd, argv)
+}
+
 oom_denied :: proc(c: ^Conn, cmd: ^Command, argv: [][]u8) -> bool {
 	if cmd.handler != cmd_exec {
-		return .Denyoom in command_flags(cmd, argv)
+		return command_denies_oom(cmd, argv)
 	}
 	st := c.tx
 	if st == nil || .Multi not_in c.txf {
@@ -269,7 +276,7 @@ oom_denied :: proc(c: ^Conn, cmd: ^Command, argv: [][]u8) -> bool {
 	}
 	tx_fill_argv(st)
 	for q in st.cmds {
-		if .Denyoom in command_flags(q.cmd, tx_args(st, q)) {
+		if command_denies_oom(q.cmd, tx_args(st, q)) {
 			return true
 		}
 	}
@@ -428,6 +435,14 @@ tx_run :: proc(c: ^Conn, exec_argv: [][]u8) {
 		notices := len(c.pubsub.deferred) if c.pubsub != nil else 0
 		hot := stat_of(cmd)
 		db_cur = c.db
+		if labels_on {
+			if refusal := label_step(c.db, cmd, args); refusal != "" {
+				stat_cur = nil
+				reply_error(c, refusal)
+				tx_reply_step(c, pending, closing)
+				continue
+			}
+		}
 		store_no_touch = .No_Touch in c.flags && cmd.handler != cmd_touch
 		dirty := pst.dirty
 		if aof.feed {
@@ -610,7 +625,12 @@ watch_key :: proc(c: ^Conn, db: ^Db, key: []u8) {
 	} else if watch_holds(st, c, wk, db.id) {
 		return
 	}
-	exists, expired := db_key_state(db, key)
+	exists, expired: bool
+	if labels_on {
+		exists, expired = label_key_state(db.id, key, access.id, access.owner if owners_on else ow.SHARED)
+	} else {
+		exists, expired = db_key_state(db, key)
+	}
 	watch_metadata_adjust(wk, -1)
 	append(&wk.watchers, Watcher{c, len(st.watched)})
 	append(&st.watched, Watched_Key{db.id, wk.key, exists && expired, exists && !expired, access.id if labels_on else lb.BOTTOM_ID, access.owner if owners_on else ow.SHARED})
@@ -693,10 +713,16 @@ watch_touch :: proc(key: []u8, db: ^Db, known: bool = false, known_exists: bool 
 	for w in wk.watchers {
 		c := w.c
 		entry := &c.tx.watched[w.idx]
+		if labels_on && (.Dirty_Cas in c.txf || !watch_sees(entry, db)) {
+			continue
+		}
 		if entry.expired {
 			if !probed || labels_on {
 				if known {
 					gone = !known_exists
+				} else if labels_on {
+					exists, _ := label_key_state(db.id, key, entry.label, entry.owner)
+					gone = !exists
 				} else {
 					exists, _ := db_key_state(db, key)
 					gone = !exists
@@ -733,6 +759,9 @@ watch_db_replaced :: proc(emptied: ^Db, replaced: ^Db) {
 		for w in wk.watchers {
 			c := w.c
 			entry := &c.tx.watched[w.idx]
+			if labels_on && (.Dirty_Cas in c.txf || !watch_sees(entry, emptied)) {
+				continue
+			}
 			if live || (old_stale && !entry.expired) {
 				watch_mark(c)
 			} else {
@@ -796,9 +825,40 @@ watch_swap :: proc(a: int, b: int) {
 	if watch_total == 0 || a == b || a < 0 || b < 0 || a >= len(dbs) || b >= len(dbs) {
 		return
 	}
+	if labels_on {
+		watch_views_replaced(a, b)
+		watch_views_replaced(b, a)
+		watch_dirty_victims()
+		return
+	}
 	watch_db_replaced(&dbs[a], &dbs[b])
 	watch_db_replaced(&dbs[b], &dbs[a])
 	watch_dirty_victims()
+}
+
+@(private = "file")
+watch_views_replaced :: proc(id: int, other: int) {
+	if id >= len(watch_dbs) {
+		return
+	}
+	for _, wk in watch_dbs[id] {
+		key := transmute([]u8)wk.key
+		for w in wk.watchers {
+			if .Dirty_Cas in w.c.txf {
+				continue
+			}
+			entry := &w.c.tx.watched[w.idx]
+			old_exists, old_expired := label_key_state(id, key, entry.label, entry.owner)
+			new_exists, new_expired := label_key_state(other, key, entry.label, entry.owner)
+			live := (old_exists && !old_expired) || (new_exists && !new_expired)
+			if live || (old_exists && old_expired && !entry.expired) {
+				watch_mark(w.c)
+			} else {
+				entry.expired = new_exists && new_expired
+				entry.present = false
+			}
+		}
+	}
 }
 
 watch_expired_since :: proc(c: ^Conn) -> bool {
@@ -810,7 +870,12 @@ watch_expired_since :: proc(c: ^Conn) -> bool {
 		if w.expired {
 			continue
 		}
-		exists, expired := db_key_state(&dbs[w.db], transmute([]u8)w.key)
+		exists, expired: bool
+		if labels_on {
+			exists, expired = label_key_state(w.db, transmute([]u8)w.key, w.label, w.owner)
+		} else {
+			exists, expired = db_key_state(&dbs[w.db], transmute([]u8)w.key)
+		}
 		if w.present && (!exists || expired) {
 			return true
 		}

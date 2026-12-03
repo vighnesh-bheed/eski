@@ -113,6 +113,16 @@ ft_pipeline_reach :: proc(steps: []FT_Pipeline_Step) -> int {
 	return max(int)
 }
 
+ft_schema_columns :: proc(index: ^Search_Index, sortable_only: bool) -> map[string]FT_Column {
+	cols := make(map[string]FT_Column, context.temp_allocator)
+	for field, i in index.spec.definition.fields {
+		if !sortable_only || field.sortable {
+			cols[field.name] = {source = field.source, numeric = field.kind == .Numeric, fold = field.sortable && !index.spec.attributes[i].unf, ordinal = i + 1}
+		}
+	}
+	return cols
+}
+
 ft_hash_value :: proc(value: ht.Value) -> string {
 	buf: [lp.DECIMAL_BUFFER_BYTES]u8
 	bytes := ht.value_bytes(value, &buf)
@@ -479,5 +489,32 @@ ft_reply_warnings :: proc(c: ^Conn, warn: bool) {
 	reply_array(c, int(warn))
 	if warn {
 		reply_simple(c, "Max prefix expansions limit was reached")
+	}
+}
+
+ft_pipeline_load_json :: proc(row: ^FT_Row, step: ^FT_Pipeline_Step, sources: []FT_Load_Source, dialect: int, expand: bool) {
+	if step.all {
+		if value, found := search_json_source_projection(search_row_json(&row.doc), &sources[len(step.fields)].json, dialect, expand); found {
+			ft_set_cell(row, "$", value)
+		}
+	}
+	for field, i in step.fields {
+		if value, found := ft_cell_get(row.cells[:], field.identifier); found {
+			ft_set_cell(row, field.name, value)
+			continue
+		}
+		if score, available := search_row_distance(&row.doc, field.identifier); available {
+			ft_set_cell(row, field.name, score)
+			continue
+		}
+		if field.identifier == "__key" {
+			ft_set_cell(row, field.name, row.doc.key)
+			continue
+		}
+		if sources[i].wanted {
+			if value, found := search_json_source_projection(search_row_json(&row.doc), &sources[i].json, dialect, expand); found {
+				ft_set_cell(row, field.name, value)
+			}
+		}
 	}
 }

@@ -1,5 +1,6 @@
 package main
 
+import dt "doctable"
 import fi "ftindex"
 import ht "hashtype"
 import "jsondoc"
@@ -95,6 +96,27 @@ Search_Sort_Offer :: struct {
 
 @(thread_local)
 search_sort_offer: Search_Sort_Offer
+
+search_sort_offer_make :: proc(index: ^Search_Index, slot: int, field: string) {
+	if labels_on || search_order_whole() {
+		return
+	}
+	scope := search_scope()
+	db := search_scope_db(scope)
+	if db == nil || db.expires != 0 || ht.registry_len(db.hreg) != 0 {
+		return
+	}
+	part := index.partitions[scope]
+	if part == nil || part.on_json || slot >= len(part.data.slots) || slot >= len(part.data.definition.fields) {
+		return
+	}
+	held := &part.data.definition.fields[slot]
+	numbers := part.data.slots[slot].numbers
+	if numbers == nil || held.kind != .Numeric || held.source != field {
+		return
+	}
+	search_sort_offer = {field, numbers, int(dt.max_id(&part.data.docs)) + 1}
+}
 
 search_number_column_value :: proc(column: ^Search_Number_Column, id: u32) -> (f64, bool) {
 	if column.values == nil {
@@ -202,6 +224,39 @@ search_json_root_sort_value :: proc(root: ^jsondoc.Value, source: ^Search_Json_S
 	return nil, false
 }
 
+search_json_source_projection :: proc(object: ^Json_Object, source: ^Search_Json_Source, dialect: int, expand: bool) -> (FT_Value, bool) {
+	if object == nil {
+		return nil, false
+	}
+	allocator := context.temp_allocator
+	view: Json_Record_View = ---
+	single: [1]jsondoc.Match = ---
+	matches := search_json_source_matches(json_read_root(object, &view), source, &single)
+	if len(matches) == 0 {
+		return nil, false
+	}
+	if expand {
+		values := make([]FT_Value, len(matches), allocator)
+		for match, i in matches {
+			values[i] = search_json_expand(match.value, allocator)
+		}
+		return values, true
+	}
+	if dialect >= 3 {
+		text, ok := jsondoc.serialize_path_matches(matches, allocator)
+		return text, ok
+	}
+	value := matches[0].value
+	if _, explicit_null := jsondoc.value_data(value).(jsondoc.Null); explicit_null {
+		return nil, true
+	}
+	if number, numeric := jsondoc.number(value); numeric {
+		return number, true
+	}
+	text, ok := search_json_scalar(value, allocator)
+	return text, ok
+}
+
 search_sort_source :: proc(sort: ^Search_Sort) -> Search_Json_Source {
 	offer := search_sort_offer
 	search_sort_offer = {}
@@ -217,4 +272,23 @@ search_sort_source :: proc(sort: ^Search_Sort) -> Search_Json_Source {
 		}
 	}
 	return out
+}
+
+search_row_payload :: proc(row: ^Search_Row, name: string, now: u64, on_json: bool) -> (string, bool) {
+	if name == "" {
+		return "", false
+	}
+	if on_json {
+		if object := search_row_json(row); object != nil {
+			view: Json_Record_View = ---
+			if value := search_json_first(json_read_root(object, &view), name); value != nil {
+				return search_json_scalar(value)
+			}
+		}
+		return "", false
+	}
+	if h := search_row_hash(row); h != nil {
+		return search_hash_payload(h, name, now)
+	}
+	return "", false
 }

@@ -2,12 +2,47 @@ package main
 
 import "retrieve"
 import "core:slice"
+import dt "doctable"
 import fi "ftindex"
 
 FT_Hybrid_Hit :: struct {
 	doc: Search_Row,
 	text_rank, vector_rank: int,
 	text_score, vector_score: f64,
+}
+
+ft_hybrid_collect_vector :: proc(c: ^Conn, view: ^Search_Query_View, req: ^FT_Hybrid_Request, opts: fi.Execute_Options) -> ([]Search_Row, bool) {
+	local_opts := opts
+	out := make([dynamic]Search_Row, context.temp_allocator)
+	for data in view.view.indexes {
+		found := make([dynamic]fi.Vector_Hit, context.temp_allocator)
+		vector := req.vector
+		if labels_on && !vector.range && fi.vector_has(data.definition.fields[vector.field].vector, .Exhaustive) {
+			vector.k = max(vector.k, fi.vector_count(data, vector.field))
+		}
+		err, problem := fi.vector_branch(data, &vector, &local_opts, &found)
+		if err == .None && search_deadline_reached(&view.state) {
+			err = .Timeout
+		}
+		if err != .None {
+			search_execution_error(c, err, problem)
+			return nil, false
+		}
+		metric := data.definition.fields[vector.field].vector.metric
+		for hit in found {
+			doc := dt.get(&data.docs, hit.doc)
+			append(&out, Search_Row{
+				key = doc.key, scope = view.state.scopes[data], id = hit.doc,
+				nearest = hit.distance, score = fi.vector_similarity(metric, hit.distance), sort = {true, hit.distance, ""},
+			})
+		}
+	}
+	sort := Search_Sort{kind = .Distance, scoped = labels_on}
+	search_rows_first(out[:], len(out) if req.vector.range else req.vector.k, &sort)
+	if !req.vector.range && len(out) > req.vector.k {
+		return out[:req.vector.k], true
+	}
+	return out[:], true
 }
 
 ft_hybrid_fuse :: proc(req: ^FT_Hybrid_Request, terms, vectors: []Search_Row) -> []FT_Hybrid_Hit {

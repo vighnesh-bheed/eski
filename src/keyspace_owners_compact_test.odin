@@ -219,6 +219,116 @@ keyspace_owners_short_tables_match_the_full_form_lane_by_lane :: proc(t: ^testin
 }
 
 @(test)
+keyspace_owners_compaction_copies_lanes_and_settles_bytes :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	saved := owner_compact
+	defer owner_compact = saved
+	owner_compact = true
+	e := compact_test_entry()
+	d := compact_test_part(t, e, 0)
+	od := &owner_dbs[0]
+	owner_touch(d)
+	for i in 0 ..< 5 {
+		compact_test_put(d, fmt.tprintf("n%d", i), "v")
+	}
+	owner_settle()
+	testing.expect_value(t, table_lanes(&d.t[0]), TABLE_MIN_CAP)
+	used := e.keyspace.used
+	tables := od.tables
+	total := owner_bytes_total
+	owner_touch(d)
+	for i in 2 ..< 5 {
+		db_remove_in(d, owner_test_bytes(fmt.tprintf("n%d", i)))
+	}
+	owner_settle()
+	short := GROUP_SLOTS + TABLE_SHORT_SHRINK * SLOT_BYTES
+	saved_bytes := table_heap_size(TABLE_MIN_CAP) - short
+	charged_drop := table_heap_size(TABLE_MIN_CAP) - (GROUP_SLOTS + 2 * SLOT_BYTES)
+	testing.expect_value(t, table_lanes(&d.t[0]), TABLE_SHORT_SHRINK)
+	testing.expect_value(t, d.t[0].size, short)
+	testing.expect_value(t, e.keyspace.used, used - charged_drop)
+	testing.expect_value(t, od.tables, tables - saved_bytes)
+	testing.expect_value(t, owner_bytes_total, total - charged_drop)
+	testing.expect_value(t, owner_used_live(e) - ow.table_entry_bytes(&owner_table, e), e.keyspace.used)
+	testing.expect(t, owner_test_found(d, "n0") && owner_test_found(d, "n1"))
+	testing.expect_value(t, d.t[0].growth, TABLE_SHORT_SHRINK - 2)
+	owner_touch(d)
+	db_remove_in(d, owner_test_bytes("n0"))
+	compact_test_put(d, "z", "v")
+	testing.expect_value(t, string(key_bytes(&d.t[0].slots[0].key, &d.slab)), "z")
+	compact_test_put(d, "y", "v")
+	compact_test_put(d, "x", "v")
+	testing.expect_value(t, table_lanes(&d.t[0]), TABLE_SHORT_SHRINK)
+	compact_test_put(d, "w", "v")
+	testing.expect_value(t, table_lanes(&d.t[0]), TABLE_MIN_CAP)
+	owner_settle()
+	owner_touch(d)
+	for name in ([]string{"n1", "z", "y", "x", "w"}) {
+		found, _ := db_remove_in(d, owner_test_bytes(name))
+		testing.expect(t, found)
+	}
+	owner_settle()
+	compact_test_drop_spaces(e)
+	testing.expect_value(t, e.keyspace.used, 0)
+	testing.expect_value(t, e.keyspace.structs, 0)
+	free(e, runtime.heap_allocator())
+}
+
+@(test)
+keyspace_owners_contexts_appear_with_the_first_object :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	saved := owner_compact
+	defer owner_compact = saved
+	owner_compact = true
+	e := compact_test_entry()
+	d := compact_test_part(t, e, 0)
+	owner_touch(d)
+	compact_test_put(d, "plain", "v")
+	testing.expect(t, d.hreg == nil)
+	before := e.keyspace.structs
+	h := ht.create()
+	h.acct = ht.memory_usage(h)
+	he, _ := db_upsert_in(d, owner_test_bytes("hash"))
+	entry_object_attach(he, h, .Hash, .Listpack, h.acct)
+	testing.expect(t, d.hreg != nil && d.sctx != nil && d.zctx != nil)
+	testing.expect(t, d.hreg.owner == rawptr(d) && d.sctx.owner == rawptr(d) && d.zctx.owner == rawptr(d))
+	testing.expect_value(t, e.keyspace.structs - before, size_of(Owner_Ctx))
+	first := d.hreg
+	h2 := ht.create()
+	h2.acct = ht.memory_usage(h2)
+	he2, _ := db_upsert_in(d, owner_test_bytes("hash2"))
+	entry_object_attach(he2, h2, .Hash, .Listpack, h2.acct)
+	testing.expect(t, d.hreg == first)
+	testing.expect_value(t, e.keyspace.structs - before, size_of(Owner_Ctx))
+	other := compact_test_part(t, e, 1)
+	owner_touch(other)
+	testing.expect(t, other.hreg == nil)
+	moving := e.keyspace.structs
+	testing.expect(t, db_move(d, other, owner_test_bytes("hash")))
+	testing.expect(t, other.hreg != nil && other.hreg != d.hreg)
+	testing.expect_value(t, e.keyspace.structs - moving, size_of(Owner_Ctx))
+	testing.expect(t, db_find_in(other, owner_test_bytes("hash")) != nil)
+	for name in ([]string{"plain", "hash2"}) {
+		found, _ := db_remove_in(d, owner_test_bytes(name))
+		testing.expect(t, found)
+	}
+	found, _ := db_remove_in(other, owner_test_bytes("hash"))
+	testing.expect(t, found)
+	owner_settle()
+	compact_test_drop_spaces(e)
+	testing.expect_value(t, e.keyspace.structs, 0)
+	testing.expect_value(t, e.keyspace.used, 0)
+	owner_compact = false
+	eager := compact_test_part(t, e, 0)
+	testing.expect(t, eager.hreg != nil && eager.sctx != nil && eager.zctx != nil)
+	owner_touch(eager)
+	owner_settle()
+	compact_test_drop_spaces(e)
+	testing.expect_value(t, e.keyspace.structs, 0)
+	free(e, runtime.heap_allocator())
+}
+
+@(test)
 keyspace_owners_table_walkers_stay_inside_short_tables :: proc(t: ^testing.T) {
 	context.allocator = runtime.heap_allocator()
 	saved := owner_compact
@@ -304,6 +414,59 @@ keyspace_owners_table_walkers_stay_inside_short_tables :: proc(t: ^testing.T) {
 }
 
 @(test)
+keyspace_owners_bytes_ignore_work_list_membership :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	saved := owner_compact
+	saved_now := srv.now_ms
+	defer {
+		owner_compact = saved
+		srv.now_ms = saved_now
+	}
+	srv.now_ms = 1_000_000
+	for compact in ([]bool{true, false}) {
+		owner_compact = compact
+		e := compact_test_entry()
+		base_mem := mem_used()
+		base_global := owner_global_bytes
+		d := compact_test_part(t, e, 0)
+		p := owner_part_of(d)
+		owner_touch(d)
+		compact_test_put(d, "k", "v")
+		compact_test_put(d, "timed", "v", 4_000_000_000_000)
+		owner_settle()
+		testing.expect(t, p.active[.Expire] != 0)
+		testing.expect(t, p.sample[.Expires] != 0)
+		owner_touch(d)
+		found, _ := db_remove_in(d, owner_test_bytes("timed"))
+		testing.expect(t, found)
+		owner_settle()
+		testing.expect(t, p.active[.Expire] != 0)
+		used := e.keyspace.used
+		live := owner_used_live(e)
+		owner_active_expire(now_ns() + 1_000_000_000)
+		testing.expect(t, p.active[.Expire] == 0)
+		testing.expect_value(t, e.keyspace.used, used)
+		testing.expect_value(t, owner_used_live(e), live)
+		owner_active_add(p, .Rehash)
+		owner_active_drop(p, .Rehash)
+		owner_sampler_remove(p, .Keys)
+		testing.expect_value(t, e.keyspace.used, used)
+		owner_sampler_note(p, .Keys)
+		testing.expect_value(t, e.keyspace.used, used)
+		testing.expect_value(t, mem_used() - base_mem, e.keyspace.used - key_table_charge(d) + owner_part_tables(d) + (owner_global_bytes - base_global))
+		owner_touch(d)
+		found, _ = db_remove_in(d, owner_test_bytes("k"))
+		testing.expect(t, found)
+		owner_settle()
+		testing.expect_value(t, mem_used() - base_mem, e.keyspace.used + (owner_global_bytes - base_global))
+		compact_test_drop_spaces(e)
+		testing.expect_value(t, e.keyspace.used, 0)
+		testing.expect_value(t, mem_used() - base_mem, owner_global_bytes - base_global)
+		free(e, runtime.heap_allocator())
+	}
+}
+
+@(test)
 keyspace_owners_cursor_records_are_charged_as_a_load_builds_them :: proc(t: ^testing.T) {
 	context.allocator = runtime.heap_allocator()
 	e := compact_test_entry()
@@ -333,4 +496,143 @@ keyspace_owners_cursor_records_are_charged_as_a_load_builds_them :: proc(t: ^tes
 	testing.expect_value(t, e.keyspace.used, 0)
 	testing.expect_value(t, owner_struct_bytes - owner_global_bytes, base_structs)
 	free(e, runtime.heap_allocator())
+}
+
+@(test)
+access_get_settled_owner_keeps_lru_lfu_and_expiry_exact :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	access_init()
+	e := compact_test_entry()
+	defer free(e, runtime.heap_allocator())
+	saved_access, saved_cur, saved_dbs := access, db_cur, label_dbs
+	saved_labels, saved_owners, saved_compact := labels_on, owners_on, owner_compact
+	saved_active, saved_writes := label_active, label_cmd_writes
+	saved_lfu, saved_touch, saved_child := access_counts_hits, store_no_touch, pst.child_pid
+	saved_now, saved_pause, saved_seconds := srv.now_ms, srv.pause_end_ms, access_seconds_now
+	saved_hits, saved_misses, saved_expired := srv.stat_hits, srv.stat_misses, srv.stat_expired
+	saved_hooks, saved_feed := key_hooks, aof.feed
+	saved_notify, saved_watch, saved_tracking := notify_active, watch_total, tracking_on
+	saved_server := label_server_stream
+	defer {
+		access, db_cur, label_dbs = saved_access, saved_cur, saved_dbs
+		labels_on, owners_on, owner_compact = saved_labels, saved_owners, saved_compact
+		label_active, label_cmd_writes = saved_active, saved_writes
+		access_counts_hits, store_no_touch, pst.child_pid = saved_lfu, saved_touch, saved_child
+		srv.now_ms, srv.pause_end_ms, access_seconds_now = saved_now, saved_pause, saved_seconds
+		srv.stat_hits, srv.stat_misses, srv.stat_expired = saved_hits, saved_misses, saved_expired
+		key_hooks, aof.feed = saved_hooks, saved_feed
+		notify_active, watch_total, tracking_on = saved_notify, saved_watch, saved_tracking
+		label_server_stream = saved_server
+	}
+	local: [1]Label_Db
+	sentinel: Db
+	db_part_init(&sentinel, 0)
+	sentinel.role = LABEL_ROLE_SENTINEL
+	local[0].sentinel = &sentinel
+	label_dbs = local[:]
+	labels_on, owners_on, owner_compact = true, true, true
+	label_active, key_hooks, aof.feed = false, false, false
+	notify_active = {}
+	watch_total, tracking_on = 0, false
+	access_counts_hits, store_no_touch, pst.child_pid = false, false, 0
+	access = Access{id = lb.BOTTOM_ID, owner = e.number, owner_entry = e}
+	server_rng := rng_state
+	c := Conn{db = &dbs[0]}
+	key := owner_test_bytes("read")
+	argv := [][]u8{owner_test_bytes("get"), key}
+	get := lookup_command(argv[0])
+	d := compact_test_part(t, e, 0)
+	testing.expect(t, !label_enter_get(&c))
+	owner_touch(d)
+	compact_test_put(d, "read", "v")
+	testing.expect(t, !label_enter_get(&c))
+	owner_settle()
+	p := owner_part_of(d)
+	used, keys, sample := e.keyspace.used, e.keyspace.keys, p.sample
+	sample_index := p.sample[.Keys]
+	p.sample[.Keys] = 0
+	testing.expect(t, !label_enter_get(&c))
+	p.sample[.Keys] = sample_index
+	bucket := p.bucket[.Keys]
+	p.bucket[.Keys] = bucket + 1
+	testing.expect(t, !label_enter_get(&c))
+	p.bucket[.Keys] = bucket
+	watch_total = 1
+	key_hooks_update()
+	testing.expect(t, key_hooks)
+	testing.expect(t, label_enter_get(&c) && db_cur == d && label_active && !label_cmd_writes)
+	keyspace_label_leave()
+	watch_total, tracking_on = 0, true
+	key_hooks_update()
+	testing.expect(t, key_hooks)
+	testing.expect(t, label_enter_get(&c) && db_cur == d)
+	keyspace_label_leave()
+	tracking_on = false
+	notify_active = {.Keyspace, .Key_Miss}
+	key_hooks_update()
+	testing.expect(t, key_hooks)
+	testing.expect(t, !label_enter_get(&c))
+	notify_active = {}
+	key_hooks_update()
+	testing.expect(t, !key_hooks)
+	aof.feed = true
+	testing.expect(t, !label_enter_get(&c))
+	aof.feed = false
+	c.txf += {.Multi}
+	testing.expect(t, !label_enter_get(&c))
+	c.txf -= {.Multi}
+	label_active = true
+	testing.expect(t, !label_enter_get(&c))
+	label_active = false
+	access_seconds_now = 725
+	testing.expect_value(t, keyspace_label_enter(&c, get, argv), "")
+	testing.expect(t, db_cur == d && label_active && !label_cmd_writes && owner_stream_cur == nil && len(owner_touched) == 0)
+	got := db_find_read(key)
+	testing.expect(t, got != nil && string(got.val) == "v" && entry_note(got) == seconds_note(725))
+	keyspace_label_leave()
+	testing.expect(t, rng_state == server_rng && e.keyspace.used == used && e.keyspace.keys == keys && p.sample == sample)
+	access_counts_hits = true
+	testing.expect(t, !label_enter_get(&c))
+	c.flags += {.No_Touch}
+	testing.expect(t, label_enter_get(&c))
+	store_no_touch = true
+	got = db_find_read(key)
+	testing.expect(t, got != nil && entry_note(got) == seconds_note(725))
+	keyspace_label_leave()
+	c.flags -= {.No_Touch}
+	store_no_touch = false
+	pst.child_pid = 1
+	testing.expect(t, !label_enter_get(&c))
+	pst.child_pid = 0
+	entry_restore_tally(got, TALLY_START)
+	testing.expect_value(t, keyspace_label_enter(&c, get, argv), "")
+	testing.expect(t, owner_stream_cur != nil && len(owner_touched) == 1)
+	seed := rng_state
+	got = db_find_read(key)
+	testing.expect(t, got != nil && entry_tally(got) == TALLY_START + 1 && rng_state != seed)
+	drawn := rng_state
+	keyspace_label_leave()
+	testing.expect(t, rng_state == server_rng && owner_stream_peek(e, lb.BOTTOM_ID).main == drawn)
+	access_counts_hits = false
+	srv.now_ms, srv.pause_end_ms = 2000, 0
+	owner_touch(d)
+	entry_set_expire(got, 1000)
+	owner_settle()
+	expires := owner_expires_total
+	testing.expect(t, !label_enter_get(&c))
+	testing.expect_value(t, keyspace_label_enter(&c, get, argv), "")
+	testing.expect(t, owner_stream_cur != nil && len(owner_touched) == 1)
+	testing.expect(t, db_find_read(key) == nil)
+	keyspace_label_leave()
+	testing.expect(t, e.keyspace.keys == 0 && e.keyspace.parts == 0 && owner_expires_total == expires - 1)
+	testing.expect(t, srv.stat_hits == saved_hits + 3 && srv.stat_misses == saved_misses + 1 && srv.stat_expired == saved_expired + 1)
+	testing.expect(t, label_enter_get(&c) && db_cur == &sentinel && db_cur.owner == e.number)
+	testing.expect(t, db_find_read(key) == nil)
+	keyspace_label_leave()
+	owners_on = false
+	testing.expect(t, label_enter_get(&c) && db_cur == &sentinel && db_cur.owner == ow.SHARED)
+	testing.expect(t, db_find_read(key) == nil)
+	keyspace_label_leave()
+	owner_streams_drop(e)
+	compact_test_drop_spaces(e)
 }

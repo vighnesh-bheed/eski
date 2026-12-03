@@ -396,3 +396,11 @@ cmd_owners :: proc(c: ^Conn, argv: [][]u8) {
 		owners_quota(c, argv)
 	}
 }
+
+@(private = "file")
+owner_commands := [?]Command{{"owners", cmd_owners, -2}}
+
+@(init)
+register_owner_commands :: proc "contextless" () {
+	register_commands(owner_commands[:])
+}

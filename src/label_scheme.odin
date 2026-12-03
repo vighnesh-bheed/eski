@@ -336,6 +336,33 @@ label_trusts_rewrite :: proc(rs: ^Rewrite_State, cf: ^Config) {
 	label_rewrite_kind(.Trust, rs, cf)
 }
 
+@(private = "file")
+label_keys_held :: proc() -> bool {
+	keyspace_fence()
+	if len(search_registry) > 0 {
+		return true
+	}
+	if owners_on && keyspace_owners_totals().holding > 0 {
+		return true
+	}
+	if label_dbs == nil {
+		for &d in dbs {
+			if db_size_of(&d) > 0 {
+				return true
+			}
+		}
+		return false
+	}
+	for &ld in label_dbs {
+		for p in ld.by_id {
+			if p != nil && db_size_of(p) > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 label_persistence_refusal :: proc(enabling: bool) -> string {
 	if enabling && label_scheme_runtime && labels_on && !aof.preamble {
 		return LABEL_AOF_BASE

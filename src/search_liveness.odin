@@ -162,6 +162,33 @@ search_hook_context :: proc "contextless" () -> runtime.Context {
 	return c
 }
 
+search_deadline_written :: proc "contextless" (db: ^Db, key: []u8, on_json: bool, at: i64) {
+	if labels_on {
+		return
+	}
+	scopes, known := search_registry[ow.SHARED]
+	if !known {
+		return
+	}
+	name := string(key)
+	for _, entry in scopes {
+		for _, index in entry.indexes {
+			if index.spec.on_json != on_json || !search_prefix_matches(index, name) {
+				continue
+			}
+			context = search_hook_context()
+			part := index.partitions[ow.SHARED_BOTTOM]
+			if part == nil {
+				continue
+			}
+			search_live_note(.Sought)
+			if id, found := dt.lookup(&part.data.docs, name); found {
+				search_due_push(part, db, id, at)
+			}
+		}
+	}
+}
+
 @(private = "file")
 search_keys_lapsed :: proc(part: ^Search_Partition, db: ^Db, now: u64) -> bool {
 	if db.expires == 0 {

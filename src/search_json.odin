@@ -2,6 +2,7 @@ package main
 
 import "base:runtime"
 import "core:mem"
+import "core:strings"
 import fi "ftindex"
 import "jsondoc"
 import "vmath"
@@ -180,4 +181,99 @@ search_json_scalar :: proc(value: ^jsondoc.Value, allocator := context.temp_allo
 		out, err := jsondoc.serialize(value, allocator = allocator)
 		return out, err == ""
 	}
+}
+
+search_json_text :: proc(value: ^jsondoc.Value) -> (string, bool) {
+	return jsondoc.value_data(value).(string)
+}
+
+search_json_path_requested :: proc(identifier: string) -> bool {
+	return strings.has_prefix(identifier, "$")
+}
+
+search_json_projection :: proc(object: ^Json_Object, source: string, dialect: int, expand: bool) -> (FT_Value, bool) {
+	if object == nil {
+		return nil, false
+	}
+	allocator := context.temp_allocator
+	view: Json_Record_View = ---
+	matches := search_json_matches(json_read_root(object, &view), source, allocator)
+	if len(matches) == 0 {
+		return nil, false
+	}
+	if expand {
+		values := make([]FT_Value, len(matches), allocator)
+		for match, i in matches {
+			values[i] = search_json_expand(match.value, allocator)
+		}
+		return values, true
+	}
+	if dialect >= 3 {
+		text, ok := jsondoc.serialize_path_matches(matches, allocator)
+		return text, ok
+	}
+	value := matches[0].value
+	if _, explicit_null := jsondoc.value_data(value).(jsondoc.Null); explicit_null {
+		return nil, true
+	}
+	if number, numeric := jsondoc.number(value); numeric {
+		return number, true
+	}
+	text, ok := search_json_scalar(value, allocator)
+	return text, ok
+}
+
+search_json_expand :: proc(value: ^jsondoc.Value, allocator: mem.Allocator) -> FT_Value {
+	switch data in jsondoc.value_data(value) {
+	case jsondoc.Null:
+		return nil
+	case bool:
+		return i64(data)
+	case i64:
+		return data
+	case u64:
+		return FT_Json_Double(data)
+	case f64:
+		return FT_Json_Double(data)
+	case string:
+		return data
+	case ^jsondoc.Packed:
+		items := make([]FT_Value, int(data.count), allocator)
+		slots := make([]jsondoc.Value, int(data.count), allocator)
+		for &item, i in items {
+			item = search_json_expand(jsondoc.packed_item(value, i, &slots[i]), allocator)
+		}
+		return items
+	case ^jsondoc.Array:
+		items := make([]FT_Value, len(data.items), allocator)
+		for child, i in data.items {
+			items[i] = search_json_expand(child, allocator)
+		}
+		return items
+	case ^jsondoc.Object:
+		fields := make([]FT_Cell, len(data.members), allocator)
+		for member, i in data.members {
+			fields[i] = {jsondoc.member_name(member), search_json_expand(member.value, allocator)}
+		}
+		return FT_Object(fields)
+	}
+	return nil
+}
+
+search_json_sort_value :: proc(object: ^Json_Object, path: string, numeric: bool) -> (FT_Value, bool) {
+	if object == nil {
+		return nil, false
+	}
+	view: Json_Record_View = ---
+	value := jsondoc.first_item(search_json_first(json_read_root(object, &view), path), context.temp_allocator)
+	if value != nil {
+		if numeric {
+			if number, ok := jsondoc.number(value); ok {
+				return number, true
+			}
+		} else if text, ok := jsondoc.value_data(value).(string); ok {
+			return text, true
+		}
+	}
+	return nil, false
 }

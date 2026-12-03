@@ -2,6 +2,7 @@ package main
 
 import "base:runtime"
 import "core:fmt"
+import "core:log"
 import "core:math"
 import "core:slice"
 import "core:strconv"
@@ -9,6 +10,7 @@ import "core:strings"
 import "core:testing"
 import fi "ftindex"
 import ht "hashtype"
+import tx "text"
 
 ORDER_TEST_SEED :: 20261124
 
@@ -82,6 +84,59 @@ order_cursor_id :: proc(reply: string) -> (string, i64) {
 	}
 	id, _ := strconv.parse_i64(strings.trim_right(reply[at+1:], "\r\n"))
 	return reply[:at], id
+}
+
+@(private = "file")
+order_setup :: proc(t: ^testing.T, c: ^Conn, n: int) {
+	if len(dbs) == 0 {
+		db_init()
+	}
+	db_cur = &dbs[0]
+	db_flush_all()
+	c^ = Conn{fd = -1, db = db_cur, resp = 2, wcap = 1 << 20}
+	c.wbuf = cast([^]u8)runtime.heap_alloc(c.wcap)
+	testing.expect_value(t, set_test_call(c, cmd_ft_create, []string{"FT.CREATE", "ord", "PREFIX", "1", "o:", "PAYLOAD_FIELD", "p", "SCHEMA", "t", "TEXT", "g", "TAG", "n", "NUMERIC", "s", "TEXT", "NOSTEM", "k", "NUMERIC", "first", "NUMERIC"}), "+OK\r\n")
+	testing.expect_value(t, set_test_call(c, cmd_ft_create, []string{"FT.CREATE", "jord", "ON", "JSON", "PREFIX", "1", "j:", "SCHEMA", "$.t", "AS", "t", "TEXT", "$.g", "AS", "g", "TAG", "$.n", "AS", "n", "NUMERIC", "$.s", "AS", "s", "TEXT", "NOSTEM", "$.m.k", "AS", "k", "NUMERIC", "$.a[0]", "AS", "first", "NUMERIC"}), "+OK\r\n")
+	r := Order_Random{ORDER_TEST_SEED}
+	texts := [?]string{"alpha", "alpha alpha beta", "beta gamma", "alpha gamma gamma", "delta", "alpha beta gamma delta"}
+	words := [?]string{"pear", "apple", "fig", "Apple", "plum", "kiwi", "fig tree"}
+	for i in 0 ..< n {
+		key := fmt.tprintf("o:%d", i)
+		words_text := texts[order_next(&r, len(texts))]
+		group := fmt.tprintf("t%d", i % 7)
+		number := fmt.tprintf("%d", order_next(&r, 40))
+		word := words[order_next(&r, len(words))]
+		shape := order_next(&r, 20)
+		deep := fmt.tprintf("%d", order_next(&r, 9))
+		head := fmt.tprintf("%d", order_next(&r, 5))
+		if shape == 0 {
+			set_test_call(c, cmd_hset, []string{"HSET", key, "t", words_text, "g", group, "s", word, "p", key, "first", head})
+		} else if shape == 1 {
+			set_test_call(c, cmd_hset, []string{"HSET", key, "t", words_text, "g", group, "n", number, "p", key, "k", deep, "first", head})
+		} else {
+			set_test_call(c, cmd_hset, []string{"HSET", key, "t", words_text, "g", group, "n", number, "s", word, "p", key, "k", deep, "first", head})
+		}
+		document := fmt.tprintf("{{\"t\":\"%s\",\"g\":\"%s\",\"n\":%s,\"s\":\"%s\",\"m\":{{\"k\":%s}},\"a\":[%s,7]}}", words_text, group, number, word, deep, head)
+		if shape == 0 {
+			document = fmt.tprintf("{{\"t\":\"%s\",\"g\":\"%s\",\"s\":\"%s\",\"m\":7,\"a\":[%s]}}", words_text, group, word, head)
+		}
+		reply := set_test_call(c, cmd_json, []string{"JSON.SET", fmt.tprintf("j:%d", i), "$", document})
+		if reply != "+OK\r\n" {
+			testing.expectf(t, false, "JSON.SET answered %q", reply)
+		}
+	}
+}
+
+@(private = "file")
+order_cleanup :: proc(c: ^Conn) {
+	set_test_call(c, cmd_ft_dropindex, []string{"FT.DROPINDEX", "ord"})
+	set_test_call(c, cmd_ft_dropindex, []string{"FT.DROPINDEX", "jord"})
+	ft_cursor_shutdown()
+	db_flush_all()
+	stats_reset()
+	runtime.heap_free(c.wbuf)
+	search_work = {}
+	search_work_whole = false
 }
 
 @(test)
@@ -301,6 +356,126 @@ search_deadline_is_sampled_and_never_lost :: proc(t: ^testing.T) {
 @(private = "file")
 order_reference_tokens: int
 
+@(private = "file")
+order_snippet_reference :: proc(index: ^Search_Index, snippet: ^Search_Snippet, row: ^Search_Row, source, name, value: string) -> string {
+	variant := snippet.highlight.on || snippet.summary.on
+	if !variant || value == "" {
+		return value
+	}
+	highlight := search_snippet_select(&snippet.highlight, source, name)
+	summary := search_snippet_select(&snippet.summary, source, name)
+	if !highlight && !summary {
+		return value
+	}
+	field: ^fi.Field
+	for &item in index.spec.definition.fields {
+		if item.kind == .Text && item.name == name && item.source == source {
+			field = &item
+			break
+		}
+	}
+	if field == nil {
+		return value
+	}
+	a := context.temp_allocator
+	tok: tx.Doc_Tokenizer
+	tx.doc_tokenizer_init(&tok, a)
+	tx.doc_tokenizer_reset(&tok, transmute([]u8)value)
+	folded := make([dynamic]u8, a)
+	words := make([dynamic]Search_Span, a)
+	matches := make([dynamic]int, a)
+	token: tx.Token
+	stemmers: tx.Stemmers
+	fi.install_stemmers(&stemmers)
+	stemmer := stemmers[index.spec.definition.language]
+	stem_buf := make([dynamic]u8, a)
+	for tx.doc_tokenizer_next(&tok, &token) {
+		order_reference_tokens += 1
+		append(&words, Search_Span{token.start, token.end})
+		clear(&folded)
+		tx.fold(token.text, token.tail, &folded)
+		hit := false
+		for match in row.matches {
+			if match == string(folded[:]) {
+				hit = true
+				break
+			}
+			if !field.no_stem && stemmer != nil && len(match) > 0 && match[0] == tx.STEM_PREFIX {
+				resize(&stem_buf, 2 * len(folded) + 16)
+				stem, ok := stemmer(folded[:], stem_buf[:])
+				if ok && string(stem) == match[1:] {
+					hit = true
+					break
+				}
+			}
+		}
+		if hit {
+			append(&matches, len(words) - 1)
+		}
+	}
+	tags := snippet.highlight.tags.? or_else [2]string{"<b>", "</b>"}
+	if !highlight {
+		tags = {}
+	}
+	out := strings.builder_make(a)
+	if !summary {
+		search_snippet_append(&out, value, words[:], matches[:], {0, len(value)}, tags)
+		return strings.to_string(out)
+	}
+	fragments := snippet.summary.fragments.? or_else 3
+	separator := snippet.summary.separator.? or_else "... "
+	length := min(10, snippet.summary.length.? or_else 20)
+	if len(matches) == 0 {
+		if len(words) != 0 && fragments > 0 {
+			n := min(len(words), max(1, snippet.summary.length.? or_else 20))
+			strings.write_string(&out, value[:words[n-1].end])
+			strings.write_string(&out, separator)
+		}
+		return strings.to_string(out)
+	}
+	for at, emitted := 0, 0; at < len(matches) && emitted < fragments; emitted += 1 {
+		next := at + 1
+		for next < len(matches) && words[matches[next]].start - words[matches[next-1]].end <= 45 {
+			next += 1
+		}
+		first, last := matches[at], matches[next-1]
+		span := Search_Span{words[first].start, words[last].end}
+		for i := first - 1; i >= 0 && words[first].start - words[i].start <= length; i -= 1 {
+			span.start = words[i].start
+		}
+		for i := last + 1; i < len(words) && words[i].end - words[last].end < length; i += 1 {
+			span.end = words[i].end
+		}
+		search_snippet_append(&out, value, words[:], matches[at:next], span, tags)
+		strings.write_string(&out, separator)
+		at = next
+	}
+	return strings.to_string(out)
+}
+
+@(private = "file")
+order_numbers_setup :: proc(t: ^testing.T, c: ^Conn, n: int) {
+	order_setup(t, c, n)
+	testing.expect_value(t, set_test_call(c, cmd_ft_create, []string{"FT.CREATE", "ords", "PREFIX", "1", "o:", "SCHEMA", "g", "TAG", "SORTABLE", "n", "NUMERIC", "SORTABLE", "k", "NUMERIC", "SORTABLE", "s", "TEXT", "SORTABLE", "first", "AS", "head", "NUMERIC"}), "+OK\r\n")
+	edits := [?]string{"-0", "0", "0.0", "-0.0", "1e2", "0x10", "inf", "-inf", "007", "3.50", "-7", "12345678901234567890", "1e-3", "+4", ".5"}
+	for value, i in edits {
+		set_test_call(c, cmd_hset, []string{"HSET", fmt.tprintf("o:%d", 10 + i * 3), "n", value})
+		set_test_call(c, cmd_hset, []string{"HSET", fmt.tprintf("o:%d", 11 + i * 3), "k", value, "g", "T Mixed"})
+	}
+	for i in 0 ..< n / 30 {
+		set_test_call(c, cmd_del, []string{"DEL", fmt.tprintf("o:%d", 100 + i * 7)})
+		set_test_call(c, cmd_hdel, []string{"HDEL", fmt.tprintf("o:%d", 101 + i * 7), "n"})
+		set_test_call(c, cmd_hset, []string{"HSET", fmt.tprintf("o:%d", 102 + i * 7), "n", fmt.tprintf("%d", i - 3)})
+		set_test_call(c, cmd_hset, []string{"HSET", fmt.tprintf("o:new%d", i), "n", fmt.tprintf("%d.25", i), "g", "fresh", "first", "2"})
+	}
+}
+
+@(private = "file")
+order_numbers_cleanup :: proc(c: ^Conn) {
+	set_test_call(c, cmd_ft_dropindex, []string{"FT.DROPINDEX", "ords"})
+	order_cleanup(c)
+}
+
 @(test)
 search_pipeline_full_sort_uses_keys :: proc(t: ^testing.T) {
 	context.allocator = runtime.heap_allocator()
@@ -391,6 +566,115 @@ search_pipeline_full_sort_uses_keys :: proc(t: ^testing.T) {
 	testing.expect(t, keyed > 150)
 }
 
+@(test)
+search_snippets_equal_the_whole_scan :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	defer free_all(context.temp_allocator)
+	c: Conn
+	order_setup(t, &c, 4)
+	defer order_cleanup(&c)
+	index := search_find("ord", search_scope())
+	if index == nil {
+		testing.expect(t, false, "the index is missing")
+		return
+	}
+	a := context.temp_allocator
+	r := Order_Random{ORDER_TEST_SEED + 3}
+	vocabulary := [?]string{"alpha", "Alpha", "running", "runs", "beta", "gamma", "delta", "a", "fig-tree", "\u00fcber", "x", "the", "connected", "connection", "CONNECTING", "ran"}
+	fillers := [?]string{" ", " ", " ", "  ", ", ", " - ", "\t", ". ", "... ", "                                                  ", " (a very long aside that holds no word of note at all, none) "}
+	stemmers: tx.Stemmers
+	fi.install_stemmers(&stemmers)
+	stemmer := stemmers[index.spec.definition.language]
+	testing.expect(t, stemmer != nil)
+	separators := [?]string{"... ", "|", ""}
+	visited, scanned := 0, 0
+	shared: Search_Snippet
+	for round in 0 ..< 4000 {
+		text := strings.builder_make(a)
+		words := order_next(&r, 70)
+		if order_next(&r, 6) == 0 {
+			words = order_next(&r, 600)
+		}
+		for _ in 0 ..< words {
+			strings.write_string(&text, vocabulary[order_next(&r, len(vocabulary))])
+			strings.write_string(&text, fillers[order_next(&r, len(fillers))])
+		}
+		value := strings.to_string(text)
+		terms := make([dynamic]string, a)
+		for _ in 0 ..< order_next(&r, 5) {
+			word := vocabulary[order_next(&r, len(vocabulary))]
+			folded := make([dynamic]u8, a)
+			tx.fold(transmute([]u8)word, nil, &folded)
+			if order_next(&r, 2) == 0 {
+				append(&terms, string(folded[:]))
+			} else {
+				buffer := make([]u8, 2 * len(folded) + 16, a)
+				if stem, ok := stemmer(folded[:], buffer); ok {
+					append(&terms, fmt.tprintf("+%s", string(stem)))
+				}
+			}
+		}
+		row := Search_Row{matches = terms[:]}
+		snippet := Search_Snippet{work = shared.work}
+		mode := order_next(&r, 3)
+		snippet.highlight.on = mode != 0
+		snippet.summary.on = mode != 1
+		if order_next(&r, 3) == 0 {
+			snippet.highlight.tags = [2]string{"[", "]"}
+		}
+		if order_next(&r, 2) == 0 {
+			snippet.summary.fragments = order_next(&r, 5)
+		}
+		if order_next(&r, 2) == 0 {
+			snippet.summary.length = order_next(&r, 26)
+		}
+		if order_next(&r, 3) == 0 {
+			snippet.summary.separator = separators[order_next(&r, len(separators))]
+		}
+		field := "t" if order_next(&r, 3) != 0 else "s"
+		if order_next(&r, 5) == 0 {
+			names := make([][]u8, 1, a)
+			names[0] = transmute([]u8)(field if order_next(&r, 2) == 0 else "other")
+			if order_next(&r, 2) == 0 {
+				snippet.highlight.fields = names
+			} else {
+				snippet.summary.fields = names
+			}
+		}
+		reference := snippet
+		reference.work = nil
+		order_reference_tokens = 0
+		search_work = {}
+		want := order_snippet_reference(index, &reference, &row, field, field, value)
+		got := search_snippet_value(index, &snippet, &row, field, field, value)
+		shared.work = snippet.work
+		visited += search_work[.Tokens]
+		scanned += order_reference_tokens
+		if got != want || search_work[.Tokens] > order_reference_tokens {
+			testing.expectf(t, false, "seed %d round %d: field %s terms %v options %v\nvalue %q\nwant %q\ngot  %q", ORDER_TEST_SEED + 3, round, field, terms[:], snippet, value, want, got)
+			return
+		}
+	}
+	log.infof("snippet-work tokens visited %d of %d scanned by the whole scan", visited, scanned)
+	testing.expect(t, visited < scanned)
+	long := strings.builder_make(a)
+	strings.write_string(&long, "x x alpha x x")
+	for _ in 0 ..< 5000 {
+		strings.write_string(&long, " the beta gamma delta")
+	}
+	row := Search_Row{matches = []string{"alpha"}}
+	snippet := Search_Snippet{summary = {on = true, fragments = 1}}
+	reference := snippet
+	order_reference_tokens = 0
+	search_work = {}
+	want := order_snippet_reference(index, &reference, &row, "t", "t", strings.to_string(long))
+	got := search_snippet_value(index, &snippet, &row, "t", "t", strings.to_string(long))
+	testing.expect_value(t, got, want)
+	testing.expect_value(t, order_reference_tokens, 20005)
+	testing.expect(t, search_work[.Tokens] <= 20)
+	search_work = {}
+}
+
 @(private = "file")
 order_number_agrees :: proc(t: ^testing.T, text: string) -> bool {
 	want, want_ok := fi.number_parse(text)
@@ -440,6 +724,35 @@ search_plain_numbers_parse_as_before :: proc(t: ^testing.T) {
 			testing.expectf(t, false, "seed %d: the integer %d reads as %v %v, the whole parser gives %v %v", ORDER_TEST_SEED + 7, v, got, got_ok, want, want_ok)
 			return
 		}
+	}
+}
+
+@(private = "file")
+order_store_setup :: proc(t: ^testing.T, c: ^Conn, n: int) {
+	order_setup(t, c, n)
+	testing.expect_value(t, set_test_call(c, cmd_ft_create, []string{"FT.CREATE", "st", "PREFIX", "1", "o:", "SCHEMA", "g", "TAG", "SORTABLE", "g", "AS", "gu", "TAG", "SORTABLE", "UNF", "s", "TEXT", "SORTABLE", "s", "AS", "su", "TEXT", "SORTABLE", "UNF",
+		"n", "NUMERIC", "SORTABLE", "k", "AS", "kn", "NUMERIC", "SORTABLE", "NOINDEX", "t", "AS", "tn", "TEXT", "SORTABLE", "NOINDEX", "first", "NUMERIC"}), "+OK\r\n")
+	groups := [?]string{"Red", "RED", "red", "", " red", "red,", "red,blue", "Straße", "ÉCOLE", "école", "007", "7"}
+	numbers := [?]string{"-0", "0", "0.0", "1e2", "0x10", "inf", "-inf", "007", "3.50", "-7", "12345678901234567890", "1e-3", "+4", ".5"}
+	odd := [?]string{"abc", "", "12", "1e", "0x1p3"}
+	for value, i in groups {
+		set_test_call(c, cmd_hset, []string{"HSET", fmt.tprintf("o:%d", 5 + i * 4), "g", value, "s", value})
+		set_test_call(c, cmd_hset, []string{"HSET", fmt.tprintf("o:%d", 6 + i * 4), "g", value})
+	}
+	for value, i in numbers {
+		set_test_call(c, cmd_hset, []string{"HSET", fmt.tprintf("o:%d", 60 + i * 3), "n", value})
+	}
+	for value, i in odd {
+		set_test_call(c, cmd_hset, []string{"HSET", fmt.tprintf("o:%d", 110 + i * 3), "k", value})
+		set_test_call(c, cmd_hset, []string{"HSET", fmt.tprintf("o:%d", 111 + i * 3), "s", "12345"})
+	}
+	for i in 0 ..< n / 25 {
+		set_test_call(c, cmd_del, []string{"DEL", fmt.tprintf("o:%d", 130 + i * 9)})
+		set_test_call(c, cmd_hdel, []string{"HDEL", fmt.tprintf("o:%d", 131 + i * 9), "g"})
+		set_test_call(c, cmd_hdel, []string{"HDEL", fmt.tprintf("o:%d", 132 + i * 9), "n", "s"})
+		set_test_call(c, cmd_hset, []string{"HSET", fmt.tprintf("o:%d", 133 + i * 9), "g", fmt.tprintf("T%d", i % 5), "n", fmt.tprintf("%d.5", i)})
+		set_test_call(c, cmd_hincrby, []string{"HINCRBY", fmt.tprintf("o:%d", 134 + i * 9), "n", "3"})
+		set_test_call(c, cmd_hset, []string{"HSET", fmt.tprintf("o:fresh%d", i), "g", "fresh", "s", "Fresh Words", "n", fmt.tprintf("%d", i)})
 	}
 }
 

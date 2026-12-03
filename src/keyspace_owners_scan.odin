@@ -274,6 +274,36 @@ owner_dbsize :: proc(dbi: int) -> int {
 	return n + owner_dup_keys(dbi, sp)
 }
 
+owner_keyspace_line :: proc(dbi: int) -> (keys, expires: int, avg_ttl: i64, subexpiry: int) {
+	keys, expires, avg_ttl, subexpiry = label_keyspace_line_shared(dbi)
+	sp := owner_reader_space(dbi)
+	if sp == nil {
+		return
+	}
+	weighted := i128(avg_ttl) * i128(max(expires, 0))
+	timed := 0
+	for p in owner_visible_own(sp) {
+		subexpiry += hash_subexpiry(p)
+		weighted += i128(p.avg_ttl) * i128(p.expires)
+		timed += p.expires
+	}
+	for p in label_visible_order(dbi) {
+		timed += p.expires
+	}
+	_, oe := owner_own_counts(sp)
+	keys += owner_dup_keys(dbi, sp)
+	fix := 0
+	if timed > 0 {
+		_, fix = owner_cross(dbi, sp, true)
+	}
+	expires += oe - fix
+	avg_ttl = 0
+	if expires > 0 {
+		avg_ttl = i64(weighted / i128(max(expires, 1)))
+	}
+	return
+}
+
 owner_keys :: proc(dbi: int, pat: []u8, all: bool) #no_bounds_check {
 	clear(&key_scratch)
 	now := srv.now_ms
