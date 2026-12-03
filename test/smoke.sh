@@ -4595,7 +4595,15 @@ def check(ok, msg):
 
 def run(proto):
     j, r = Conn(ESKI, proto), Conn(REF, proto)
-    jl = names_of(j.cmd("COMMAND", "LIST"))
+    module = set(names_of(j.cmd("COMMAND", "LIST", "FILTERBY", "MODULE", "vectorset")))
+    check(len(module) == 13, "resp%d COMMAND LIST FILTERBY MODULE vectorset lists %d commands" % (proto, len(module)))
+    search = set(names_of(j.cmd("COMMAND", "LIST", "FILTERBY", "MODULE", "search")))
+    json_commands = set(names_of(j.cmd("COMMAND", "LIST", "FILTERBY", "MODULE", "ReJSON")))
+    module |= search | json_commands
+    own = set(n for n in names_of(j.cmd("COMMAND", "LIST")) if n.split("|")[0] in ("label", "context", "owners"))
+    extra = len([n for n in module | own if "|" not in n])
+    module = module | own
+    jl = [n for n in names_of(j.cmd("COMMAND", "LIST")) if n not in module]
     rl = names_of(r.cmd("COMMAND", "LIST"))
     check(jl, "resp%d COMMAND LIST is empty" % proto)
     if not jl:
@@ -4608,7 +4616,7 @@ def run(proto):
         subs_r = sorted(x for x in rl if x.startswith(n + "|"))
         check(subs_j == subs_r, "resp%d subcommands of %s: eski %s redis %s" % (proto, n, subs_j, subs_r))
     count = j.cmd("COMMAND", "COUNT")
-    check(count == (":", str(len(top)).encode()), "resp%d COMMAND COUNT %r for %d commands" % (proto, count, len(top)))
+    check(count == (":", str(len(top) + extra).encode()), "resp%d COMMAND COUNT %r for %d commands" % (proto, count, len(top) + extra))
     for n in jl:
         a, b = j.cmd("COMMAND", "INFO", n), r.cmd("COMMAND", "INFO", n)
         check(ser(canon_info(a[1][0])) == ser(canon_info(b[1][0])), "resp%d COMMAND INFO %s differs" % (proto, n))
@@ -4616,13 +4624,13 @@ def run(proto):
         check(ser(canon_reply(a)) == ser(canon_reply(b)), "resp%d COMMAND DOCS %s differs" % (proto, n))
     for args in (["COMMAND"], ["COMMAND", "INFO"]):
         a, b = j.cmd(*args), r.cmd(*args)
-        ra = dict((x[1][0][1].decode(), ser(canon_info(x))) for x in a[1])
+        ra = dict((x[1][0][1].decode(), ser(canon_info(x))) for x in a[1] if x[1][0][1].decode() not in module)
         rb = dict((x[1][0][1].decode(), ser(canon_info(x))) for x in b[1])
-        check(len(a[1]) == len(top) and sorted(ra) == sorted(top), "resp%d %s lists other commands" % (proto, " ".join(args)))
+        check(len(a[1]) == len(top) + extra and sorted(ra) == sorted(top), "resp%d %s lists other commands" % (proto, " ".join(args)))
         bad = [n for n in ra if ra[n] != rb.get(n)]
         check(not bad, "resp%d %s entries differ: %s" % (proto, " ".join(args), bad[:10]))
     a, b = j.cmd("COMMAND", "DOCS"), r.cmd("COMMAND", "DOCS")
-    da = dict((x[1].decode(), ser(canon_docs(y, x[1]))) for x, y in pairs_of(a))
+    da = dict((x[1].decode(), ser(canon_docs(y, x[1]))) for x, y in pairs_of(a) if x[1].decode() not in module)
     db = dict((x[1].decode(), ser(canon_docs(y, x[1]))) for x, y in pairs_of(b))
     check(sorted(da) == sorted(top), "resp%d COMMAND DOCS lists other commands" % proto)
     bad = [n for n in da if da[n] != db.get(n)]
@@ -4632,9 +4640,20 @@ def run(proto):
     check(ser(("*", [canon_info(x) for x in a[1]])) == ser(("*", [canon_info(x) for x in b[1]])), "resp%d COMMAND INFO of several names differs" % proto)
     a, b = j.cmd("COMMAND", "DOCS", *mixed), r.cmd("COMMAND", "DOCS", *mixed)
     check(ser(canon_reply(a)) == ser(canon_reply(b)), "resp%d COMMAND DOCS of several names differs" % proto)
+    vset_all = {"VADD", "VCARD", "VDIM", "VEMB", "VGETATTR", "VINFO", "VISMEMBER", "VLINKS", "VRANDMEMBER", "VRANGE", "VREM", "VSETATTR", "VSIM"}
+    vset_reads = vset_all - {"VADD", "VREM", "VSETATTR"}
+    vset_fast = {"VCARD", "VDIM", "VEMB", "VGETATTR", "VINFO", "VLINKS", "VSETATTR"}
+    vset_cats = {"read": vset_reads, "write": vset_all - vset_reads, "fast": vset_fast, "slow": vset_all - vset_fast}
+    for v in CATEGORIES:
+        want = vset_cats.get(v.lower(), set())
+        listed = set(names_of(j.cmd("COMMAND", "LIST", "FILTERBY", "ACLCAT", v))) & vset_all
+        check(listed == want, "resp%d COMMAND LIST FILTERBY ACLCAT %r lists the vector set commands %s, want %s: Eski puts them in read or write and fast or slow where the reference lists them in no category" % (proto, v, sorted(listed), sorted(want)))
+        if v.lower() in vset_cats:
+            listed = set(names_of(j.cmd("ACL", "CAT", v))) & vset_all
+            check(listed == want, "resp%d ACL CAT %r lists the vector set commands %s, want %s" % (proto, v, sorted(listed), sorted(want)))
     for kind, values in (("ACLCAT", CATEGORIES), ("PATTERN", PATTERNS), ("MODULE", ["nosuch", ""])):
         for v in values:
-            fa = names_of(j.cmd("COMMAND", "LIST", "FILTERBY", kind, v))
+            fa = [n for n in names_of(j.cmd("COMMAND", "LIST", "FILTERBY", kind, v)) if n not in module]
             fb = names_of(r.cmd("COMMAND", "LIST", "FILTERBY", kind, v))
             want = sorted(set(fb) & set(jl))
             check(sorted(fa) == want, "resp%d COMMAND LIST FILTERBY %s %r: eski %s redis %s" % (proto, kind, v, sorted(fa)[:8], want[:8]))

@@ -1872,6 +1872,7 @@ db_flush_all :: proc(lazy: bool = false) {
 }
 
 db_flush_in :: proc(db: ^Db, lazy: bool = false) {
+	vset_quiesce_all()
 	mc_meta_on_flush(db)
 	hash_registry_flush(db)
 	if db.sctx != nil {
