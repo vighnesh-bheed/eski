@@ -195,6 +195,27 @@ db_init :: proc() {
 	for &d in dbs {
 		append(&db_parts, &d)
 	}
+	if labels_on {
+		keyspace_labels_enable()
+	}
+}
+
+db_part_init :: proc "contextless" (db: ^Db, id: int) {
+	db.id = id
+	db.t[0] = table_empty()
+	db.rehash_idx = -1
+}
+
+db_view_slot :: #force_inline proc "contextless" (db: ^Db, t: ^Table, i: int) -> ^Entry {
+	return entry_view(db, t, i)
+}
+
+db_random_slot :: proc "contextless" (t: ^Table) -> int {
+	return random_full_slot(t)
+}
+
+db_locate_slot :: #force_inline proc "contextless" (db: ^Db, l: ^Lookup) -> (^Table, int) {
+	return db_locate(db, l)
 }
 
 cur_db :: #force_inline proc "contextless" () -> ^Db {

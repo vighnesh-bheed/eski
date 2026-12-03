@@ -4,6 +4,13 @@ import ow "owner"
 
 OWNERS_LIST_COUNT :: 10
 
+Owner_Entry :: struct {
+	number:   ow.Owner,
+	text:     string,
+	keyspace: Keyspace_Owner,
+}
+
+owner_table: ow.Table(Owner_Entry)
 owner_quota_default: i64
 owner_partitions_max: i64
 
@@ -24,6 +31,65 @@ owners_help_lines := [?]string {
 	"    Show or set the memory quota of an owner.",
 	"HELP",
 	"    Print this help.",
+}
+
+owner_intern :: proc(text: []u8, c: ^Conn = nil) -> (^Owner_Entry, ow.Error) {
+	if c != nil && c.label != nil {
+		if recent := c.label.memos.owner; recent != nil && recent.text == string(text) {
+			return recent, .None
+		}
+	}
+	if !owner_table_ready {
+		ow.table_init(&owner_table)
+		owner_table_ready = true
+	}
+	e, err := ow.table_intern(&owner_table, text)
+	if err == .None && c != nil && c.label != nil && c.fd >= 0 && int(c.fd) < len(srv.conns) && srv.conns[c.fd] == c {
+		c.label.memos.owner = e
+	}
+	return e, err
+}
+
+owner_lookup :: proc(text: []u8) -> ^Owner_Entry {
+	if !owner_table_ready {
+		return nil
+	}
+	return ow.table_lookup(&owner_table, text)
+}
+
+owner_entry :: proc(o: ow.Owner) -> ^Owner_Entry {
+	if !owner_table_ready {
+		return nil
+	}
+	return ow.table_find(&owner_table, o)
+}
+
+owner_text :: proc(o: ow.Owner) -> (string, bool) {
+	if e := owner_entry(o); e != nil {
+		return e.text, true
+	}
+	return "", false
+}
+
+owner_drop :: proc(o: ow.Owner) -> bool {
+	e := owner_entry(o)
+	if e == nil {
+		return false
+	}
+	for c in srv.conns {
+		if c != nil && c.label != nil && c.label.memos.owner == e {
+			c.label.memos.owner = nil
+		}
+	}
+	return ow.table_drop(&owner_table, o)
+}
+
+owner_reply_text :: proc(c: ^Conn, o: ow.Owner) {
+	if text, known := owner_text(o); known {
+		reply_bulk_str(c, text)
+	} else {
+		reply_null(c)
+	}
 }
 
 @(private = "file")

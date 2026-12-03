@@ -62,6 +62,40 @@ evict_samples: [64]Evict_Sample
 evict_next_db: int
 @(private = "file")
 evict_key: [dynamic]u8
+@(private = "file")
+evict_arriving: int
+
+evict_pool_forget :: proc(db: ^Db) {
+	for &pe in evict_pool {
+		if pe.db == db {
+			pe.used = false
+			pe.idle = 0
+			pe.db = nil
+		}
+	}
+}
+
+@(private = "file")
+@(cold)
+evict_owner_draws :: #force_no_inline proc(volatile: bool, shared: int) -> int {
+	weight := Owner_Weight.Expires if volatile else .Keys
+	if owner_sampler[weight].mass == 0 {
+		return 0
+	}
+	owned := owner_expires_total if volatile else owner_keys_total
+	if owned <= 0 {
+		return 0
+	}
+	draws := max(1, (maxmemory_samples * owned + owned + shared - 1) / max(owned + shared, 1))
+	for _ in 0 ..< draws {
+		p := owner_sampler_pick(weight)
+		if p == nil {
+			break
+		}
+		evict_pool_populate(owner_db(p), volatile)
+	}
+	return owned
+}
 
 evict_policy_parse :: proc(s: []u8) -> (Evict_Policy, bool) {
 	for name, p in EVICT_POLICY_NAMES {

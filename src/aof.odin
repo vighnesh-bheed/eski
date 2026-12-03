@@ -32,6 +32,8 @@ ERR_AOF_REWRITE_RUNNING :: "ERR Background append only file rewriting already in
 
 ERR_AOF_LOAD :: "ERR Error trying to load the AOF files, check server logs."
 
+ERR_AOF_LOAD_WRITE_PENDING :: "ERR the append-only file has a failed write that is not resolved yet, so DEBUG LOADAOF is refused; check the server log"
+
 ERR_AOF_CHILD_BGSAVE :: "ERR Another child process is active (AOF?): can't BGSAVE right now. Use BGSAVE SCHEDULE in order to schedule a BGSAVE whenever possible."
 
 Aof_Status :: enum u8 {
@@ -124,6 +126,7 @@ Aof :: struct {
 	rewrite_last:        i64,
 	rewrite_preamble:    bool,
 	rewrite_state:       Aof_Status,
+	forget_at_start:     u64,
 	stat_rewrites:       i64,
 	failures:            i64,
 	last_rewrite_err:    bool,
@@ -292,7 +295,6 @@ aof_mode_file :: proc "contextless" () -> linux.Mode {
 	return {.IRUSR, .IWUSR, .IRGRP, .IROTH}
 }
 
-@(private = "file")
 aof_mode_dir :: proc "contextless" () -> linux.Mode {
 	if aof_private() {
 		return {.IRUSR, .IWUSR, .IXUSR}

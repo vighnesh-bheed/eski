@@ -1049,6 +1049,9 @@ acl_apply_rule :: proc(u: ^Acl_User, rule: []u8) -> Acl_Rule_Error {
 			return .None
 		}
 	}
+	if e, handled := acl_label_rule(&u.labels, rule); handled {
+		return e
+	}
 	switch rule[0] {
 	case '>', '<', '#', '!':
 		return acl_apply_password_rule(u, rule)
@@ -1464,12 +1467,19 @@ acl_auth_required :: #force_inline proc(c: ^Conn) -> bool {
 
 @(private = "file")
 acl_set_conn_user :: proc(c: ^Conn, u: ^Acl_User, authed: bool) {
+	changed := c.user != u
+	if changed {
+		access_user_changed(c)
+	}
 	c.user = u
 	c.authed = authed
 	if authed {
 		c.ever_authed = true
 	}
 	acl_conn_refresh(c)
+	if changed {
+		access_user_settled(c)
+	}
 }
 
 acl_conn_reset :: proc(c: ^Conn) {
@@ -1848,6 +1858,11 @@ acl_setuser_apply :: proc(self: ^Conn, existing: ^Acl_User, username: []u8, args
 	acl_user_copy_into(existing, draft)
 	acl_user_free(draft)
 	return ""
+}
+
+acl_label_changed :: proc(self: ^Conn, event: string, username: []u8, rules: [][]u8) {
+	access_acl_changed(self)
+	label_audit_acl(self, event, username, rules)
 }
 
 acl_update_default_password :: proc(password: string) {
@@ -2279,6 +2294,7 @@ acl_cmd_setuser :: proc(c: ^Conn, argv: [][]u8) {
 		return
 	}
 	acl_refresh_all()
+	acl_label_changed(c, "acl-setuser", username, argv[3:])
 	reply_ok(c)
 }
 
@@ -2308,6 +2324,8 @@ acl_cmd_deluser :: proc(c: ^Conn, argv: [][]u8) {
 				acl_evict_conn(other, c)
 			}
 		}
+		label_contexts_drop_login(u.username)
+		acl_label_changed(c, "acl-deluser", u.username, nil)
 		acl_user_free(u)
 		deleted += 1
 	}
@@ -2405,6 +2423,7 @@ acl_cmd_load :: proc(c: ^Conn, argv: [][]u8) {
 		reply_error_bytes(c, scratch[:])
 		return
 	}
+	acl_label_changed(c, "acl-load", nil, nil)
 	reply_ok(c)
 }
 

@@ -1,6 +1,8 @@
 package main
 
 import "base:intrinsics"
+import lb "label"
+import ow "owner"
 
 Tx_Flag :: enum u8 {
 	Multi,
@@ -19,6 +21,8 @@ Watched_Key :: struct {
 	key:     string,
 	expired: bool,
 	present: bool,
+	label:   lb.Id,
+	owner:   ow.Owner,
 }
 
 #assert(size_of(Watched_Key) == 32)
@@ -602,7 +606,7 @@ watch_key :: proc(c: ^Conn, db: ^Db, key: []u8) {
 	exists, expired := db_key_state(db, key)
 	watch_metadata_adjust(wk, -1)
 	append(&wk.watchers, Watcher{c, len(st.watched)})
-	append(&st.watched, Watched_Key{db.id, wk.key, exists && expired, exists && !expired})
+	append(&st.watched, Watched_Key{db.id, wk.key, exists && expired, exists && !expired, access.id if labels_on else lb.BOTTOM_ID, access.owner if owners_on else ow.SHARED})
 	watch_metadata_adjust(wk, 1)
 	watch_metadata_hold(st, wk, 1)
 	client_metadata_sync(c)
