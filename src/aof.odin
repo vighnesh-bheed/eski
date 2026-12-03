@@ -281,13 +281,22 @@ aof_now_ms :: proc "contextless" () -> i64 {
 	return i64(ts.time_sec) * 1000 + i64(ts.time_nsec) / 1_000_000
 }
 
-@(private = "file")
+aof_private :: #force_inline proc "contextless" () -> bool {
+	return labels_on || access_save_forced
+}
+
 aof_mode_file :: proc "contextless" () -> linux.Mode {
+	if aof_private() {
+		return {.IRUSR, .IWUSR}
+	}
 	return {.IRUSR, .IWUSR, .IRGRP, .IROTH}
 }
 
 @(private = "file")
 aof_mode_dir :: proc "contextless" () -> linux.Mode {
+	if aof_private() {
+		return {.IRUSR, .IWUSR, .IXUSR}
+	}
 	return {.IRUSR, .IWUSR, .IXUSR, .IRGRP, .IXGRP, .IROTH, .IXOTH}
 }
 
@@ -3931,7 +3940,11 @@ aof_write_base_to :: proc(path: cstring, preamble: bool) -> bool {
 	}
 	linux.close(fd)
 	if !good {
-		plog(LOG_WARNING, "Write error writing append only file on disk: ", errno_text(werr))
+		if access_save_refused != "" {
+			plog(LOG_WARNING, "Refusing to write the append only base: ", access_save_refused)
+		} else {
+			plog(LOG_WARNING, "Write error writing append only file on disk: ", errno_text(werr))
+		}
 		linux.unlink(path)
 	}
 	return good
@@ -4312,6 +4325,7 @@ aof_arm_retry_limit :: proc() {
 aof_rewrite_failed :: proc() {
 	aof.failures += 1
 	aof.last_rewrite_err = true
+	access_aof_failed()
 	if aof.state == .Awaiting_Base {
 		aof.rewrite_scheduled = true
 		aof_abandon_seed()
@@ -4346,8 +4360,11 @@ aof_rewrite_abandoned :: proc(pid: linux.Pid, killed_by_us: bool) {
 	}
 	if !killed_by_us {
 		aof_rewrite_failed()
-	} else if aof.state == .Awaiting_Base {
-		aof.rewrite_scheduled = true
+	} else {
+		access_aof_failed()
+		if aof.state == .Awaiting_Base {
+			aof.rewrite_scheduled = true
+		}
 	}
 }
 
@@ -4407,6 +4424,7 @@ aof_terminate_child :: proc(pid: linux.Pid) {
 	aof_remove_temp_base(pid)
 	aof_forget_child()
 	aof.rewrite_start = -1
+	access_aof_failed()
 	aof_feed_refresh()
 }
 
@@ -4517,6 +4535,7 @@ aof_create_on_start :: proc() -> bool {
 	append(&aof.manifest.base.name, ..name[:])
 	aof.manifest.has_base = true
 	aof.manifest.base_seq = seq
+	access_aof_rewritten(access_forget_at_fork if labels_on else access_forget_seq)
 	plog(LOG_NOTICE, "Creating AOF base file ", string(name[:]), " on server start")
 	return true
 }
