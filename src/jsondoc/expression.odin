@@ -343,6 +343,14 @@ eval_item :: proc(ev: ^Evaluation, v: ^Value, i: int) -> ^Value {
 	return packed_item(v, i, slot)
 }
 
+eval_predicate :: proc(ev: ^Evaluation, node: ^Value, predicate: ^Expr) -> bool {
+	writer := ev.writer
+	ev.writer = {}
+	matched := evaluate_filter(ev, node, predicate)
+	ev.writer = writer
+	return matched
+}
+
 Eval_Result :: struct {
 	matches: [dynamic]Match,
 	value: ^Value,
@@ -351,6 +359,18 @@ Eval_Result :: struct {
 }
 
 MAX_WORK :: 8 * MAX_ITEMS
+
+select_path :: proc(root: ^Value, path: Path, allocator := context.allocator, writer := mem.Allocator{}) -> (Eval_Result, string) {
+	if root == nil || path.expr == nil {
+		return {}, ""
+	}
+	ev := Evaluation{allocator = allocator, root = root, writer = writer}
+	if !path.expr.rooted {
+		return {}, ""
+	}
+	results := evaluate(&ev, root, path.expr)
+	return results, ev.error
+}
 
 eval_push :: proc(ev: ^Evaluation, list: ^[dynamic]Match, item: Match) {
 	if ev.error != "" {
@@ -371,6 +391,110 @@ eval_charge :: proc(ev: ^Evaluation) -> bool {
 		ev.error = SIZE_LIMIT
 	}
 	return ev.error == ""
+}
+
+eval_selector :: proc(ev: ^Evaluation, current: ^Value, steps: []Step) -> Eval_Result {
+	items, scratch: [dynamic]Match
+	items.allocator, scratch.allocator = ev.allocator, ev.allocator
+	defer delete(scratch)
+	if current == nil {
+		return {selector = true}
+	}
+	eval_push(ev, &items, Match{value = current, parent = current.parent, index = -1})
+	for step in steps {
+		clear(&scratch)
+		for item in items {
+			eval_step(ev, item.value, step, &scratch)
+		}
+		items, scratch = scratch, items
+		if ev.error != "" || len(items) == 0 {
+			break
+		}
+	}
+	return {matches = items, selector = true}
+}
+
+eval_step :: proc(ev: ^Evaluation, v: ^Value, step: Step, items: ^[dynamic]Match) {
+	if !eval_charge(ev) {
+		return
+	}
+	count, listed := array_count(v)
+	v_object := as_object(v)
+	switch step.kind {
+	case .Name:
+		if v_object != nil {
+			push_name(ev, items, v, v_object, step.name)
+		}
+	case .Names:
+		if v_object != nil {
+			for name in step.names {
+				push_name(ev, items, v, v_object, name)
+			}
+		}
+	case .Index:
+		if listed {
+			push_index(ev, items, v, count, step.index)
+		}
+	case .Indexes:
+		if listed {
+			for index in step.indexes {
+				push_index(ev, items, v, count, index)
+			}
+		}
+	case .Slice:
+		if listed {
+			n := count
+			lo := relative_index(step.start, n)
+			hi := relative_index(step.end, n)
+			for i := lo; i < hi; i += int(min(step.stride, i64(hi - i))) {
+				eval_push(ev, items, Match{eval_item(ev, v, i), v, i, ""})
+			}
+		}
+	case .Wildcard, .Filter:
+		if listed {
+			for index in 0 ..< count {
+				child: ^Value
+				held: Value
+				if v.kind == .Packed {
+					child = packed_item(v, index, &held)
+				} else {
+					child = (^Array)(uintptr(v.payload)).items[index]
+				}
+				if step.kind == .Filter && !eval_predicate(ev, child, step.predicate) {
+					continue
+				}
+				if v.kind == .Packed {
+					child = eval_item(ev, v, index)
+					if child == nil {
+						break
+					}
+				}
+				eval_push(ev, items, Match{child, v, index, ""})
+			}
+		} else if v_object != nil {
+			for member, index in v_object.members {
+				if step.kind == .Wildcard || eval_predicate(ev, member.value, step.predicate) {
+					eval_push(ev, items, Match{member.value, v, index, member_name(member)})
+				}
+			}
+		}
+	}
+	if step.descend {
+		if listed && v.kind == .Packed {
+			ev.work += count
+			if ev.work >= MAX_WORK {
+				ev.error = SIZE_LIMIT
+			}
+		} else if listed {
+			for child in (^Array)(uintptr(v.payload)).items {
+				eval_step(ev, child, step, items)
+			}
+		} else if v_object != nil {
+			for member in v_object.members {
+				eval_step(ev, member.value, step, items)
+			}
+		}
+	}
 }
 
 push_name :: proc(ev: ^Evaluation, items: ^[dynamic]Match, v: ^Value, obj: ^Object, name: string) {
@@ -405,12 +529,69 @@ one :: proc(res: Eval_Result) -> ^Value {
 	return res.value
 }
 
+evaluate_filter :: proc(ev: ^Evaluation, node: ^Value, e: ^Expr) -> bool {
+	result := evaluate(ev, node, e)
+	defer delete(result.matches)
+	if result.selector {
+		return len(result.matches) != 0
+	}
+	v := result.value
+	if v == nil {
+		return false
+	}
+	flag, boolean := value_data(v).(bool)
+	return !boolean || flag
+}
+
 eval_value :: proc(ev: ^Evaluation, data: Data, unpack := false) -> Eval_Result {
 	v := new_value(data, ev.allocator)
 	if v == nil {
 		ev.error = OUT_OF_MEMORY
 	}
 	return {value = v, unpack = unpack}
+}
+
+evaluate :: proc(ev: ^Evaluation, node: ^Value, e: ^Expr) -> Eval_Result {
+	if !eval_charge(ev) || e == nil {
+		return {}
+	}
+	if ev.active >= MAX_DEPTH {
+		ev.error = DEPTH_LIMIT
+		return {}
+	}
+	ev.active += 1
+	defer ev.active -= 1
+	#partial switch e.kind {
+	case .Selector:
+		return eval_selector(ev, ev.root if e.root else node, e.steps[:])
+	case .Literal:
+		return {value = e.literal}
+	case .Call:
+		return eval_call(ev, node, e)
+	case .And:
+		return eval_value(ev, evaluate_filter(ev, node, e.left) && evaluate_filter(ev, node, e.right))
+	case .Or:
+		return eval_value(ev, evaluate_filter(ev, node, e.left) || evaluate_filter(ev, node, e.right))
+	case .Not:
+		return eval_value(ev, !evaluate_filter(ev, node, e.left))
+	}
+	left := evaluate(ev, node, e.left)
+	defer delete(left.matches)
+	a := one(left)
+	if e.right == nil {
+		if e.kind == .Pos {
+			return {value = a}
+		}
+		zero := scalar(i64(0))
+		return eval_arithmetic(ev, .Sub, &zero, a)
+	}
+	right := evaluate(ev, node, e.right)
+	defer delete(right.matches)
+	b := one(right)
+	if e.kind >= .Add && e.kind <= .Rem {
+		return eval_arithmetic(ev, e.kind, a, b)
+	}
+	return eval_value(ev, compare_expression(e.kind, a, b))
 }
 
 eval_arithmetic :: proc(ev: ^Evaluation, kind: Expr_Kind, a, b: ^Value) -> Eval_Result {

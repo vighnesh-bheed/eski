@@ -1,6 +1,7 @@
 package jsondoc
 
 import "base:intrinsics"
+import "base:runtime"
 import "core:mem"
 
 MAX_TEXT_BYTES :: 512 * 1024 * 1024
@@ -150,6 +151,13 @@ Packed :: struct {
 	spare: u16,
 }
 
+packed_tag :: #force_inline proc "contextless" (v: ^Value) -> u8 {
+	if v.kind == .Text {
+		return u8(Kind.Text) | (u8(v.charge - 8) << 4)
+	}
+	return u8(v.kind) | (u8(v.narrow) << 4)
+}
+
 tag_charge :: #force_inline proc "contextless" (tag: u8) -> int {
 	#partial switch Kind(tag & 15) {
 	case .Text:
@@ -201,6 +209,115 @@ half_unpack :: #force_inline proc "contextless" (half: u16) -> u64 {
 	return sign | exponent << 52 | u64(half & 1023) << 42
 }
 
+plan_add :: #force_inline proc "contextless" (plan: ^Packed_Plan, item: ^Value) -> bool {
+	#partial switch item.kind {
+	case .Signed, .Unsigned, .Double:
+	case .Null, .False, .True:
+		if item.narrow != .Normal {
+			return false
+		}
+		plan.mixed = true
+	case .Text:
+		if item.narrow != .Normal || item.charge - 8 > INLINE_TEXT {
+			return false
+		}
+		plan.mixed = true
+	case:
+		return false
+	}
+	tag := packed_tag(item)
+	if !plan.started {
+		plan.started = true
+		plan.tag = tag
+		plan.lo, plan.hi = max(i64), min(i64)
+	}
+	plan.mixed = plan.mixed || tag != plan.tag
+	if item.kind == .Double {
+		if !plan.wide && !half_exact(item.payload) {
+			plan.wide = true
+		}
+		if plan.wide && !plan.widest && transmute(u64)f64(f32(transmute(f64)item.payload)) != item.payload {
+			plan.widest = true
+		}
+	} else if item.kind == .Signed {
+		plan.lo, plan.hi = min(plan.lo, i64(item.payload)), max(plan.hi, i64(item.payload))
+	}
+	return true
+}
+
+plan_width :: proc "contextless" (plan: ^Packed_Plan) -> int {
+	if plan.mixed {
+		return PACKED_WORDS
+	}
+	#partial switch Kind(plan.tag & 15) {
+	case .Double:
+		if !plan.wide {
+			return 2
+		}
+		if !plan.widest {
+			return 4
+		}
+	case .Signed:
+		if plan.lo >= i64(min(i8)) && plan.hi <= i64(max(i8)) {
+			return 1
+		}
+		if plan.lo >= i64(min(i16)) && plan.hi <= i64(max(i16)) {
+			return 2
+		}
+		if plan.lo >= i64(min(i32)) && plan.hi <= i64(max(i32)) {
+			return 4
+		}
+	case:
+	}
+	return 8
+}
+
+packed_plan :: proc "contextless" (items: []^Value) -> (width: int, tag: u8, ok: bool) {
+	if len(items) == 0 || len(items) > PACKED_ITEMS {
+		return 0, 0, false
+	}
+	plan: Packed_Plan
+	for item in items {
+		if !plan_add(&plan, item) {
+			return 0, 0, false
+		}
+	}
+	width = plan_width(&plan)
+	return width, 0 if width == PACKED_WORDS else plan.tag, true
+}
+
+packed_store :: proc "contextless" (p: ^Packed, i: int, item: ^Value) {
+	data := packed_data(p)
+	if p.width == PACKED_WORDS {
+		word := item.payload
+		if item.borrowed_text {
+			word = 0
+			text, _ := value_data(item).(string)
+			intrinsics.mem_copy_non_overlapping(&word, raw_data(text), len(text))
+		}
+		intrinsics.mem_copy_non_overlapping(&data[i * 8], &word, 8)
+		data[int(p.count) * 8 + i] = packed_tag(item)
+		return
+	}
+	width := int(p.width)
+	if Kind(p.tag & 15) == .Double {
+		n := transmute(f64)item.payload
+		switch width {
+		case 2:
+			h := half_pack(item.payload)
+			intrinsics.mem_copy_non_overlapping(&data[i * 2], &h, 2)
+		case 4:
+			s := f32(n)
+			intrinsics.mem_copy_non_overlapping(&data[i * 4], &s, 4)
+		case:
+			intrinsics.mem_copy_non_overlapping(&data[i * 8], &n, 8)
+		}
+		return
+	}
+	word := item.payload
+	intrinsics.mem_copy_non_overlapping(&data[i * width], &word, width)
+}
+
 packed_item :: proc "contextless" (v: ^Value, i: int, slot: ^Value) -> ^Value {
 	p := (^Packed)(uintptr(v.payload))
 	data := packed_data(p)
@@ -249,6 +366,20 @@ packed_item :: proc "contextless" (v: ^Value, i: int, slot: ^Value) -> ^Value {
 	return slot
 }
 
+packed_charge :: proc "contextless" (v: ^Value) -> int {
+	p := (^Packed)(uintptr(v.payload))
+	count := int(p.count)
+	if p.width != PACKED_WORDS {
+		return 8 + count * (8 if Kind(p.tag & 15) == .Signed else 16)
+	}
+	total := 8
+	tags := packed_data(p)[count * 8:]
+	for i in 0 ..< count {
+		total += tag_charge(tags[i])
+	}
+	return total
+}
+
 as_packed :: #force_inline proc "contextless" (v: ^Value) -> ^Packed {
 	if v == nil || v.kind != .Packed {
 		return nil
@@ -278,6 +409,30 @@ array_item :: #force_inline proc "contextless" (v: ^Value, i: int, slot: ^Value)
 		return (^Array)(uintptr(v.payload)).items[i]
 	}
 	return packed_item(v, i, slot)
+}
+
+packed_make :: proc(items: []^Value, width: int, tag: u8, narrow: Float_Format, allocator: mem.Allocator) -> ^Value {
+	v := new_value(nil, allocator)
+	if v == nil {
+		return nil
+	}
+	block, err := mem.alloc(packed_bytes(len(items), width), align_of(Packed), allocator)
+	if err != nil || block == nil {
+		free_node(v, allocator)
+		return nil
+	}
+	p := (^Packed)(block)
+	p^ = {count = u32(len(items)), width = u8(width), tag = tag}
+	total := 8
+	for item, i in items {
+		packed_store(p, i, item)
+		total += item.charge
+	}
+	v.charge = total
+	v.narrow = narrow
+	v.kind = .Packed
+	v.payload = u64(uintptr(p))
+	return v
 }
 
 array_unpack :: proc(v: ^Value, allocator: mem.Allocator) -> bool {
@@ -401,6 +556,25 @@ set_data :: #force_inline proc "contextless" (v: ^Value, data: Data) {
 	}
 }
 
+Document :: struct {
+	root: ^Value,
+	allocator: mem.Allocator,
+}
+
+init :: proc(allocator := context.allocator) -> Document {
+	return {allocator = allocator}
+}
+
+destroy :: proc(doc: ^Document) {
+	release(doc.root, doc.allocator)
+	doc.root = nil
+}
+
+replace_root :: proc(doc: ^Document, v: ^Value) {
+	release(doc.root, doc.allocator)
+	doc.root = v
+}
+
 charge :: proc(v: ^Value) -> int {
 	return 0 if v == nil else v.charge
 }
@@ -416,8 +590,29 @@ debug_path: bool
 @(thread_local)
 debug_editing: bool
 
+Value_Held_Proc :: #type proc "contextless" (v: ^Value) -> int
+
+@(thread_local)
+debug_value: Value_Held_Proc
+
+Reserve_Proc :: #type proc "contextless" (allocator: mem.Allocator, source: ^Value)
+
+document_reserve: Reserve_Proc
+
 Swap_Result :: enum {
 	Skipped, Done, Failed,
+}
+
+Swap_Proc :: #type proc(doc: ^Document, source: ^Value) -> Swap_Result
+
+document_swap: Swap_Proc
+
+document_edit: proc(doc: ^Document, path: Path, source: ^Value, merge: bool) -> bool
+
+reserve_clone :: proc(source: ^Value, allocator: mem.Allocator) {
+	if document_reserve != nil {
+		document_reserve(allocator, source)
+	}
 }
 
 block_footprint :: proc "contextless" (size, limit: int) -> int {
@@ -426,6 +621,93 @@ block_footprint :: proc "contextless" (size, limit: int) -> int {
 
 free_node :: proc(p: ^$T, allocator: mem.Allocator) {
 	mem.free_with_size(p, size_of(T), allocator)
+}
+
+debug_memory :: proc(v: ^Value) -> int {
+	if debug_held == nil {
+		return charge(v)
+	}
+	if debug_value != nil && v != nil {
+		return debug_value(v)
+	}
+	return held_memory(v, debug_held, debug_path, debug_editing)
+}
+
+held_memory :: proc(v: ^Value, held: Held_Proc, path := false, editing := false) -> int {
+	if v == nil {
+		return 0
+	}
+	if host := as_packed(v.parent); host != nil && !path {
+		return int(host.width)
+	}
+	total := held(v, size_of(Value))
+	#partial switch node in value_data(v) {
+	case ^Packed:
+		if path {
+			count := int(node.count)
+			return total + held(nil, size_of(Array)) + held(nil, count * size_of(^Value)) + count * held(nil, size_of(Value))
+		}
+		total += held(node, packed_bytes(int(node.count), int(node.width)))
+	case string:
+		if len(node) > INLINE_TEXT {
+			total += held(raw_data(node), len(node))
+		}
+	case ^Array:
+		total += held(node, size_of(Array))
+		if node.room > 0 {
+			total += held(raw_data(node.items), node.room * size_of(^Value))
+		}
+		for child in node.items {
+			total += held_memory(child, held, path, editing)
+		}
+	case ^Object:
+		total += held(node, size_of(Object))
+		if node.room > 0 {
+			if path {
+				total += held(nil, node.room * EDIT_MEMBER_BYTES)
+			} else {
+				total += held(raw_data(node.members), node.room * member_width(editing))
+			}
+		}
+		if node.by_name != nil {
+			total += held(node.by_name, size_of(map[string]int))
+			raw := transmute(runtime.Raw_Map)node.by_name^
+			if data := runtime.map_data(raw); data != 0 {
+				total += held(rawptr(data), int(runtime.map_total_allocation_size(uintptr(runtime.map_cap(raw)), runtime.map_info(map[string]int))))
+			}
+		}
+		for member in node.members {
+			if path {
+				total += held(nil, len(member_name(member)))
+			} else if block, name_size := member_name_bytes(member); name_size > 0 {
+				total += held(block, name_size)
+			}
+			total += held_memory(member.value, held, path, editing)
+		}
+	case:
+	}
+	return total
+}
+
+content_memory :: proc(v: ^Value) -> int {
+	if v == nil {
+		return 0
+	}
+	total := local_charge(value_data(v))
+	#partial switch node in value_data(v) {
+	case ^Packed:
+		return packed_charge(v)
+	case ^Array:
+		for child in node.items {
+			total += content_memory(child)
+		}
+	case ^Object:
+		for member in node.members {
+			total += member_charge(member_name(member)) + content_memory(member.value)
+		}
+	case:
+	}
+	return total
 }
 
 local_charge :: proc(data: Data) -> int {
@@ -447,6 +729,12 @@ adjust_charge :: proc(v: ^Value, delta: int) {
 	for node := v; node != nil; node = node.parent {
 		node.charge += delta
 	}
+}
+
+scalar :: proc(data: Data) -> (v: Value) {
+	v.charge = local_charge(data)
+	set_data(&v, data)
+	return
 }
 
 new_value :: proc(data: Data, allocator: mem.Allocator) -> ^Value {
@@ -513,6 +801,18 @@ text_value :: proc(owned: string, allocator: mem.Allocator) -> ^Value {
 	return v
 }
 
+text_refit :: proc(v: ^Value, old: string, size: int, allocator: mem.Allocator) -> []u8 {
+	p, err := mem.resize(raw_data(old), len(old), size, 1, allocator)
+	if err != nil || p == nil {
+		return nil
+	}
+	room := ([^]u8)(p)[:size]
+	adjust_charge(v, size - len(old))
+	v.narrow = .Normal
+	set_data(v, string(room))
+	return room
+}
+
 release_data :: proc(data: Data, allocator: mem.Allocator) {
 	#partial switch v in data {
 	case string:
@@ -549,6 +849,111 @@ release :: proc(v: ^Value, allocator: mem.Allocator) {
 	}
 }
 
+clone :: proc(v: ^Value, allocator: mem.Allocator, native_order := false) -> ^Value {
+	if v == nil {
+		return nil
+	}
+	#partial switch data in value_data(v) {
+	case string:
+		if native_order {
+			s, ok := copy_text(data, allocator)
+			return text_value(s, allocator) if ok else nil
+		}
+		if len(data) <= INLINE_TEXT {
+			return new_value(data, allocator)
+		}
+		s, ok := copy_text(data, allocator)
+		if !ok {
+			return nil
+		}
+		out := new_value(s, allocator)
+		if out == nil {
+			free_text(s, allocator)
+		}
+		return out
+	case ^Packed:
+		if edit_layout(allocator) {
+			return clone_array(v, int(data.count), allocator, native_order)
+		}
+		out := new_value(nil, allocator)
+		if out == nil {
+			return nil
+		}
+		size := packed_bytes(int(data.count), int(data.width))
+		block, err := mem.alloc(size, align_of(Packed), allocator)
+		if err != nil || block == nil {
+			free_node(out, allocator)
+			return nil
+		}
+		intrinsics.mem_copy_non_overlapping(block, data, size)
+		out.charge = v.charge
+		out.narrow = v.narrow
+		out.kind = .Packed
+		out.payload = u64(uintptr(block))
+		return out
+	case ^Array:
+		if width, tag, packs := packed_plan(data.items); packs && !edit_layout(allocator) {
+			return packed_make(data.items, width, tag, v.narrow, allocator)
+		}
+		return clone_array(v, len(data.items), allocator, native_order)
+	case ^Object:
+		out := make_object(allocator)
+		if out == nil {
+			return nil
+		}
+		if !members_reserve(as_object(out), len(data.members), allocator) {
+			release(out, allocator)
+			return nil
+		}
+		for member in data.members {
+			name: string
+			ok := true
+			if native_order {
+				name, ok = copy_text(member_name(member), allocator)
+			}
+			item := clone(member.value, allocator, native_order)
+			if !native_order {
+				name, ok = copy_text(member_name(member), allocator)
+			}
+			if item == nil || !ok || object_add(out, name, item, allocator) != "" {
+				free_text(name, allocator)
+				release(item, allocator)
+				release(out, allocator)
+				return nil
+			}
+		}
+		return out
+	case:
+		out := new_value(value_data(v), allocator)
+		if out != nil {
+			out.narrow = v.narrow
+		}
+		return out
+	}
+}
+
+clone_array :: proc(v: ^Value, count: int, allocator: mem.Allocator, native_order: bool) -> ^Value {
+	out := make_array(allocator)
+	if out == nil {
+		return nil
+	}
+	out.narrow = v.narrow
+	if !items_reserve(as_array(out), count, allocator) {
+		release(out, allocator)
+		return nil
+	}
+	for i in 0 ..< count {
+		slot: Value
+		item := clone(array_item(v, i, &slot), allocator, native_order)
+		if item == nil || array_add(out, item, allocator) != "" {
+			release(item, allocator)
+			release(out, allocator)
+			return nil
+		}
+	}
+	return out
+}
+
 replace :: proc(v, replacement: ^Value, allocator: mem.Allocator) {
 	old := value_data(v)
 	adjust_charge(v, replacement.charge - v.charge)
@@ -583,6 +988,16 @@ array_add :: proc(v, item: ^Value, allocator: mem.Allocator) -> string {
 	item.parent = v
 	adjust_charge(v, item.charge)
 	return ""
+}
+
+array_remove :: proc(v: ^Value, index: int) -> ^Value {
+	a := as_array(v)
+	child := a.items[index]
+	copy(a.items[index:], a.items[index + 1:])
+	a.items = a.items[:len(a.items) - 1]
+	child.parent = nil
+	adjust_charge(v, -child.charge)
+	return child
 }
 
 object_index :: proc(o: ^Object, name: string) -> int {
@@ -675,6 +1090,46 @@ edit_capacity :: proc(need, capacity: int) -> int {
 	return max(need, min(MAX_ITEMS, capacity + max(2, capacity / 2)))
 }
 
+object_remove :: proc(v: ^Value, index: int, allocator: mem.Allocator) -> ^Value {
+	o := as_object(v)
+	member := o.members[index]
+	name := member_name(member)
+	last := len(o.members) - 1
+	if o.by_name != nil {
+		delete_key(o.by_name, name)
+		if index < last {
+			o.by_name[member_name(o.members[last])] = index
+		}
+	}
+	o.members[index] = o.members[last]
+	o.members = o.members[:last]
+	adjust_charge(v, -member_charge(name) - member.value.charge)
+	member_free_name(member, allocator)
+	member.value.parent = nil
+	return member.value
+}
+
+type_name :: proc(v: ^Value) -> string {
+	#partial switch data in value_data(v) {
+	case Null:
+		return "null"
+	case bool:
+		return "boolean"
+	case i64, u64:
+		return "integer"
+	case f64:
+		return "number"
+	case string:
+		return "string"
+	case ^Array, ^Packed:
+		return "array"
+	case ^Object:
+		return "object"
+	case:
+		return ""
+	}
+}
+
 number :: proc(v: ^Value) -> (f64, bool) {
 	if v != nil {
 		#partial switch n in value_data(v) {
@@ -688,6 +1143,37 @@ number :: proc(v: ^Value) -> (f64, bool) {
 		}
 	}
 	return 0, false
+}
+
+is_container :: proc(v: ^Value) -> bool {
+	return is_array(v) || as_object(v) != nil
+}
+
+depth :: proc(v: ^Value) -> int {
+	max_child := 0
+	#partial switch a in value_data(v) {
+	case ^Packed:
+		return 1
+	case ^Array:
+		for child in a.items {
+			max_child = max(max_child, depth(child))
+		}
+	case ^Object:
+		for member in a.members {
+			max_child = max(max_child, depth(member.value))
+		}
+	case:
+		return 0
+	}
+	return 1 + max_child
+}
+
+parent_depth :: proc(v: ^Value) -> int {
+	n := 0
+	for p := v.parent; p != nil; p = p.parent {
+		n += 1
+	}
+	return n
 }
 
 as_array :: proc(v: ^Value) -> ^Array {

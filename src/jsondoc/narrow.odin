@@ -1,5 +1,8 @@
 package jsondoc
 
+import "core:math"
+import "core:strconv"
+
 Float_Format :: enum u8 {
 	Normal, FP16, BF16, FP32, FP64,
 }
@@ -40,4 +43,22 @@ narrow_array_number :: proc(p: ^Parser, value: ^Value) -> bool {
 	set_scalar(value, round_narrow(n, p.narrow))
 	value.narrow = p.narrow
 	return true
+}
+
+narrow_double :: proc(dst: []u8, value: f64, format: Float_Format) -> string {
+	if format == .Normal || format == .FP64 || value == math.trunc(value) {
+		return json_double(dst, value)
+	}
+	if format == .FP32 {
+		return json_double(dst, value, 32)
+	}
+	buf: [32]u8
+	for p in 0 ..= 6 {
+		text := strconv.write_float(buf[:], value, 'e', p, 64)
+		n, ok := strconv.parse_f64(text)
+		if ok && round_narrow(n, format) == value {
+			return json_double(dst, value, 64, p)
+		}
+	}
+	return json_double(dst, value)
 }

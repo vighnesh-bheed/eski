@@ -1,7 +1,94 @@
 package jsondoc
 
+import "core:math"
 import "core:mem"
 import "core:unicode/utf8"
+
+eval_call :: proc(ev: ^Evaluation, node: ^Value, expr: ^Expr) -> Eval_Result {
+	n := len(expr.args)
+	if n < 1 || n > 2 {
+		return {}
+	}
+	a := evaluate(ev, node, expr.args[0])
+	defer delete(a.matches)
+	v := one(a)
+	name := expr.name
+	if n == 1 {
+		switch name {
+		case "count":
+			if a.selector {
+				return eval_value(ev, i64(len(a.matches)))
+			}
+		case "value":
+			return {value = v}
+		case "length":
+			if l, ok := value_length(v, true); ok {
+				return eval_value(ev, i64(l))
+			}
+		case "keys":
+			if v != nil {
+				if o := as_object(v); o != nil {
+					return eval_keys(ev, o)
+				}
+			}
+		case "abs", "floor", "ceiling":
+			return eval_round(ev, name, v)
+		case "min", "max", "avg", "sum", "stddev":
+			return eval_aggregate(ev, name, a)
+		case "first", "last":
+			if v != nil {
+				if count, listed := array_count(v); listed && count > 0 {
+					return {value = eval_item(ev, v, 0 if name == "first" else count - 1)}
+				}
+			}
+		}
+		return {}
+	}
+	b := evaluate(ev, node, expr.args[1])
+	defer delete(b.matches)
+	w := one(b)
+	if v == nil || w == nil {
+		return {}
+	}
+	switch name {
+	case "index":
+		count, listed := array_count(v)
+		i, ok := value_data(w).(i64)
+		if listed && ok {
+			p := relative_index(i, count)
+			if p < count {
+				return {value = eval_item(ev, v, p)}
+			}
+		}
+	case "append":
+		if is_array(v) {
+			array := clone(v, ev.allocator)
+			item := clone(w, ev.allocator)
+			if array == nil || item == nil || !array_unpack(array, ev.allocator) {
+				ev.error = OUT_OF_MEMORY
+			} else if err := array_add(array, item, ev.allocator); err != "" {
+				ev.error = err
+			} else {
+				return {value = array, unpack = true}
+			}
+		}
+	case "concat", "match", "search":
+		x, x_ok := value_data(v).(string)
+		y, y_ok := value_data(w).(string)
+		if x_ok && y_ok {
+			if name != "concat" {
+				return eval_value(ev, regex_match(x, y, name == "match"))
+			}
+			s, err := concat_text(x, y, ev.allocator)
+			if err != "" {
+				ev.error = err
+				return {}
+			}
+			return eval_value(ev, s)
+		}
+	}
+	return {}
+}
 
 concat_text :: proc(a, b: string, allocator: mem.Allocator) -> (string, string) {
 	if len(b) > MAX_TEXT_BYTES - len(a) {
@@ -17,6 +104,103 @@ concat_text :: proc(a, b: string, allocator: mem.Allocator) -> (string, string) 
 	copy(buf, a)
 	copy(buf[len(a):], b)
 	return string(buf), ""
+}
+
+eval_keys :: proc(ev: ^Evaluation, object: ^Object) -> Eval_Result {
+	array := make_array(ev.allocator)
+	if array == nil {
+		ev.error = OUT_OF_MEMORY
+		return {}
+	}
+	for member in object.members {
+		s, ok := copy_text(member_name(member), ev.allocator)
+		if !ok {
+			ev.error = OUT_OF_MEMORY
+			return {}
+		}
+		item := new_value(s, ev.allocator)
+		if item == nil {
+			ev.error = OUT_OF_MEMORY
+			return {}
+		}
+		if err := array_add(array, item, ev.allocator); err != "" {
+			ev.error = err
+			return {}
+		}
+	}
+	return {value = array, unpack = true}
+}
+
+eval_round :: proc(ev: ^Evaluation, name: string, v: ^Value) -> Eval_Result {
+	n, ok := number(v)
+	if !ok {
+		return {}
+	}
+	if i, is_int := value_data(v).(i64); is_int && (name != "abs" || i != min(i64)) {
+		return eval_value(ev, abs(i) if name == "abs" else i)
+	}
+	switch name {
+	case "abs": return eval_value(ev, abs(n))
+	case "floor": n = math.floor(n)
+	case "ceiling": n = math.ceil(n)
+	}
+	if f64(min(i64)) <= n && n < 9223372036854775808.0 {
+		return eval_value(ev, i64(n))
+	}
+	return {}
+}
+
+eval_aggregate :: proc(ev: ^Evaluation, name: string, res: Eval_Result) -> Eval_Result {
+	matches: []Match
+	values: []^Value
+	host: ^Value
+	if v := one(res); v != nil && is_array(v) {
+		if v.kind == .Packed {
+			host = v
+		} else {
+			values = as_array(v).items[:]
+		}
+	} else {
+		matches = res.matches[:]
+	}
+	count := len(values) + len(matches)
+	if host != nil {
+		count, _ = array_count(host)
+	}
+	if count == 0 {
+		return {}
+	}
+	lo, hi, total, mean, m2 := max(f64), -max(f64), 0.0, 0.0, 0.0
+	for i in 0 ..< count {
+		slot: Value
+		item: ^Value
+		if host != nil {
+			item = packed_item(host, i, &slot)
+		} else {
+			item = values[i] if len(values) != 0 else matches[i].value
+		}
+		num, ok := number(item)
+		if !ok {
+			return {}
+		}
+		lo, hi = min(lo, num), max(hi, num)
+		total += num
+		delta := num - mean
+		mean += delta / f64(i + 1)
+		m2 += delta * (num - mean)
+	}
+	n: f64
+	switch name {
+	case "min": n = lo
+	case "max": n = hi
+	case "avg": n = total / f64(count)
+	case "sum": n = total
+	case "stddev": n = math.sqrt(m2 / f64(count))
+	}
+	if math.is_inf(n) || math.is_nan(n) {
+		return {}
+	}
+	return eval_value(ev, n)
 }
 
 Regex_Atom :: struct {
