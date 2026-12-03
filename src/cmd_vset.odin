@@ -812,6 +812,36 @@ module_help_lines := [?]string {
 }
 
 @(private = "file")
+module_commands := [?]Command {
+	{"module", cmd_module, -2},
+}
+
+cmd_module :: proc(c: ^Conn, argv: [][]u8) {
+	if container_precheck(c, argv, "module", "MODULE") {
+		return
+	}
+	sub := argv[1]
+	switch {
+	case eq_nocase(sub, "help"):
+		reply_array(c, len(module_help_lines))
+		for line in module_help_lines {
+			reply_simple(c, line)
+		}
+	case eq_nocase(sub, "list"):
+		reply_array(c, 3)
+		reply_builtin_module(c, VSET_MODULE_NAME, VSET_MODULE_VERSION)
+		reply_builtin_module(c, SEARCH_MODULE_NAME, SEARCH_MODULE_VERSION)
+		reply_builtin_module(c, JSON_MODULE_NAME, JSON_MODULE_VERSION)
+	case !protected_allowed(cfg.enable_module_command, c):
+		reply_error(c, ERR_MODULE_NOT_ALLOWED)
+	case eq_nocase(sub, "unload"):
+		reply_error(c, ERR_MODULE_UNLOAD_BUILTIN if eq_nocase(argv[2], VSET_MODULE_NAME) || eq_nocase(argv[2], SEARCH_MODULE_NAME) || eq_nocase(argv[2], "rejson") else ERR_MODULE_UNLOAD_UNKNOWN)
+	case:
+		reply_error(c, ERR_MODULE_LOAD)
+	}
+}
+
+@(private = "file")
 reply_builtin_module :: proc(c: ^Conn, name: string, version: i64) {
 	reply_map(c, 4)
 	reply_bulk_str(c, "name")
@@ -822,6 +852,12 @@ reply_builtin_module :: proc(c: ^Conn, name: string, version: i64) {
 	reply_bulk_str(c, "")
 	reply_bulk_str(c, "args")
 	reply_array(c, 0)
+}
+
+@(init)
+register_vset_commands :: proc "contextless" () {
+	register_module_commands(vset_commands[:])
+	register_commands(module_commands[:])
 }
 
 vset_refs: [dynamic]vt.Ref

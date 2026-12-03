@@ -134,7 +134,8 @@ keyspace_object_import :: proc(db: ^Db, r: ^ks.Record) {
 	case .Set: set_copy_attach(e, r.object)
 	case .Zset: zset_copy_attach(e, key, r.object, 0)
 	case .Stream: stream_copy_attach(e, r.object)
-	case .Vectorset, .Json:
+	case .Vectorset: vset_attach(e, cast(vt.Vset)r.object)
+	case .Json:
 	}
 	entry_set_expire(e, r.expire_at)
 	entry_set_access_word(e, r.clock)
