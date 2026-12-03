@@ -3,6 +3,7 @@ package ftindex
 import "base:runtime"
 import "core:mem"
 import "core:strings"
+import "../doctable"
 import "../text"
 
 SORTED_PAGE_SHIFT :: 10
@@ -78,6 +79,39 @@ sorted_wanted :: proc "contextless" (d: ^Definition) -> bool {
 		}
 	}
 	return false
+}
+
+sorted_make :: proc(ix: ^Index, allocator: runtime.Allocator) -> Error {
+	if !sorted_wanted(&ix.definition) {
+		return .None
+	}
+	s, e := new(Sorted, allocator)
+	if e != nil {
+		return .Out_Of_Memory
+	}
+	s.allocator = allocator
+	columns, ce := make([]Sorted_Column, len(ix.definition.fields), allocator)
+	if ce != nil {
+		free(s, allocator)
+		return .Out_Of_Memory
+	}
+	s.columns = columns
+	s.fold = make([dynamic]u8, allocator)
+	for &f, i in ix.definition.fields {
+		c := &s.columns[i]
+		c.kind = sorted_kind(&f)
+		if c.kind == .None {
+			continue
+		}
+		c.pages = make([dynamic]Sorted_Page, 0, 0, allocator)
+		if c.kind == .Text {
+			c.table = make(map[string]u32, allocator)
+			c.entries = make([dynamic]Sorted_Entry, 0, 0, allocator)
+			c.free = make([dynamic]u32, 0, 0, allocator)
+		}
+	}
+	ix.sorted = s
+	return .None
 }
 
 sorted_width :: #force_inline proc "contextless" (c: ^Sorted_Column) -> int {
@@ -319,4 +353,70 @@ sorted_forget :: proc(ix: ^Index, id: u32) {
 			page.held = 0
 		}
 	}
+}
+
+sorted_column :: proc "contextless" (ix: ^Index, field: int) -> ^Sorted_Column {
+	if ix == nil || ix.sorted == nil || field < 0 || field >= len(ix.sorted.columns) {
+		return nil
+	}
+	c := &ix.sorted.columns[field]
+	return c if c.kind != .None else nil
+}
+
+sorted_complete :: proc "contextless" (ix: ^Index, c: ^Sorted_Column) -> bool {
+	return c.known == doctable.count(&ix.docs)
+}
+
+sorted_number :: #force_inline proc "contextless" (c: ^Sorted_Column, id: u32) -> u64 #no_bounds_check {
+	at := int(id >> SORTED_PAGE_SHIFT)
+	if at >= len(c.pages) {
+		return SORTED_NUMBER_UNKNOWN
+	}
+	page := &c.pages[at]
+	off := id & (SORTED_PAGE_SIZE - 1)
+	if off >= page.held {
+		return SORTED_NUMBER_UNKNOWN
+	}
+	return ([^]u64)(page.data)[off]
+}
+
+sorted_text :: #force_inline proc "contextless" (c: ^Sorted_Column, id: u32) -> u32 #no_bounds_check {
+	at := int(id >> SORTED_PAGE_SHIFT)
+	if at >= len(c.pages) {
+		return SORTED_UNKNOWN
+	}
+	page := &c.pages[at]
+	off := id & (SORTED_PAGE_SIZE - 1)
+	if off >= page.held {
+		return SORTED_UNKNOWN
+	}
+	return ([^]u32)(page.data)[off]
+}
+
+sorted_entry :: #force_inline proc "contextless" (c: ^Sorted_Column, state: u32) -> ^Sorted_Entry #no_bounds_check {
+	return &c.entries[state - SORTED_FIRST]
+}
+
+sorted_bytes :: proc "contextless" (ix: ^Index) -> (pages, texts: int) {
+	s := ix.sorted
+	if s == nil {
+		return
+	}
+	for &c in s.columns {
+		for &page in c.pages {
+			pages += int(page.held) * sorted_width(&c)
+		}
+		pages += cap(c.pages) * size_of(Sorted_Page)
+		for &entry in c.entries {
+			if entry.refs == 0 {
+				continue
+			}
+			texts += len(entry.raw)
+			if !entry.shared {
+				texts += len(entry.folded)
+			}
+		}
+		texts += cap(c.entries) * size_of(Sorted_Entry)
+	}
+	return
 }
