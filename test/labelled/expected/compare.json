@@ -1,0 +1,5 @@
+{
+ "runner": "compare",
+ "description": "Steps of the vector set reply comparison that fail on the labelled server; labels-off has none.",
+ "categories": []
+}
