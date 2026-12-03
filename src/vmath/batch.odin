@@ -37,6 +37,33 @@ put :: #force_inline proc "contextless" (k: ^Kernel_Set, family: Family, elem: E
 	k[family].span[elem][metric] = nil
 }
 
+batch_kernels :: proc "contextless" (k: ^Kernel_Set) {
+	put(k, .Vector_Set, .F32, .Cosine, distance_f32_base)
+	put(k, .Vector_Set, .Int8, .Cosine, distance_i8_base)
+	put(k, .Vector_Set, .Bin, .Cosine, distance_bin_base)
+	put(k, .Search, .F32, .L2, qe_f32_l2)
+	put(k, .Search, .F32, .IP, qe_f32_ip)
+	put(k, .Search, .F32, .Cosine, qe_f32_ip)
+	put(k, .Search, .F16, .L2, qe_f16_l2)
+	put(k, .Search, .F16, .IP, qe_f16_ip)
+	put(k, .Search, .F16, .Cosine, qe_f16_ip)
+	put(k, .Search, .BF16, .L2, qe_bf16_l2)
+	put(k, .Search, .BF16, .IP, qe_bf16_ip)
+	put(k, .Search, .BF16, .Cosine, qe_bf16_ip)
+	put(k, .Search, .F64, .L2, qe_f64_l2)
+	put(k, .Search, .F64, .IP, qe_f64_ip)
+	put(k, .Search, .F64, .Cosine, qe_f64_ip)
+	put(k, .Search, .Int8, .L2, qe_i8_l2)
+	put(k, .Search, .Int8, .IP, qe_i8_ip)
+	put(k, .Search, .Int8, .Cosine, qe_i8_cosine)
+	put(k, .Search, .U8, .L2, qe_u8_l2)
+	put(k, .Search, .U8, .IP, qe_u8_ip)
+	put(k, .Search, .U8, .Cosine, qe_u8_cosine)
+	put_span(k, .F32, .L2, qe_f32_l2_span)
+	put_span(k, .F32, .IP, qe_f32_ip_span)
+	put_span(k, .F32, .Cosine, qe_f32_ip_span)
+}
+
 Arena_Query :: struct {
 	arena: ^Arena,
 	query: Query,

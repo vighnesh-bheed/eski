@@ -222,6 +222,18 @@ arena_insert_normalised :: proc(a: ^Arena, xn: []f32, norm: f32) -> (slot: u32, 
 	return
 }
 
+arena_insert_blob :: proc(a: ^Arena, blob: []u8) -> (slot: u32, err: runtime.Allocator_Error) {
+	if a.family != .Search || len(blob) != a.stride {
+		return NIL_SLOT, .Invalid_Argument
+	}
+	slot, err = arena_alloc(a)
+	if err != nil {
+		return
+	}
+	arena_set_blob(a, slot, blob)
+	return
+}
+
 arena_bytes :: #force_inline proc "contextless" (a: ^Arena, slot: u32) -> []u8 {
 	return a.vectors[int(slot) * a.stride:][:a.stride]
 }
@@ -290,6 +302,15 @@ arena_set_raw :: proc "contextless" (a: ^Arena, slot: u32, data: []u8, norm: f32
 	return true
 }
 
+arena_set_blob :: proc "contextless" (a: ^Arena, slot: u32, blob: []u8) -> bool {
+	if a.family != .Search || len(blob) != a.stride {
+		return false
+	}
+	aux := search_encode(a.elem, a.metric, blob, arena_bytes(a, slot))
+	a.norms[slot] = aux
+	return true
+}
+
 arena_decode :: proc "contextless" (a: ^Arena, slot: u32, out: []f32) {
 	if a.family != .Vector_Set {
 		return
@@ -345,6 +366,16 @@ query_encode_normalised :: proc "contextless" (a: ^Arena, xn: []f32, norm: f32, 
 	q.range = encode_normalised(a.elem, xn, buf[:a.stride])
 	q.aux = q.range
 	q.norm = norm
+	q.data = raw_data(buf)
+	return q, true
+}
+
+query_encode_blob :: proc "contextless" (a: ^Arena, blob: []u8, buf: []u8) -> (q: Query, ok: bool) {
+	if a.family != .Search || len(blob) != a.stride || !query_buffer_ok(a, buf) {
+		return
+	}
+	q.aux = search_encode(a.elem, a.metric, blob, buf[:a.stride])
+	q.norm = q.aux
 	q.data = raw_data(buf)
 	return q, true
 }

@@ -4,6 +4,20 @@ package vmath
 import "base:intrinsics"
 import "core:simd"
 
+avx2_kernels :: proc "contextless" (k: ^Kernel_Set) {
+	k[.Vector_Set].score[.F32][.Cosine] = score_f32_avx2
+	k[.Vector_Set].score[.Int8][.Cosine] = score_i8_avx2
+	k[.Vector_Set].score[.Bin][.Cosine] = score_bin_avx2
+	for &f in k {
+		f.dot_f32 = dot_f32_fast_avx2
+		f.dot_f32_exact = dot_f32_exact_avx2
+		f.dot_i8 = dot_i8_avx2
+		f.dot_u8 = dot_u8_avx2
+		f.hamming = hamming_avx2
+	}
+	search_avx2_kernels(k)
+}
+
 @(enable_target_feature = "avx2,fma,-slow-unaligned-mem-32")
 dot_f32_exact_avx2 :: proc "contextless" (a: [^]f32, b: [^]f32, n: int) -> f32 #no_bounds_check {
 	if n < F32_WIDE_MIN {

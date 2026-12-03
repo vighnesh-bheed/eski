@@ -110,6 +110,54 @@ best_level :: proc "contextless" (cpu: Cpu) -> Level {
 	return .Base
 }
 
+kernel_set :: proc "contextless" (level: Level) -> (k: Kernel_Set) {
+	base_kernels(&k)
+	when ODIN_ARCH == .amd64 {
+		if level >= .Avx2 {
+			avx2_kernels(&k)
+		}
+		if level == .Avx_Vnni {
+			vnni_kernels(&k)
+		}
+		if level == .Avx_Vnni_Int8 {
+			vnni_int8_kernels(&k)
+		}
+	}
+	when WIDE_SUMS {
+		wide_kernels(&k)
+	}
+	for family in Family {
+		k[family].level = level
+		k[family].family = family
+	}
+	return
+}
+
+kernels_for :: proc "contextless" (level: Level, family := Family.Vector_Set) -> Kernels {
+	set := kernel_set(level)
+	return set[family]
+}
+
 family_kernels :: proc "contextless" (family: Family) -> ^Kernels {
 	return &search_kernels if family == .Search else &kernels
+}
+
+use_level :: proc "contextless" (level: Level) {
+	set := kernel_set(level)
+	kernels = set[.Vector_Set]
+	search_kernels = set[.Search]
+}
+
+select_kernels :: proc "contextless" (level: Level) -> bool {
+	if !level_supported(level, cpu_detect()) {
+		return false
+	}
+	use_level(level)
+	return true
+}
+
+@(init)
+init_kernels :: proc "contextless" () {
+	BASE_KERNELS = kernels_for(.Base)
+	use_level(best_level(cpu_detect()))
 }

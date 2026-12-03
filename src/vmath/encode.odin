@@ -159,3 +159,41 @@ bin_padding_clear :: proc "contextless" (words: []u64, dim: int) -> bool {
 fma_f32 :: #force_inline proc "contextless" (a: f32, b: f32, c: f32) -> f32 {
 	return intrinsics.fused_mul_add(a, b, c)
 }
+
+store_number :: proc "contextless" (elem: Elem, blob: []u8, i: int, n: f64) -> bool {
+	switch elem {
+	case .F64:
+		f64_view(blob)[i] = n
+	case .F32:
+		f := f32(n)
+		if math.is_inf(f) {
+			return false
+		}
+		f32_view(blob)[i] = f
+	case .F16:
+		f := f16(n)
+		if math.is_inf(f64(f)) {
+			return false
+		}
+		u16_view(blob)[i] = transmute(u16)f
+	case .BF16:
+		bits := f32_to_bf16_rne(f32(n))
+		if bits & 0x7fff >= 0x7f80 {
+			return false
+		}
+		u16_view(blob)[i] = bits
+	case .Int8:
+		if n < -128 || n > 127 {
+			return false
+		}
+		blob[i] = u8(i8(n))
+	case .U8:
+		if n < 0 || n > 255 {
+			return false
+		}
+		blob[i] = u8(n)
+	case .Bin:
+		return false
+	}
+	return true
+}
