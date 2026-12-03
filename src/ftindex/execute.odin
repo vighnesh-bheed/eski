@@ -885,6 +885,56 @@ result_init :: proc(r: ^Result, allocator: runtime.Allocator) {
 	r.yields = make([dynamic]Yield, allocator)
 }
 
+execute :: proc(ix: ^Index, parsed: ^ftq.Parsed, options: Execute_Options, allocator := context.allocator) -> (result: Result, err: Error, query_err: ftq.Error) {
+	opts := options
+	result_init(&result, allocator)
+	indexes := view_indexes(&opts)
+	if !view_includes(indexes, ix) {
+		return result, .None, {}
+	}
+	if execution_timed_out(&opts) {
+		return result, .Timeout, {}
+	}
+	if !view_has_live_counts(indexes, opts.visibility) {
+		return result, .Unsupported, {}
+	}
+	if parsed == nil || parsed.query.root == ftq.NO_NODE {
+		return result, .None, {}
+	}
+	session: Session
+	b: Builder
+	builder_init(&b, ix, parsed, &opts, &session, &result)
+	if !validate_tree(&b, parsed.query.root) {
+		return result, b.err, b.query_err
+	}
+	if opts.ordered && opts.unscored && !opts.explain_scores && !opts.track_matches {
+		b.walk = order_numbers(&b)
+		for node in parsed.query.nodes {
+			if node.kind == .Vector {
+				b.walk = nil
+			}
+		}
+	}
+	root: Built
+	if top := ftq.node_get(b.q, parsed.query.root); b.walk != nil && walk_range(&b, top) {
+		b.range_lo, b.range_hi = range_bounds(top.min, top.max, top.min_open, top.max_open)
+		b.ranged = mark_worth(&b, f64(range_span(b.walk, b.range_lo, b.range_hi)))
+	}
+	if b.ranged {
+		root = all_docs(&b, .Filter)
+	} else {
+		root = build(&b, parsed.query.root)
+	}
+	if !check_deadline(&b) {
+		return result, b.err, b.query_err
+	}
+	if root.cursor == nil {
+		return result, .None, {}
+	}
+	re, rqe := run_root(&b, root.cursor)
+	return result, re, rqe
+}
+
 order_numbers :: proc(b: ^Builder) -> ^numindex.Index {
 	field := b.opts.order_field
 	if !b.opts.ordered || b.limit <= 0 || field < 0 || field >= len(b.ix.slots) {
@@ -1124,6 +1174,123 @@ emit_marked :: proc(r: ^Result, words: []u64, total: int) -> Error {
 		}
 	}
 	return .None
+}
+
+run_root :: proc(b: ^Builder, root: ^retrieve.Cursor) -> (err: Error, query_err: ftq.Error) {
+	ix := b.ix
+	r := b.result
+	plain := b.opts.unscored && b.knn == nil && !b.opts.explain_scores && !b.opts.track_matches
+	keep_all := b.limit < 0
+	if b.opts.ordered {
+		if b.walk != nil && (b.ranged || (plain && mark_worth(b, retrieve.estimate(root)))) {
+			return run_ordered(b, root, b.walk)
+		}
+		keep_all = true
+	} else if b.limit > 0 {
+		plain = false
+	}
+	if plain && b.limit == 0 && !keep_all {
+		total := count_candidates(b, root)
+		if !check_deadline(b) {
+			return .Timeout, {}
+		}
+		r.total = total
+		return .None, {}
+	}
+	top: retrieve.Top_K
+	if !keep_all && !plain {
+		if retrieve.top_k_init(&top, b.limit, b.a) != .None {
+			return .Out_Of_Memory, {}
+		}
+	}
+	s := retrieve.Scoring{scorer = b.scorer}
+	trace_arena: mem.Dynamic_Arena
+	trace_allocator: mem.Allocator
+	if !b.custom && (legacy_scorer(b.opts.scorer_kind) || b.opts.explain_scores) {
+		mem.dynamic_arena_init(&trace_arena, b.result.allocator, b.result.allocator)
+		trace_allocator = mem.dynamic_arena_allocator(&trace_arena)
+	}
+	defer if trace_allocator.procedure != nil {
+		mem.dynamic_arena_destroy(&trace_arena)
+	}
+	matches := make([dynamic]string, b.a) if b.opts.track_matches else nil
+	if b.opts.track_matches {
+		s.matches = &matches
+	}
+	total := 0
+	for check_deadline(b) {
+		d := retrieve.next(root)
+		if d == retrieve.END {
+			break
+		}
+		doc := doctable.get(&ix.docs, d)
+		if !execution_accepts(ix, b.opts, d, doc) {
+			continue
+		}
+		if plain {
+			total += 1
+			if keep_all || len(r.hits) < b.limit {
+				if _, e := append(&r.hits, Hit{doc = d, score = 0, distance = math.nan_f64()}); e != nil {
+					return .Out_Of_Memory, {}
+				}
+			}
+			continue
+		}
+		s.doc = scoring_document(doc, d)
+		execute_note(.Scored)
+		value, explanation := score_document(b, &s, root, doc.key, trace_allocator)
+		if trace_allocator.procedure != nil {
+			mem.dynamic_arena_reset(&trace_arena)
+		}
+		if b.opts.explain_scores {
+			if r.explanations == nil {
+				r.explanations = make(map[u32]retrieve.Explanation, b.a)
+			}
+			r.explanations[d] = explanation
+		}
+		if len(matches) != 0 {
+			save_matches(b, d, matches[:])
+			clear(&matches)
+		}
+		total += 1
+		if keep_all {
+			if _, e := append(&r.hits, Hit{doc = d, score = value, distance = math.nan_f64()}); e != nil {
+				return .Out_Of_Memory, {}
+			}
+		} else if retrieve.top_k_push(&top, d, value) != .None {
+			return .Out_Of_Memory, {}
+		}
+	}
+	if !check_deadline(b) {
+		return .Timeout, {}
+	}
+	r.total = total
+	if plain {
+		return .None, {}
+	}
+	if keep_all {
+		sort_result(r.hits[:])
+	} else {
+		ranked := make([dynamic]retrieve.Ranked, b.a)
+		if retrieve.top_k_results(&top, &ranked) != .None {
+			return .Out_Of_Memory, {}
+		}
+		for x in ranked {
+			append(&r.hits, Hit{doc = x.doc, score = x.score, distance = math.nan_f64()})
+		}
+	}
+	if b.knn != nil && root == &b.knn.base {
+		r.knn = true
+		r.knn_field = b.knn.field
+		r.knn_alias = b.knn.alias
+		for &h in r.hits {
+			h.distance = knn_distance(b.knn, h.doc)
+		}
+	}
+	if !check_deadline(b) {
+		return .Timeout, {}
+	}
+	return .None, {}
 }
 
 sort_result :: proc(hits: []Hit) {

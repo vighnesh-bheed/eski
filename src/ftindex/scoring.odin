@@ -1,5 +1,6 @@
 package ftindex
 
+import "base:intrinsics"
 import "core:c/libc"
 import "core:fmt"
 import "core:mem"
@@ -200,6 +201,62 @@ legacy_scorer :: proc "contextless" (type: Scorer_Kind) -> bool {
 }
 
 Payload_Proc :: #type proc(ctx: rawptr, ix: ^Index, doc: u32, key: string) -> string
+
+score_document :: proc(b: ^Builder, s: ^retrieve.Scoring, root: ^retrieve.Cursor, doc_key: string, trace_allocator: mem.Allocator) -> (score: f64, explanation: retrieve.Explanation) {
+	if b.custom {
+		return retrieve.finish(s, retrieve.score(root, s), root), {}
+	}
+	kind := b.opts.scorer_kind
+	if kind == .Bm25std && !b.opts.explain_scores {
+		return retrieve.score(root, s) * f64(s.doc.score), {}
+	}
+	trace: retrieve.Score_Trace_Context
+	trace.track_positions = legacy_scorer(kind)
+	trace.explain = b.opts.explain_scores
+	trace.allocator = trace_allocator
+	if trace.track_positions || b.opts.explain_scores {
+		trace.nodes = make([dynamic]retrieve.Score_Trace, trace.allocator)
+		s.trace = &trace
+	}
+	defer s.trace = nil
+	total := retrieve.score(root, s)
+	state := (^Scorer_State)(b.scorer.ctx)
+	slop := retrieve.trace_slop(trace.nodes[:], trace.allocator) if trace.track_positions else 1
+	norm := max(s.doc.length if kind == .Tfidf_Docnorm else s.doc.max_frequency, 1)
+	payload: string
+	bits := -1
+	switch kind {
+	case .Hamming:
+		if b.opts.view != nil && b.opts.view.payload != nil {
+			payload = b.opts.view.payload(b.opts.view.ctx, b.ix, s.doc.id, doc_key)
+		}
+		if len(payload) != len(b.opts.payload) || len(payload) == 0 {
+			score = 0
+		} else {
+			bits = 0
+			for ch, i in transmute([]u8)payload {
+				bits += int(intrinsics.count_ones(ch ~ b.opts.payload[i]))
+			}
+			score = 1 / f64(bits + 1)
+		}
+	case .Docscore:
+		score = f64(s.doc.score)
+	case .Dismax:
+		score = total
+	case .Tfidf, .Tfidf_Docnorm:
+		score = total * f64(s.doc.score) / f64(norm) / f64(slop)
+	case .Bm25:
+		score = total * f64(s.doc.score) / f64(slop)
+	case .Tanh:
+		score = libc.tanh(total * f64(s.doc.score) / state.tanh_factor)
+	case .Bm25std, .Norm:
+		score = total * f64(s.doc.score)
+	}
+	if b.opts.explain_scores {
+		explanation = scorer_explanation(state, &s.doc, norm, slop, bits, len(payload), score, total, trace.nodes[:], b.a)
+	}
+	return score, explanation
+}
 
 explanation_children :: proc(out: ^retrieve.Explanation, children: ..retrieve.Explanation) {
 	out.children = make([]retrieve.Explanation, len(children), context.allocator)
