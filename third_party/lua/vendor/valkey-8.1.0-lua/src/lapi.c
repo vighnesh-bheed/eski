@@ -677,7 +677,6 @@ LUA_API void lua_rawset (lua_State *L, int idx) {
   if (hvalue(t)->readonly)
     luaG_runerror(L, "Attempt to modify a readonly table");
   setobj2t(L, luaH_set(L, hvalue(t), L->top-2), L->top-1);
-  luaH_tagmethodscope(L, hvalue(t), L->top-2);
   luaC_barriert(L, hvalue(t), L->top-1);
   L->top -= 2;
   lua_unlock(L);
@@ -914,7 +913,7 @@ LUA_API int lua_gc (lua_State *L, int what, int data) {
       break;
     }
     case LUA_GCRESTART: {
-      g->GCthreshold = luaC_bytes(g);
+      g->GCthreshold = g->totalbytes;
       break;
     }
     case LUA_GCCOLLECT: {
@@ -932,11 +931,11 @@ LUA_API int lua_gc (lua_State *L, int what, int data) {
     }
     case LUA_GCSTEP: {
       lu_mem a = (cast(lu_mem, data) << 10);
-      if (a <= luaC_bytes(g))
-        g->GCthreshold = luaC_bytes(g) - a;
+      if (a <= g->totalbytes)
+        g->GCthreshold = g->totalbytes - a;
       else
         g->GCthreshold = 0;
-      while (g->GCthreshold <= luaC_bytes(g)) {
+      while (g->GCthreshold <= g->totalbytes) {
         luaC_step(L);
         if (g->gcstate == GCSpause) {  /* end of cycle? */
           res = 1;  /* signal it */

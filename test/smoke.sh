@@ -3,20 +3,10 @@ set -u
 cd "$(dirname "$0")/.."
 
 PORT="${ESKI_SMOKE_PORT:-6399}"
-IMAGE="${ESKI_REDIS_IMAGE:-docker.io/library/redis:7.4.11@sha256:44960b3100c48159a66d28c18b0588c193492e25f7551d60e51dd464fc3eca5b}"
+IMAGE="${ESKI_REDIS_IMAGE:-docker.io/library/redis:7}"
 EXTERNAL="${ESKI_SMOKE_EXTERNAL:-0}"
 BENCH="${ESKI_SMOKE_BENCH:-0}"
 KEYSPACE_THREADS="${ESKI_SMOKE_KEYSPACE_THREADS:-0}"
-COMPUTE_THREADS="${ESKI_SMOKE_COMPUTE_THREADS:-0}"
-for threads_value in "$KEYSPACE_THREADS" "$COMPUTE_THREADS"; do
-	case "$threads_value" in
-		''|*[!0-9]*) printf 'ESKI_SMOKE_KEYSPACE_THREADS and ESKI_SMOKE_COMPUTE_THREADS take a number from 0 through 64\n' >&2; exit 1 ;;
-	esac
-done
-COMPUTE_ARGS=()
-if [ "$COMPUTE_THREADS" != 0 ]; then
-	COMPUTE_ARGS=(--compute-threads "$COMPUTE_THREADS")
-fi
 BINARY="${ESKI_SMOKE_BINARY:-./bin/eski}"
 if [ -n "${ESKI_SMOKE_BINARY:-}" ] && [ ! -x "$BINARY" ]; then
 	printf 'ESKI_SMOKE_BINARY is not executable: %s\n' "$BINARY" >&2
@@ -35,17 +25,11 @@ MIGRATE_PID=""
 MIGRATE_REF_OUTPUT=""
 MC_PORT="${ESKI_SMOKE_MC_PORT:-11311}"
 MC_REF_PORT="${ESKI_SMOKE_MC_REF_PORT:-11312}"
-MC_IMAGE="${ESKI_MEMCACHED_IMAGE:-docker.io/library/memcached:1.6@sha256:a395a1bcf5e0e2b0fa4a0142e12b4e24a2320ba4b7c6ffa8655a1a86e8f29dee}"
+MC_IMAGE="${ESKI_MEMCACHED_IMAGE:-docker.io/library/memcached:1.6}"
 MC_REF_CONTAINER="eski-smoke-mcref-$$"
 MC_REF_CLOCK_SETTLE_SECONDS=3
-VSET="${ESKI_SMOKE_VSET:-1}"
-VSET_REF_PORT="${ESKI_SMOKE_VSET_REF_PORT:-$((PORT + 30))}"
-VSET_IMAGE="${ESKI_VSET_IMAGE:-docker.io/library/redis@sha256:f245f4c83b84a9e9a0588da1c9456e579455310f0945d5db52cd2ba27f2000cc}"
-VSET_REF_CONTAINER="eski-smoke-vset-$$"
 LOG="$(mktemp -t eski-smoke.XXXXXX)"
 PERSIST_DIR="$(mktemp -d -t eski-smoke-rdb.XXXXXX)"
-FULL_DIR="${ESKI_SMOKE_FULL_DIR:-}"
-LOGIN_RULES="${ESKI_SMOKE_LOGIN_RULES:-}"
 
 cleanup() {
 	if [ -n "$SERVER_PID" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
@@ -64,7 +48,6 @@ cleanup() {
 	docker rm -f "$REF_CONTAINER" >/dev/null 2>&1
 	docker rm -f "$MC_REF_CONTAINER" >/dev/null 2>&1
 	docker rm -f "$ACL_REF_CONTAINER" >/dev/null 2>&1
-	docker rm -f "$VSET_REF_CONTAINER" >/dev/null 2>&1
 	rm -f "$LOG"
 	chmod -R u+rwx "$PERSIST_DIR" 2>/dev/null
 	rm -rf "$PERSIST_DIR"
@@ -96,18 +79,6 @@ fail() {
 	echo "FAIL: $1"
 	echo "  expected: $(printf '%q' "$2")"
 	echo "  got:      $(printf '%q' "$3")"
-}
-
-keep_full() {
-	local file
-	if [ -z "$FULL_DIR" ]; then
-		FULL_DIR="$(mktemp -d -t eski-smoke-full.XXXXXX)" || return 0
-	fi
-	mkdir -p "$FULL_DIR" || return 0
-	file="$FULL_DIR/$(printf '%s' "$1" | tr -c 'A-Za-z0-9.-' '_')"
-	printf '%s\n' "$2" >"$file.expected"
-	printf '%s\n' "$3" >"$file.got"
-	echo "  full:     $file.expected $file.got"
 }
 
 expect() {
@@ -209,7 +180,7 @@ if [ "$EXTERNAL" != "1" ]; then
 	if [ ! -x "$BINARY" ]; then
 		./build.sh || exit 1
 	fi
-	"$BINARY" --port "$PORT" --bind 127.0.0.1 --enable-debug-command yes --dir "$PERSIST_DIR" --memcached-port "$MC_PORT" --keyspace-threads "$KEYSPACE_THREADS" "${COMPUTE_ARGS[@]}" >"$LOG" 2>&1 &
+	"$BINARY" --port "$PORT" --enable-debug-command yes --dir "$PERSIST_DIR" --memcached-port "$MC_PORT" --keyspace-threads "$KEYSPACE_THREADS" >"$LOG" 2>&1 &
 	SERVER_PID=$!
 fi
 
@@ -549,7 +520,7 @@ expect_match "info keyspace drops emptied databases" $'^# Keyspace\r?\ndb12:keys
 expect "flushall after active expiry" "OK" flushall
 if [ -x "$BINARY" ]; then
 	for bad in 0:"argument must be between 1 and 2147483647 inclusive" 1025:"eski supports at most 1024 databases" x:"argument couldn't be parsed into an integer"; do
-		got="$("$BINARY" --port "$PORT" --databases "${bad%%:*}" --bind 127.0.0.1 2>&1)"
+		got="$("$BINARY" --port "$PORT" --databases "${bad%%:*}" 2>&1)"
 		rc=$?
 		want="$(printf '\n*** FATAL CONFIG FILE ERROR (eski 0.1.0) ***\nReading the configuration file, at line 3\n>>> '"'"'databases "%s"'"'"'\n%s' "${bad%%:*}" "${bad#*:}")"
 		if [ "$rc" == "1" ] && [ "$got" == "$want" ]; then pass; else fail "databases option rejects ${bad%%:*}" "exit 1 with $want" "$rc $got"; fi
@@ -2225,46 +2196,12 @@ expect_same_migrate() {
 }
 
 PUBSUB_CASES_PY="$(cat <<'PY'
-import re
 import socket
 import sys
 import time
 
 SETTLE = 0.05
-WAIT = 10
-FLUSH = re.compile(r"(?im)^flush(all|db)\b")
 BIG = "x" * 20000
-
-
-def frame_end(buf, pos):
-    nl = buf.find(b"\r\n", pos)
-    if nl < 0:
-        return None
-    kind = buf[pos:pos + 1]
-    if kind not in (b"$", b"=", b"!", b"*", b"~", b">", b"%", b"|"):
-        return nl + 2
-    n = int(buf[pos + 1:nl])
-    if n < 0:
-        return nl + 2
-    if kind in (b"$", b"=", b"!"):
-        return nl + 4 + n if len(buf) >= nl + 4 + n else None
-    pos = nl + 2
-    for _ in range(2 * n if kind in (b"%", b"|") else n):
-        pos = frame_end(buf, pos)
-        if pos is None:
-            return None
-    return pos
-
-
-def replies(buf):
-    count = pos = 0
-    while True:
-        end = frame_end(buf, pos)
-        if end is None:
-            return count
-        if buf[pos:pos + 1] not in (b">", b"|"):
-            count += 1
-        pos = end
 
 
 class Conn:
@@ -2272,7 +2209,6 @@ class Conn:
         self.s = socket.create_connection(("127.0.0.1", port))
         self.s.setblocking(False)
         self.out = b""
-        self.sent = b""
         self.eof = False
         self.closed = False
 
@@ -2299,22 +2235,6 @@ class Conn:
             except BlockingIOError:
                 self.drain()
                 time.sleep(0.001)
-
-    def request(self, text):
-        self.send(text)
-        self.sent += text.encode("latin1")
-
-    def settle(self, port, notes):
-        want = self.sent.count(b"\r\n")
-        end = time.time() + WAIT
-        self.drain()
-        got = replies(self.out)
-        while got < want and not self.eof and time.time() < end:
-            time.sleep(0.002)
-            self.drain()
-            got = replies(self.out)
-        if got != want:
-            notes.append("flush step on port %d has %d replies for %d requests" % (port, got, want))
 
     def wait_for(self, marker):
         end = time.time() + 3
@@ -2368,18 +2288,15 @@ def run(port, steps):
             c.send("HELLO 3\r\n")
             c.wait_for(b"$7\r\nmodules\r\n*0\r\n")
             c.out = b""
-            c.sent = b""
         elif op == "send":
-            conns[step[1]].request(step[2])
-            if FLUSH.search(step[2]):
-                conns[step[1]].settle(port, notes)
+            conns[step[1]].send(step[2])
         elif op == "close":
             conns[step[1]].s.close()
             conns[step[1]].closed = True
         elif op == "redir":
             ident = conns[step[2]].bulk_int("CLIENT ID\r\n")
             ids.append(ident)
-            conns[step[1]].request("CLIENT TRACKING on REDIRECT %d%s\r\n" % (ident, step[3]))
+            conns[step[1]].send("CLIENT TRACKING on REDIRECT %d%s\r\n" % (ident, step[3]))
         elif op == "sleep":
             time.sleep(step[1])
         elif op == "info":
@@ -2703,7 +2620,7 @@ PY
 )"
 
 expect_same_pubsub() {
-	local mine theirs name proto want got label n=0
+	local mine theirs name proto want got n=0
 	mine="$(python3 -I -c "$PUBSUB_CASES_PY" "$PORT" 2>&1)"
 	theirs="$(python3 -I -c "$PUBSUB_CASES_PY" "$REF_PORT" 2>&1)"
 	while IFS=$'\t' read -r name proto want; do
@@ -2712,9 +2629,7 @@ expect_same_pubsub() {
 		if [ -n "$want" ] && [ "$got" == "$want" ]; then
 			pass
 		else
-			label="$(proto_label "pubsub raw socket bytes for $name" "$proto") differ from redis"
-			fail "$label" "${want:0:400}" "${got:0:400}"
-			keep_full "$label" "$want" "$got"
+			fail "$(proto_label "pubsub raw socket bytes for $name" "$proto") differ from redis" "${want:0:400}" "${got:0:400}"
 		fi
 	done <<<"$theirs"
 	if [ "$n" -ne 28 ]; then
@@ -2729,39 +2644,6 @@ import sys
 import time
 
 SETTLE = 0.04
-WAIT = 10
-FLUSH = re.compile(r"(?im)^flush(all|db)\b")
-
-
-def frame_end(buf, pos):
-    nl = buf.find(b"\r\n", pos)
-    if nl < 0:
-        return None
-    kind = buf[pos:pos + 1]
-    if kind not in (b"$", b"=", b"!", b"*", b"~", b">", b"%", b"|"):
-        return nl + 2
-    n = int(buf[pos + 1:nl])
-    if n < 0:
-        return nl + 2
-    if kind in (b"$", b"=", b"!"):
-        return nl + 4 + n if len(buf) >= nl + 4 + n else None
-    pos = nl + 2
-    for _ in range(2 * n if kind in (b"%", b"|") else n):
-        pos = frame_end(buf, pos)
-        if pos is None:
-            return None
-    return pos
-
-
-def replies(buf):
-    count = pos = 0
-    while True:
-        end = frame_end(buf, pos)
-        if end is None:
-            return count
-        if buf[pos:pos + 1] not in (b">", b"|"):
-            count += 1
-        pos = end
 
 
 class Conn:
@@ -2769,7 +2651,6 @@ class Conn:
         self.s = socket.create_connection(("127.0.0.1", port))
         self.s.setblocking(False)
         self.out = b""
-        self.sent = b""
         self.eof = False
         self.closed = False
         self.id = self.ask_int(b"CLIENT ID\r\n")
@@ -2796,22 +2677,6 @@ class Conn:
             except BlockingIOError:
                 self.drain()
                 time.sleep(0.001)
-
-    def request(self, data):
-        self.send(data)
-        self.sent += data
-
-    def settle(self, port, notes):
-        want = self.sent.count(b"\r\n")
-        end = time.time() + WAIT
-        self.drain()
-        got = replies(self.out)
-        while got < want and not self.eof and time.time() < end:
-            time.sleep(0.002)
-            self.drain()
-            got = replies(self.out)
-        if got != want:
-            notes.append("flush step on port %d has %d replies for %d requests" % (port, got, want))
 
     def wait_for(self, marker):
         end = time.time() + 3
@@ -2877,14 +2742,11 @@ def run(port, steps):
             c.send(b"HELLO 3\r\n")
             c.wait_for(b"$7\r\nmodules\r\n*0\r\n")
             c.out = b""
-            c.sent = b""
         elif op == "send":
             text = step[2]
             for name, c in conns.items():
                 text = text.replace("{id:%s}" % name, str(c.id))
-            conns[step[1]].request(text.replace("\n", "\r\n").encode("latin1"))
-            if FLUSH.search(text):
-                conns[step[1]].settle(port, notes)
+            conns[step[1]].send(text.replace("\n", "\r\n").encode("latin1"))
         elif op == "close":
             conns[step[1]].s.close()
             conns[step[1]].closed = True
@@ -3400,7 +3262,7 @@ PY
 )"
 
 expect_same_transactions() {
-	local mine theirs name proto want got label n=0
+	local mine theirs name proto want got n=0
 	mine="$(python3 -I -c "$TX_CASES_PY" "$PORT" 2>&1)"
 	theirs="$(python3 -I -c "$TX_CASES_PY" "$REF_PORT" 2>&1)"
 	while IFS=$'\t' read -r name proto want; do
@@ -3409,9 +3271,7 @@ expect_same_transactions() {
 		if [ -n "$want" ] && [ "$got" == "$want" ]; then
 			pass
 		else
-			label="$(proto_label "transaction raw socket bytes for $name" "$proto") differ from redis"
-			fail "$label" "${want:0:400}" "${got:0:400}"
-			keep_full "$label" "$want" "$got"
+			fail "$(proto_label "transaction raw socket bytes for $name" "$proto") differ from redis" "${want:0:400}" "${got:0:400}"
 		fi
 	done <<<"$theirs"
 	if [ "$n" -ne 26 ]; then
@@ -3427,41 +3287,6 @@ import sys
 import time
 
 SETTLE = 0.05
-WAIT = 10
-FLUSH = re.compile(r"(?im)^flush(all|db)\b")
-RESTORE = sys.argv[2] if len(sys.argv) > 2 else ""
-DEFAULT_RESET = re.compile(r"(?im)^ACL SETUSER default reset\b[^\r\n]*")
-
-
-def frame_end(buf, pos):
-    nl = buf.find(b"\r\n", pos)
-    if nl < 0:
-        return None
-    kind = buf[pos:pos + 1]
-    if kind not in (b"$", b"=", b"!", b"*", b"~", b">", b"%", b"|"):
-        return nl + 2
-    n = int(buf[pos + 1:nl])
-    if n < 0:
-        return nl + 2
-    if kind in (b"$", b"=", b"!"):
-        return nl + 4 + n if len(buf) >= nl + 4 + n else None
-    pos = nl + 2
-    for _ in range(2 * n if kind in (b"%", b"|") else n):
-        pos = frame_end(buf, pos)
-        if pos is None:
-            return None
-    return pos
-
-
-def replies(buf):
-    count = pos = 0
-    while True:
-        end = frame_end(buf, pos)
-        if end is None:
-            return count
-        if buf[pos:pos + 1] not in (b">", b"|"):
-            count += 1
-        pos = end
 
 
 def resp(*args):
@@ -3486,7 +3311,6 @@ class Conn:
         self.s = socket.create_connection(("127.0.0.1", port))
         self.s.setblocking(False)
         self.out = b""
-        self.sent = b""
         self.eof = False
         self.closed = False
 
@@ -3516,22 +3340,6 @@ class Conn:
             except (BrokenPipeError, ConnectionResetError):
                 self.out += b"<SENDERR>"
                 return
-
-    def request(self, text):
-        self.send(text)
-        self.sent += text.encode("latin1")
-
-    def settle(self, port, notes):
-        want = self.sent.count(b"\r\n")
-        end = time.time() + WAIT
-        self.drain()
-        got = replies(self.out)
-        while got < want and not self.eof and time.time() < end:
-            time.sleep(0.002)
-            self.drain()
-            got = replies(self.out)
-        if got != want:
-            notes.append("flush step on port %d has %d replies for %d requests" % (port, got, want))
 
     def wait_for(self, marker):
         end = time.time() + 3
@@ -3633,12 +3441,8 @@ def run(port, steps):
             c.send("HELLO 3\r\n")
             c.wait_for(b"$7\r\nmodules\r\n*0\r\n")
             c.out = b""
-            c.sent = b""
         elif op == "send":
-            text = DEFAULT_RESET.sub(lambda m: m.group(0) + " " + RESTORE, step[2]) if RESTORE else step[2]
-            conns[step[1]].request(text)
-            if FLUSH.search(step[2]):
-                conns[step[1]].settle(port, notes)
+            conns[step[1]].send(step[2])
         elif op == "close":
             conns[step[1]].s.close()
             conns[step[1]].closed = True
@@ -3689,12 +3493,8 @@ def run(port, steps):
             ok = all(ch in "0123456789abcdef" for ch in items) and not items.startswith("-")
             notes.append("genpass %s len=%d hex=%s" % (step[2], len(items), ok) if not items.startswith("-") else "genpass %s %s" % (step[2], items))
         elif op == "cat":
-            if step[2]:
-                items = sorted(x for x in conns[step[1]].array("ACL CAT " + step[2] + "\r\n")
-                               if x.split("|")[0] not in ("label", "context", "owners") and not x.lower().startswith(("ft.", "json.")))
-            else:
-                items = [x for x in conns[step[1]].array("ACL CAT\r\n") if x not in ("search", "json")]
-            notes.append("cat %s %s" % (step[2], ",".join(items)))
+            items = conns[step[1]].array("ACL CAT " + step[2] + "\r\n")
+            notes.append("cat %s %s" % (step[2], ",".join(sorted(items))))
         time.sleep(SETTLE)
         for c in conns.values():
             c.drain()
@@ -3993,7 +3793,7 @@ def pubsub_default(proto):
             "ACL GETUSER pd5", "ACL GETUSER pd1", "ACL LIST",
         )),
         ("send", "a", cmds(
-            "ACL HELP", "ACL HELP x", "ACL FOO", "ACL", "ACL CAT nosuch", "ACL CAT a b", "ACL WHOAMI",
+            "ACL HELP", "ACL HELP x", "ACL FOO", "ACL", "ACL CAT", "ACL CAT nosuch", "ACL CAT a b", "ACL WHOAMI",
             "ACL WHOAMI x", "ACL USERS", "ACL USERS x", "ACL LIST x", "ACL GETUSER", "ACL GETUSER a b", "ACL GENPASS x",
             "ACL GENPASS 0", "ACL GENPASS -1", "ACL GENPASS 4097", "ACL GENPASS 1 2", "ACL LOAD", "ACL SAVE", "ACL LOAD x",
             "ACL LOG 1 2", "ACL DELUSER", "ACL SETUSER", "acl whoami",
@@ -4003,7 +3803,6 @@ def pubsub_default(proto):
         ("genpass", "a", "ACL GENPASS 5"),
         ("genpass", "a", "ACL GENPASS 128"),
         ("genpass", "a", "ACL GENPASS 4096"),
-        ("cat", "a", ""),
         ("cat", "a", "keyspace"),
         ("cat", "a", "HASH"),
         ("cat", "a", "dangerous"),
@@ -4057,8 +3856,8 @@ PY
 )"
 
 expect_same_acl() {
-	local mine theirs name proto want got label n=0
-	mine="$(python3 -I -c "$ACL_CASES_PY" "$PORT" "$LOGIN_RULES" 2>&1)"
+	local mine theirs name proto want got n=0
+	mine="$(python3 -I -c "$ACL_CASES_PY" "$PORT" 2>&1)"
 	theirs="$(python3 -I -c "$ACL_CASES_PY" "$REF_PORT" 2>&1)"
 	while IFS=$'\t' read -r name proto want; do
 		n=$((n + 1))
@@ -4066,9 +3865,7 @@ expect_same_acl() {
 		if [ -n "$want" ] && [ "$got" == "$want" ]; then
 			pass
 		else
-			label="$(proto_label "acl raw socket bytes for $name" "$proto") differ from redis"
-			fail "$label" "${want:0:400}" "${got:0:400}"
-			keep_full "$label" "$want" "$got"
+			fail "$(proto_label "acl raw socket bytes for $name" "$proto") differ from redis" "${want:0:400}" "${got:0:400}"
 		fi
 	done <<<"$theirs"
 	if [ "$n" -ne 18 ]; then
@@ -4158,11 +3955,11 @@ expect_acl_files() {
 	printf 'user alice on #%s ~a* &chan -@all +get +set\nuser bob off nopass resetchannels (+get ~b*) (+set %%W~w*)\nuser default on nopass ~* &* +@all\n' "$hash" >"$adir/eski/users.acl"
 	cp "$adir/eski/users.acl" "$adir/ref/users.acl"
 	startup="$adir/acl-file-startup"
-	"$BINARY" --port "$jport" --bind 127.0.0.1 --dir "$adir/eski" --aclfile users.acl >"$startup.eski.log" 2>&1 &
+	"$BINARY" --port "$jport" --dir "$adir/eski" --aclfile users.acl >"$startup.eski.log" 2>&1 &
 	jpid=$!
 	ACL_SERVER_PID="$jpid"
 	launched=0
-	if docker run -d --name "$name" --network=host --user "$(id -u):$(id -g)" -v "$adir/ref:/data" "$IMAGE" redis-server --port "$rport" --bind 127.0.0.1 --dir /data --aclfile users.acl --save "" --appendonly no >"$startup.run.log" 2>&1; then launched=1; fi
+	if docker run -d --name "$name" --network=host --user "$(id -u):$(id -g)" -v "$adir/ref:/data" "$IMAGE" redis-server --port "$rport" --dir /data --aclfile users.acl --save "" --appendonly no >"$startup.run.log" 2>&1; then launched=1; fi
 	if ! acl_pair_ready "ACL file" "$jport" "$rport" "$jpid" "$name" "$startup" "$launched"; then
 		acl_stop_pair "$jpid" "$name" "$startup"
 		return
@@ -4191,11 +3988,11 @@ expect_acl_files() {
 	printf 'requirepass secret\nuser dave on >pw ~d* +@read\nuser eve off nopass (+get ~e*)\n' >"$adir/eski/acl.conf"
 	cp "$adir/eski/acl.conf" "$adir/ref/acl.conf"
 	startup="$adir/acl-config-startup"
-	"$BINARY" "$adir/eski/acl.conf" --port "$jport" --bind 127.0.0.1 --dir "$adir/eski" >"$startup.eski.log" 2>&1 &
+	"$BINARY" "$adir/eski/acl.conf" --port "$jport" --dir "$adir/eski" >"$startup.eski.log" 2>&1 &
 	jpid=$!
 	ACL_SERVER_PID="$jpid"
 	launched=0
-	if docker run -d --name "$name" --network=host --user "$(id -u):$(id -g)" -v "$adir/ref:/data" "$IMAGE" redis-server /data/acl.conf --port "$rport" --bind 127.0.0.1 --dir /data --save "" --appendonly no >"$startup.run.log" 2>&1; then launched=1; fi
+	if docker run -d --name "$name" --network=host --user "$(id -u):$(id -g)" -v "$adir/ref:/data" "$IMAGE" redis-server /data/acl.conf --port "$rport" --dir /data --save "" --appendonly no >"$startup.run.log" 2>&1; then launched=1; fi
 	if ! acl_pair_ready "configuration file" "$jport" "$rport" "$jpid" "$name" "$startup" "$launched" -a secret --no-auth-warning; then
 		acl_stop_pair "$jpid" "$name" "$startup"
 		return
@@ -4207,8 +4004,8 @@ expect_acl_files() {
 	printf 'user alice on +nocmd\n' >"$adir/eski/bad.acl"
 	cp "$adir/eski/bad.acl" "$adir/ref/bad.acl"
 	for args in "3|--user foo on badrule" "3|--user foo on --user foo off" "3|--user default on --user default off" "3|--user foo (on" "3|--user" "2|--user foo on +nocmd" "1|--aclfile bad.acl" "1|--aclfile bad.acl --user foo on" "1|--aclfile nofile.acl"; do
-		got="$(timeout 5 "$BINARY" --port "$jport" --bind 127.0.0.1 --dir "$adir/eski" ${args#*|} 2>&1 | acl_log_tail "${args%%|*}")"
-		want="$(timeout 20 docker run --rm --network=none --user "$(id -u):$(id -g)" -v "$adir/ref:/data" "$IMAGE" redis-server --port 0 --bind 127.0.0.1 --dir /data ${args#*|} 2>&1 | grep -v 'Configured to not listen anywhere' | acl_log_tail "${args%%|*}" | acl_eski_wording)"
+		got="$(timeout 5 "$BINARY" --port "$jport" --dir "$adir/eski" ${args#*|} 2>&1 | acl_log_tail "${args%%|*}")"
+		want="$(timeout 20 docker run --rm --network=none --user "$(id -u):$(id -g)" -v "$adir/ref:/data" "$IMAGE" redis-server --port 0 --dir /data ${args#*|} 2>&1 | grep -v 'Configured to not listen anywhere' | acl_log_tail "${args%%|*}" | acl_eski_wording)"
 		acl_same "startup with ${args#*|}" "$want" "$got"
 	done
 }
@@ -4222,7 +4019,7 @@ REF = int(sys.argv[2])
 MASKED = {"port", "dir", "bind"}
 OWN_DEFAULTS = {"syslog-ident": (b"eski", b"redis")}
 assert sorted(OWN_DEFAULTS) == ["syslog-ident"], "only syslog-ident carries Eski's own default; every other parameter must match the reference byte for byte"
-COMPUTE_DEFAULTS = {"compute-threads": str(int(sys.argv[5])).encode(), "compute-max-memory": b"134217728"}
+COMPUTE_DEFAULTS = {"compute-threads": b"0", "compute-max-memory": b"134217728"}
 COMPUTE_INFO = ("compute_threads_configured", "compute_threads_active", "compute_jobs_pending", "compute_memory_reserved",
                 "compute_jobs_submitted", "compute_jobs_completed", "compute_jobs_cancelled", "compute_sync_fallbacks", "compute_worker_nanoseconds")
 KEYSPACE_DEFAULTS = {"keyspace-threads": str(int(sys.argv[4])).encode(), "keyspace-max-memory": b"134217728"}
@@ -4397,7 +4194,7 @@ PY
 
 expect_config_parity() {
 	local got
-	got="$(timeout 300 python3 -I -c "$CONFIG_PY" "$PORT" "$REF_PORT" "$EXTERNAL" "$KEYSPACE_THREADS" "$COMPUTE_THREADS" 2>&1)"
+	got="$(timeout 300 python3 -I -c "$CONFIG_PY" "$PORT" "$REF_PORT" "$EXTERNAL" "$KEYSPACE_THREADS" 2>&1)"
 	if [ $? -eq 0 ]; then pass; else fail "CONFIG GET and SET of every parameter match redis" "no differences" "$got"; fi
 }
 
@@ -4411,13 +4208,13 @@ expect_config_files() {
 	mkdir -p "$cdir/eski" "$cdir/ref"
 	printf '# written by the smoke test\nport %s\n\nmaxmemory 100mb\nsave 900 1\nsave 300 10\nhash-max-ziplist-entries 20\nrename-command flushdb badger\ninclude %s\n' "$cport" "$cdir/eski/inc.conf" >"$cdir/eski/eski.conf"
 	printf 'hz 20\n' >"$cdir/eski/inc.conf"
-	"$BINARY" "$cdir/eski/eski.conf" --bind 127.0.0.1 --dir "$cdir/eski" >>"$LOG" 2>&1 &
+	"$BINARY" "$cdir/eski/eski.conf" --dir "$cdir/eski" >>"$LOG" 2>&1 &
 	cpid=$!
 	for _ in $(seq 1 50); do
 		[ "$(docker exec "$CLI_CONTAINER" redis-cli -p "$cport" ping 2>&1)" == "PONG" ] && break
 		sleep 0.1
 	done
-	got="$(printf 'CONFIG GET hz\nCONFIG GET save\nCONFIG GET hash-max-listpack-entries\nFLUSHDB\nBADGER\nDEBUG HELP\nCONFIG SET maxmemory 200mb notify-keyspace-events KEA hz 50\nCONFIG SET client-output-buffer-limit "normal 1mb 2kb 3"\nCONFIG SET maxmemory-clients 5%%\nCONFIG SET save "100 1 200 2"\nCONFIG SET latency-tracking-info-percentiles ""\nCONFIG SET shutdown-on-sigint "nosave now"\nCONFIG SET bind "127.0.0.1"\nCONFIG REWRITE\n' | docker exec -i "$CLI_CONTAINER" redis-cli -p "$cport" 2>&1)"
+	got="$(printf 'CONFIG GET hz\nCONFIG GET save\nCONFIG GET hash-max-listpack-entries\nFLUSHDB\nBADGER\nDEBUG HELP\nCONFIG SET maxmemory 200mb notify-keyspace-events KEA hz 50\nCONFIG SET client-output-buffer-limit "normal 1mb 2kb 3"\nCONFIG SET maxmemory-clients 5%%\nCONFIG SET save "100 1 200 2"\nCONFIG SET latency-tracking-info-percentiles ""\nCONFIG SET shutdown-on-sigint "nosave now"\nCONFIG SET bind "127.0.0.1 -::1"\nCONFIG REWRITE\n' | docker exec -i "$CLI_CONTAINER" redis-cli -p "$cport" 2>&1)"
 	want="$(printf 'hz\n20\nsave\n900 1 300 10\nhash-max-listpack-entries\n20\nERR unknown command '"'"'FLUSHDB'"'"', with args beginning with: \n\nOK\nERR DEBUG command not allowed. If the enable-debug-command option is set to "local", you can run it from a local connection, otherwise you need to set this option in the configuration file, and then restart the server.\n\nOK\nOK\nOK\nOK\nOK\nOK\nOK\nOK')"
 	if [ "$got" == "$want" ]; then pass; else fail "config file, include, rename-command and CONFIG REWRITE in eski" "$want" "$got"; fi
 	got="$(sed -n '1,9p' "$cdir/eski/eski.conf")"
@@ -4428,7 +4225,7 @@ expect_config_files() {
 	wait "$cpid" 2>/dev/null
 	sed -i -e '/^include /d' -e '/^rename-command /d' -e '/^dir /d' "$cdir/eski/eski.conf"
 	cp "$cdir/eski/eski.conf" "$cdir/ref/from-eski.conf"
-	if docker run -d --rm --name "$name" --network=host --user "$(id -u):$(id -g)" -v "$cdir/ref:/data" "$IMAGE" redis-server /data/from-eski.conf --port "$rport" --bind 127.0.0.1 --dir /data --protected-mode yes >/dev/null; then
+	if docker run -d --rm --name "$name" --network=host --user "$(id -u):$(id -g)" -v "$cdir/ref:/data" "$IMAGE" redis-server /data/from-eski.conf --port "$rport" --dir /data --protected-mode yes >/dev/null; then
 		for _ in $(seq 1 50); do
 			[ "$(docker exec "$CLI_CONTAINER" redis-cli -p "$rport" ping 2>&1)" == "PONG" ] && break
 			sleep 0.1
@@ -4439,7 +4236,7 @@ expect_config_files() {
 		want="$(config_conf_value "$rport")"
 		docker rm -f "$name" >/dev/null 2>&1
 		sed -i '/^dir /d' "$cdir/ref/from-eski.conf"
-		"$BINARY" "$cdir/ref/from-eski.conf" --port "$cport" --bind 127.0.0.1 --dir "$cdir/eski" >>"$LOG" 2>&1 &
+		"$BINARY" "$cdir/ref/from-eski.conf" --port "$cport" --dir "$cdir/eski" >>"$LOG" 2>&1 &
 		cpid=$!
 		for _ in $(seq 1 50); do
 			[ "$(docker exec "$CLI_CONTAINER" redis-cli -p "$cport" ping 2>&1)" == "PONG" ] && break
@@ -4600,27 +4397,7 @@ def check(ok, msg):
 
 def run(proto):
     j, r = Conn(ESKI, proto), Conn(REF, proto)
-    module = set(names_of(j.cmd("COMMAND", "LIST", "FILTERBY", "MODULE", "vectorset")))
-    check(len(module) == 13, "resp%d COMMAND LIST FILTERBY MODULE vectorset lists %d commands" % (proto, len(module)))
-    search = set(names_of(j.cmd("COMMAND", "LIST", "FILTERBY", "MODULE", "search")))
-    check(search == {"FT.AGGREGATE", "FT.ALIASADD", "FT.ALIASDEL", "FT.ALIASUPDATE", "FT.ALTER",
-                     "FT.CONFIG", "FT.CONFIG|GET", "FT.CONFIG|HELP", "FT.CONFIG|SET",
-                     "FT.CREATE", "FT.CURSOR", "FT.CURSOR|DEL", "FT.CURSOR|GC", "FT.CURSOR|READ", "FT.DROPINDEX",
-                     "FT.EXPLAIN", "FT.EXPLAINCLI", "FT.HYBRID", "FT.INFO", "FT.PROFILE", "FT.SEARCH",
-                     "FT.TAGVALS", "FT._LIST"},
-          "resp%d COMMAND LIST FILTERBY MODULE search returned %s" % (proto, sorted(search)))
-    json_commands = set(names_of(j.cmd("COMMAND", "LIST", "FILTERBY", "MODULE", "ReJSON")))
-    check(json_commands == {"json." + n for n in ("arrappend", "arrindex", "arrinsert", "arrlen", "arrpop", "arrtrim",
-                             "clear", "debug", "del", "forget", "get", "merge", "mget", "mset",
-                             "numincrby", "nummultby", "numpowby", "objkeys", "objlen", "resp",
-                             "set", "strappend", "strlen", "toggle", "type")},
-          "resp%d COMMAND LIST FILTERBY MODULE ReJSON returned %s" % (proto, sorted(json_commands)))
-    module |= search | json_commands
-    own = set(n for n in names_of(j.cmd("COMMAND", "LIST")) if n.split("|")[0] in ("label", "context", "owners"))
-    check(len(own) == 20, "resp%d COMMAND LIST lists %d label, context and owners commands" % (proto, len(own)))
-    extra = len([n for n in module | own if "|" not in n])
-    module = module | own
-    jl = [n for n in names_of(j.cmd("COMMAND", "LIST")) if n not in module]
+    jl = names_of(j.cmd("COMMAND", "LIST"))
     rl = names_of(r.cmd("COMMAND", "LIST"))
     check(jl, "resp%d COMMAND LIST is empty" % proto)
     if not jl:
@@ -4633,7 +4410,7 @@ def run(proto):
         subs_r = sorted(x for x in rl if x.startswith(n + "|"))
         check(subs_j == subs_r, "resp%d subcommands of %s: eski %s redis %s" % (proto, n, subs_j, subs_r))
     count = j.cmd("COMMAND", "COUNT")
-    check(count == (":", str(len(top) + extra).encode()), "resp%d COMMAND COUNT %r for %d commands" % (proto, count, len(top) + extra))
+    check(count == (":", str(len(top)).encode()), "resp%d COMMAND COUNT %r for %d commands" % (proto, count, len(top)))
     for n in jl:
         a, b = j.cmd("COMMAND", "INFO", n), r.cmd("COMMAND", "INFO", n)
         check(ser(canon_info(a[1][0])) == ser(canon_info(b[1][0])), "resp%d COMMAND INFO %s differs" % (proto, n))
@@ -4641,13 +4418,13 @@ def run(proto):
         check(ser(canon_reply(a)) == ser(canon_reply(b)), "resp%d COMMAND DOCS %s differs" % (proto, n))
     for args in (["COMMAND"], ["COMMAND", "INFO"]):
         a, b = j.cmd(*args), r.cmd(*args)
-        ra = dict((x[1][0][1].decode(), ser(canon_info(x))) for x in a[1] if x[1][0][1].decode() not in module)
+        ra = dict((x[1][0][1].decode(), ser(canon_info(x))) for x in a[1])
         rb = dict((x[1][0][1].decode(), ser(canon_info(x))) for x in b[1])
-        check(len(a[1]) == len(top) + extra and sorted(ra) == sorted(top), "resp%d %s lists other commands" % (proto, " ".join(args)))
+        check(len(a[1]) == len(top) and sorted(ra) == sorted(top), "resp%d %s lists other commands" % (proto, " ".join(args)))
         bad = [n for n in ra if ra[n] != rb.get(n)]
         check(not bad, "resp%d %s entries differ: %s" % (proto, " ".join(args), bad[:10]))
     a, b = j.cmd("COMMAND", "DOCS"), r.cmd("COMMAND", "DOCS")
-    da = dict((x[1].decode(), ser(canon_docs(y, x[1]))) for x, y in pairs_of(a) if x[1].decode() not in module)
+    da = dict((x[1].decode(), ser(canon_docs(y, x[1]))) for x, y in pairs_of(a))
     db = dict((x[1].decode(), ser(canon_docs(y, x[1]))) for x, y in pairs_of(b))
     check(sorted(da) == sorted(top), "resp%d COMMAND DOCS lists other commands" % proto)
     bad = [n for n in da if da[n] != db.get(n)]
@@ -4657,20 +4434,9 @@ def run(proto):
     check(ser(("*", [canon_info(x) for x in a[1]])) == ser(("*", [canon_info(x) for x in b[1]])), "resp%d COMMAND INFO of several names differs" % proto)
     a, b = j.cmd("COMMAND", "DOCS", *mixed), r.cmd("COMMAND", "DOCS", *mixed)
     check(ser(canon_reply(a)) == ser(canon_reply(b)), "resp%d COMMAND DOCS of several names differs" % proto)
-    vset_all = {"VADD", "VCARD", "VDIM", "VEMB", "VGETATTR", "VINFO", "VISMEMBER", "VLINKS", "VRANDMEMBER", "VRANGE", "VREM", "VSETATTR", "VSIM"}
-    vset_reads = vset_all - {"VADD", "VREM", "VSETATTR"}
-    vset_fast = {"VCARD", "VDIM", "VEMB", "VGETATTR", "VINFO", "VLINKS", "VSETATTR"}
-    vset_cats = {"read": vset_reads, "write": vset_all - vset_reads, "fast": vset_fast, "slow": vset_all - vset_fast}
-    for v in CATEGORIES:
-        want = vset_cats.get(v.lower(), set())
-        listed = set(names_of(j.cmd("COMMAND", "LIST", "FILTERBY", "ACLCAT", v))) & vset_all
-        check(listed == want, "resp%d COMMAND LIST FILTERBY ACLCAT %r lists the vector set commands %s, want %s: Eski puts them in read or write and fast or slow where the reference lists them in no category" % (proto, v, sorted(listed), sorted(want)))
-        if v.lower() in vset_cats:
-            listed = set(names_of(j.cmd("ACL", "CAT", v))) & vset_all
-            check(listed == want, "resp%d ACL CAT %r lists the vector set commands %s, want %s" % (proto, v, sorted(listed), sorted(want)))
     for kind, values in (("ACLCAT", CATEGORIES), ("PATTERN", PATTERNS), ("MODULE", ["nosuch", ""])):
         for v in values:
-            fa = [n for n in names_of(j.cmd("COMMAND", "LIST", "FILTERBY", kind, v)) if n not in module]
+            fa = names_of(j.cmd("COMMAND", "LIST", "FILTERBY", kind, v))
             fb = names_of(r.cmd("COMMAND", "LIST", "FILTERBY", kind, v))
             want = sorted(set(fb) & set(jl))
             check(sorted(fa) == want, "resp%d COMMAND LIST FILTERBY %s %r: eski %s redis %s" % (proto, kind, v, sorted(fa)[:8], want[:8]))
@@ -4724,288 +4490,6 @@ expect_same_info() {
 	fi
 	line="$(diff <(printf '%s\n' "$want") <(printf '%s\n' "$got") | head -n 6 | tr '\n' ' ')"
 	fail "$name differs from redis: $line" "${want:0:160}" "${got:0:160}"
-}
-
-MEMORY_LIMIT_PY="$(cat <<'PY'
-import hashlib
-import re
-import socket
-import sys
-
-PORT = int(sys.argv[1])
-LARGE = 8000
-TIGHT = 2000
-ROOMY = 1 << 20
-
-
-class Failure(Exception):
-    pass
-
-
-def text(length, salt=0):
-    parts = []
-    index = 0
-    while sum(len(part) for part in parts) < length:
-        parts.append(hashlib.sha256(b"%d:%d" % (salt, index)).hexdigest())
-        index += 1
-    return "".join(parts)[:length]
-
-
-class Client:
-    def __init__(self):
-        self.sock = socket.create_connection(("127.0.0.1", PORT), timeout=30)
-        self.buf = b""
-
-    def send(self, *args):
-        out = [b"*%d\r\n" % len(args)]
-        for arg in args:
-            data = arg if isinstance(arg, bytes) else str(arg).encode()
-            out.append(b"$%d\r\n" % len(data) + data + b"\r\n")
-        self.sock.sendall(b"".join(out))
-
-    def line(self):
-        while b"\r\n" not in self.buf:
-            chunk = self.sock.recv(65536)
-            if not chunk:
-                raise Failure("connection closed")
-            self.buf += chunk
-        line, self.buf = self.buf.split(b"\r\n", 1)
-        return line
-
-    def take(self, length):
-        while len(self.buf) < length + 2:
-            chunk = self.sock.recv(65536)
-            if not chunk:
-                raise Failure("connection closed")
-            self.buf += chunk
-        data, self.buf = self.buf[:length], self.buf[length + 2:]
-        return data
-
-    def reply(self):
-        line = self.line()
-        kind, rest = line[:1], line[1:]
-        if kind == b"+":
-            return rest.decode()
-        if kind == b"-":
-            return Failure(rest.decode())
-        if kind == b":":
-            return int(rest)
-        if kind == b"$":
-            return None if rest == b"-1" else self.take(int(rest))
-        if kind == b"*":
-            return None if rest == b"-1" else [self.reply() for _ in range(int(rest))]
-        raise Failure("unexpected reply %r" % line)
-
-    def call(self, *args):
-        self.send(*args)
-        return self.reply()
-
-    def must(self, *args):
-        value = self.call(*args)
-        if isinstance(value, Failure):
-            raise Failure("%s answered %s" % (args[0], value))
-        return value
-
-
-def show(value):
-    if isinstance(value, Failure):
-        return "error " + str(value)
-    if value is None:
-        return "nil"
-    if isinstance(value, bytes):
-        shown = value.decode("latin-1")
-        if re.fullmatch(r"\d+-\d+", shown):
-            return "id"
-        return shown if len(shown) <= 60 else "%d bytes" % len(shown)
-    if isinstance(value, list):
-        return "[" + ", ".join(show(item) for item in value) + "]"
-    return str(value)
-
-
-control = Client()
-probe = Client()
-
-
-def info(section, field):
-    for line in control.must("INFO", section).decode().splitlines():
-        if line.startswith(field + ":"):
-            return int(line.split(":", 1)[1])
-    raise Failure("no " + field)
-
-
-def reset(policy="noeviction"):
-    control.must("CONFIG", "SET", "maxmemory", 0)
-    control.must("CONFIG", "SET", "maxmemory-policy", policy)
-    control.must("FLUSHALL")
-
-
-def headroom(amount):
-    info("memory", "used_memory")
-    control.must("CONFIG", "SET", "maxmemory", info("memory", "used_memory") + amount)
-
-
-def fill(count):
-    for index in range(count):
-        control.send("SET", "ml:fill:%04d" % index, text(1000, index))
-    for index in range(count):
-        if control.reply() != "OK":
-            raise Failure("fill")
-
-
-def out(name, value):
-    print(name + "\t" + show(value))
-
-
-def main():
-    large = text(LARGE)
-    halves = (text(LARGE // 2, 1), text(LARGE // 2, 2))
-    members = tuple(text(100, index) for index in range(LARGE // 100))
-    growing = (
-        ("SET", (), lambda v: ("SET", "ml:k", v), large),
-        ("SETEX", (), lambda v: ("SETEX", "ml:k", 100, v), large),
-        ("SETNX over a key that exists", (("SET", "ml:k", "a"),), lambda v: ("SETNX", "ml:k", v), large),
-        ("APPEND", (("SET", "ml:k", "a"),), lambda v: ("APPEND", "ml:k", v), large),
-        ("SETRANGE", (("SET", "ml:k", "a"),), lambda v: ("SETRANGE", "ml:k", 0, v), large),
-        ("MSET", (), lambda v: ("MSET", "ml:k", v[0], "ml:k2", v[1]), halves),
-        ("LPUSH", (), lambda v: ("LPUSH", "ml:k", v), large),
-        ("RPUSH of many members", (), lambda v: ("RPUSH", "ml:k") + tuple(v), members),
-        ("HSET", (), lambda v: ("HSET", "ml:k", "f", v), large),
-        ("SADD", (), lambda v: ("SADD", "ml:k", v), large),
-        ("ZADD", (), lambda v: ("ZADD", "ml:k", 1, v), large),
-        ("XADD", (), lambda v: ("XADD", "ml:k", "*", "f", v), large),
-    )
-    for name, setup, build, payload in growing:
-        reset()
-        small = ("a", "b") if isinstance(payload, tuple) else "a"
-        for command in setup:
-            control.must(*command)
-        probe.must(*build(small))
-        control.must("FLUSHALL")
-        for command in setup:
-            control.must(*command)
-        headroom(TIGHT)
-        out(name + " with arguments above the headroom", probe.call(*build(payload)))
-        out(name + " leaves the key count", control.call("DBSIZE"))
-        control.must("CONFIG", "SET", "maxmemory", 0)
-        headroom(ROOMY)
-        out(name + " with room", probe.call(*build(payload)))
-    reset()
-    control.must("SET", "ml:source", large)
-    control.must("SET", "ml:tiny", "a")
-    payload = control.must("DUMP", "ml:source")
-    tiny = control.must("DUMP", "ml:tiny")
-    control.must("DEL", "ml:source", "ml:tiny")
-    probe.must("RESTORE", "ml:warm", 0, tiny)
-    control.must("DEL", "ml:warm")
-    headroom(TIGHT)
-    out("RESTORE with a payload above the headroom", probe.call("RESTORE", "ml:k", 0, payload))
-    out("RESTORE leaves no key", control.call("EXISTS", "ml:k"))
-    control.must("CONFIG", "SET", "maxmemory", 0)
-    headroom(ROOMY)
-    out("RESTORE with room", probe.call("RESTORE", "ml:k", 0, payload))
-    reset()
-    control.must("SET", "ml:k", "a")
-    quiet = (("GET", large), ("PING", large), ("EXISTS", large), ("DEL", large), ("PUBLISH", "ml:channel", large))
-    for command in quiet:
-        probe.must(command[0], *("a" for _ in command[1:]))
-    headroom(TIGHT)
-    for command in quiet:
-        out(command[0] + " with arguments above the headroom", probe.call(*command))
-    reset()
-    probe.must("MULTI")
-    probe.must("SET", "ml:k", "a")
-    probe.must("EXEC")
-    control.must("FLUSHALL")
-    headroom(TIGHT)
-    out("MULTI", probe.call("MULTI"))
-    out("queued SET with arguments above the headroom", probe.call("SET", "ml:k", large))
-    out("EXEC after the refused SET", probe.call("EXEC"))
-    control.must("CONFIG", "SET", "maxmemory", 0)
-    headroom(ROOMY)
-    out("MULTI with room", probe.call("MULTI"))
-    out("queued SET with room", probe.call("SET", "ml:k", large))
-    out("EXEC with room", probe.call("EXEC"))
-    reset("allkeys-lru")
-    fill(300)
-    probe.must("SET", "ml:warm", "a")
-    control.must("CONFIG", "SET", "notify-keyspace-events", "E$e")
-    listener = Client()
-    listener.send("PSUBSCRIBE", "__keyevent@0__:*")
-    listener.reply()
-    headroom(0)
-    out("SET at the limit under allkeys-lru", probe.call("SET", "ml:incoming", large))
-    ahead = 0
-    while True:
-        message = listener.reply()
-        if isinstance(message, Failure):
-            raise message
-        if message[2].endswith(b":set") and message[3] == b"ml:incoming":
-            break
-        if message[2].endswith(b":evicted"):
-            ahead += 1
-    out("keys were evicted before the SET ran", "yes" if ahead >= 4 else "no, %d" % ahead)
-    listener.sock.close()
-    control.must("CONFIG", "SET", "notify-keyspace-events", "")
-    script = "return redis.call('set', KEYS[1], ARGV[1])"
-    reset("allkeys-lru")
-    fill(300)
-    probe.must("EVAL", script, 1, "ml:warm", "a")
-    headroom(0)
-    out("small script write at the limit under allkeys-lru", probe.call("EVAL", script, 1, "ml:small", "a"))
-    out("large script write at the limit under allkeys-lru", probe.call("EVAL", script, 1, "ml:large", large))
-    out("large script write stored", control.call("STRLEN", "ml:large"))
-    write = "redis.call('set', 'ml:b', '1') return 'done'"
-    reset()
-    probe.must("EVAL", "return 1", 0)
-    headroom(30000)
-    out("script that grows past the limit and writes again", probe.call("EVAL", "redis.call('set', 'ml:a', string.rep('x', 100000)) " + write, 0))
-    reset()
-    control.must("SET", "ml:big", text(100000))
-    headroom(-50000)
-    out("script write above the limit", probe.call("EVAL", write, 0))
-    out("script that deletes first above the limit", probe.call("EVAL", "redis.call('del', 'ml:big') " + write, 0))
-    reset()
-    probe.must("EVAL", "#!lua\n" + script, 1, "ml:warm", "a")
-    control.must("FLUSHALL")
-    headroom(TIGHT)
-    out("flagged script with arguments above the headroom", probe.call("EVAL", "#!lua\n" + script, 1, "ml:k", large))
-    out("flagged script without writes", probe.call("EVAL", "#!lua flags=no-writes\nreturn redis.call('get', KEYS[1])", 1, "ml:k", large))
-    out("flagged script that allows the state", probe.call("EVAL", "#!lua flags=allow-oom\n" + script, 1, "ml:k", large))
-    reset()
-    inner = "return redis.call('set', 'ml:b', '1')"
-    probe.must("MULTI")
-    probe.must("SETRANGE", "ml:warm", 10, "x")
-    probe.must("EVAL", inner, 0)
-    probe.must("EXEC")
-    control.must("FLUSHALL")
-    probe.must("MULTI")
-    probe.must("SETRANGE", "ml:grown", 150000, "x")
-    probe.must("EVAL", inner, 0)
-    headroom(30000)
-    out("EXEC of a growing write and a script write", probe.call("EXEC"))
-    reset()
-
-
-try:
-    main()
-except Failure as failure:
-    print("scenario stopped\t" + str(failure))
-finally:
-    try:
-        control.call("CONFIG", "SET", "maxmemory", 0)
-        control.call("CONFIG", "SET", "maxmemory-policy", "noeviction")
-        control.call("CONFIG", "SET", "notify-keyspace-events", "")
-        control.call("FLUSHALL")
-    except (OSError, Failure):
-        pass
-PY
-)"
-
-expect_same_memory_limit() {
-	local mine theirs
-	theirs="$(timeout 120 python3 -I -c "$MEMORY_LIMIT_PY" "$REF_PORT" 2>&1)"
-	mine="$(timeout 120 python3 -I -c "$MEMORY_LIMIT_PY" "$PORT" 2>&1)"
-	compare_lines "memory limit replies against redis" "$theirs" "$mine"
 }
 
 expect_same_eviction() {
@@ -7859,39 +7343,6 @@ import sys
 import time
 
 SETTLE = 0.05
-WAIT = 10
-FLUSH = re.compile(r"(?im)^flush(all|db)\b")
-
-
-def frame_end(buf, pos):
-    nl = buf.find(b"\r\n", pos)
-    if nl < 0:
-        return None
-    kind = buf[pos:pos + 1]
-    if kind not in (b"$", b"=", b"!", b"*", b"~", b">", b"%", b"|"):
-        return nl + 2
-    n = int(buf[pos + 1:nl])
-    if n < 0:
-        return nl + 2
-    if kind in (b"$", b"=", b"!"):
-        return nl + 4 + n if len(buf) >= nl + 4 + n else None
-    pos = nl + 2
-    for _ in range(2 * n if kind in (b"%", b"|") else n):
-        pos = frame_end(buf, pos)
-        if pos is None:
-            return None
-    return pos
-
-
-def replies(buf):
-    count = pos = 0
-    while True:
-        end = frame_end(buf, pos)
-        if end is None:
-            return count
-        if buf[pos:pos + 1] not in (b">", b"|"):
-            count += 1
-        pos = end
 
 
 class Conn:
@@ -7899,7 +7350,6 @@ class Conn:
         self.s = socket.create_connection(("127.0.0.1", port))
         self.s.setblocking(False)
         self.out = b""
-        self.sent = b""
         self.eof = False
 
     def drain(self):
@@ -7918,22 +7368,6 @@ class Conn:
 
     def send(self, text):
         self.s.sendall(text.encode("latin1"))
-
-    def request(self, text):
-        self.send(text)
-        self.sent += text.encode("latin1")
-
-    def settle(self, port, notes):
-        want = self.sent.count(b"\r\n")
-        end = time.time() + WAIT
-        self.drain()
-        got = replies(self.out)
-        while got < want and not self.eof and time.time() < end:
-            time.sleep(0.002)
-            self.drain()
-            got = replies(self.out)
-        if got != want:
-            notes.append("flush step on port %d has %d replies for %d requests" % (port, got, want))
 
     def wait_for(self, marker):
         end = time.time() + 3
@@ -7960,21 +7394,16 @@ def run(port, steps):
             c.send("MONITOR\r\n")
             c.wait_for(b"+OK\r\n")
             c.out = b""
-            c.sent = b""
         elif op == "hello3":
             c = conns[step[1]]
             c.send("HELLO 3\r\n")
             c.wait_for(b"$7\r\nmodules\r\n*0\r\n")
             c.out = b""
-            c.sent = b""
         elif op == "send":
-            conns[step[1]].request(step[2])
-            if FLUSH.search(step[2]):
-                conns[step[1]].settle(port, notes)
+            conns[step[1]].send(step[2])
         elif op == "mute":
             conns[step[1]].drain()
             conns[step[1]].out = b""
-            conns[step[1]].sent = b""
         elif op == "sleep":
             time.sleep(step[1])
         elif op == "flags":
@@ -7985,7 +7414,6 @@ def run(port, steps):
             c.wait_for(b"\n\r\n")
             text = c.out.decode("latin1")
             c.out = b""
-            c.sent = b""
             for line in text.split("\n"):
                 fields = dict(kv.split("=", 1) for kv in line.split(" ") if "=" in kv)
                 if fields.get("name") == step[2]:
@@ -8125,7 +7553,6 @@ PY
 				pass
 			else
 				fail "monitor output for $mon_name differs from redis" "${mon_want:0:400}" "${mon_got:0:400}"
-				keep_full "monitor output for $mon_name differs from redis" "$mon_want" "$mon_got"
 			fi
 		done <<<"$mon_theirs"
 		if [ "$mon_n" -ne 6 ]; then
@@ -8228,17 +7655,8 @@ CMDS
 		dbg_ref_help="$(ref_cli debug help | self_name_norm)"
 		if python3 -I -c '
 import sys
-def drop_set_active_expire_text(lines):
-    out = []
-    skipping = False
-    for line in lines:
-        if skipping and line.startswith("    "):
-            continue
-        skipping = line == "SET-ACTIVE-EXPIRE <0|1>"
-        out.append(line)
-    return out
-mine = drop_set_active_expire_text(sys.argv[1].split("\n"))
-theirs = drop_set_active_expire_text(sys.argv[2].split("\n"))
+mine = sys.argv[1].split("\n")
+theirs = sys.argv[2].split("\n")
 i = 0
 for line in mine:
     while i < len(theirs) and theirs[i] != line:
@@ -8247,7 +7665,7 @@ for line in mine:
         sys.exit(1)
     i += 1
 sys.exit(0 if mine[0] == theirs[0] and mine[-2:] == theirs[-2:] and len(mine) > 60 else 1)
-' "$dbg_help" "$dbg_ref_help"; then pass; else fail "debug help lines are the reference lines of the implemented subcommands ($SELF_NAME_RULE; the description under SET-ACTIVE-EXPIRE is Eski wording and is skipped on both sides)" "${dbg_ref_help:0:160}" "${dbg_help:0:160}"; fi
+' "$dbg_help" "$dbg_ref_help"; then pass; else fail "debug help lines are the reference lines of the implemented subcommands ($SELF_NAME_RULE)" "${dbg_ref_help:0:160}" "${dbg_help:0:160}"; fi
 		cli config set maxmemory-clients 1g >/dev/null
 		ref_cli config set maxmemory-clients 1g >/dev/null
 		dbg_got="$(cli debug client-eviction | sed -E 's/tot-mem: +[0-9]+, clients: [0-9]+/tot-mem: N, clients: N/')"
@@ -8373,7 +7791,6 @@ DEL mem:x
 FLUSHALL
 CMDS
 )"
-		expect_same_memory_limit
 		printf 'CONFIG SET maxmemory 0\nCONFIG SET maxmemory-policy noeviction\nCONFIG RESETSTAT\nFLUSHALL\n' | cli_pipe >/dev/null
 		printf 'CONFIG SET maxmemory 0\nCONFIG SET maxmemory-policy noeviction\nCONFIG RESETSTAT\nFLUSHALL\n' | ref_pipe >/dev/null
 		expect_same "maxmemory restored after the memory family" config get maxmemory
@@ -8669,7 +8086,7 @@ check_eq() {
 
 wait_bgsave() {
 	local i
-	for i in $(seq 1 400); do
+	for i in $(seq 1 100); do
 		if [ "$(info_field persistence rdb_bgsave_in_progress)" == "0" ]; then
 			return 0
 		fi
@@ -8678,36 +8095,12 @@ wait_bgsave() {
 	return 1
 }
 
-wait_info_field() {
-	local i value=""
-	for i in $(seq 1 400); do
-		value="$(info_field "$1" "$2")"
-		if [ "$value" == "$3" ]; then
-			break
-		fi
-		sleep 0.05
-	done
-	printf '%s' "$value"
-}
-
-await_server_exit() {
-	if [ -z "$SERVER_PID" ]; then
-		return
-	fi
-	for _ in $(seq 1 200); do
-		kill -0 "$SERVER_PID" 2>/dev/null || break
-		sleep 0.05
-	done
-	if kill -0 "$SERVER_PID" 2>/dev/null; then
-		kill "$SERVER_PID" 2>/dev/null
-	fi
-	wait "$SERVER_PID" 2>/dev/null
-}
-
 restart_eski() {
 	cli shutdown "$@" >/dev/null 2>&1
-	await_server_exit
-	"$BINARY" --port "$PORT" --bind 127.0.0.1 --enable-debug-command yes --dir "$PERSIST_DIR" --memcached-port "$MC_PORT" --keyspace-threads "$KEYSPACE_THREADS" "${COMPUTE_ARGS[@]}" >>"$LOG" 2>&1 &
+	if [ -n "$SERVER_PID" ]; then
+		wait "$SERVER_PID" 2>/dev/null
+	fi
+	"$BINARY" --port "$PORT" --enable-debug-command yes --dir "$PERSIST_DIR" --memcached-port "$MC_PORT" --keyspace-threads "$KEYSPACE_THREADS" >>"$LOG" 2>&1 &
 	SERVER_PID=$!
 	for _ in $(seq 1 100); do
 		if [ "$(cli ping)" == "PONG" ]; then
@@ -8781,9 +8174,9 @@ if [ "$EXTERNAL" != "1" ]; then
 	expect "persist set before shutdown save" "OK" set p:int 54321
 	if restart_eski save; then pass; else fail "persist restart after shutdown save" "PONG" "no answer"; fi
 	expect "persist shutdown save kept the write" "54321" get p:int
-	expect "persist config rdb-key-save-delay" "OK" config set rdb-key-save-delay 200000
+	expect "persist config rdb-key-save-delay" "OK" config set rdb-key-save-delay 50000
 	expect "persist bgsave starts" "Background saving started" bgsave
-	check_eq "persist bgsave in progress" "1" "$(wait_info_field persistence rdb_bgsave_in_progress 1)"
+	check_eq "persist bgsave in progress" "1" "$(info_field persistence rdb_bgsave_in_progress)"
 	expect "persist bgsave while one runs" "ERR Background save already in progress" bgsave
 	expect "persist bgsave schedule while one runs" "ERR Background save already in progress" bgsave schedule
 	expect "persist save while bgsave runs" "ERR Background save already in progress" save
@@ -8858,8 +8251,8 @@ if [ "$EXTERNAL" != "1" ]; then
 		else
 			cli shutdown >/dev/null 2>&1
 		fi
-		await_server_exit
-		"$BINARY" --port "$PORT" --bind 127.0.0.1 --enable-debug-command yes --dir "$PERSIST_DIR" --memcached-port "$MC_PORT" --keyspace-threads "$KEYSPACE_THREADS" "${COMPUTE_ARGS[@]}" "$@" >>"$LOG" 2>&1 &
+		wait "$SERVER_PID" 2>/dev/null
+		"$BINARY" --port "$PORT" --enable-debug-command yes --dir "$PERSIST_DIR" --memcached-port "$MC_PORT" --keyspace-threads "$KEYSPACE_THREADS" "$@" >>"$LOG" 2>&1 &
 		SERVER_PID=$!
 		for _ in $(seq 1 100); do
 			if [ "$(cli ping)" == "PONG" ]; then
@@ -9013,7 +8406,7 @@ fi
 if [ -n "$MIGRATE_REF_OUTPUT" ]; then
 	echo "migrate: eski into a second eski on port $MIGRATE_PORT"
 	mkdir -p "$PERSIST_DIR/second"
-	"$BINARY" --port "$MIGRATE_PORT" --enable-debug-command yes --bind 127.0.0.1 --dir "$PERSIST_DIR/second" --keyspace-threads "$KEYSPACE_THREADS" "${COMPUTE_ARGS[@]}" >>"$LOG" 2>&1 &
+	"$BINARY" --port "$MIGRATE_PORT" --enable-debug-command yes --bind 127.0.0.1 --dir "$PERSIST_DIR/second" --keyspace-threads "$KEYSPACE_THREADS" >>"$LOG" 2>&1 &
 	MIGRATE_PID=$!
 	up=0
 	for _ in $(seq 1 100); do
@@ -9108,64 +8501,6 @@ elif [ "$EXTERNAL" == "1" ]; then
 	echo "skipping the memcached checks, nothing listens on port $MC_PORT"
 else
 	fail "memcached port" "listening on $MC_PORT" "closed"
-fi
-
-vset_port_open() {
-	(exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
-}
-
-expect_vectorset_report() {
-	local minimum="$1" line name n=0 summary=0
-	shift
-	while IFS= read -r line; do
-		case "$line" in
-		PASS\ *)
-			n=$((n + 1))
-			pass
-			;;
-		FAIL\ *)
-			n=$((n + 1))
-			name="${line#FAIL }"
-			name="${name%% first difference at byte *}"
-			fail "vector set reply: ${name%% eski=*}" "the reference reply" "${line:0:400}"
-			;;
-		passed:\ *)
-			summary=1
-			;;
-		*)
-			echo "  $line"
-			;;
-		esac
-	done < <(timeout 900 python3 -I test/vectorset/compare.py "$@" 2>&1)
-	if [ "$summary" != "1" ] || [ "$n" -lt "$minimum" ]; then
-		fail "vector set comparison ran to completion" "at least $minimum checks" "$n"
-	fi
-}
-
-if [ "$VSET" != "1" ]; then
-	echo "skipping the vector set comparison, set ESKI_SMOKE_VSET=1 to run it"
-elif vset_port_open "$VSET_REF_PORT"; then
-	fail "reference vector set server" "port $VSET_REF_PORT free" "port in use"
-elif docker run -d --rm --name "$VSET_REF_CONTAINER" --network=host --memory 2g --memory-swap 2g "$VSET_IMAGE" redis-server --port "$VSET_REF_PORT" --bind 127.0.0.1 --protected-mode yes --save "" --appendonly no --maxmemory 1gb --client-output-buffer-limit "normal 64mb 32mb 60" --enable-debug-command yes >/dev/null; then
-	vset_ready=0
-	for _ in $(seq 1 100); do
-		if [ "$(docker exec "$CLI_CONTAINER" redis-cli -p "$VSET_REF_PORT" ping 2>&1)" == "PONG" ]; then
-			vset_ready=1
-			break
-		fi
-		sleep 0.1
-	done
-	if [ "$vset_ready" == "1" ]; then
-		echo "comparing every captured vector set case with the reference image on port $VSET_REF_PORT"
-		expect_vectorset_report 1521 "$PORT" "$VSET_REF_PORT"
-	else
-		fail "reference vector set server" "PONG on port $VSET_REF_PORT" "no answer"
-	fi
-	docker rm -f "$VSET_REF_CONTAINER" >/dev/null 2>&1
-	expect "server alive after the vector set comparison" "PONG" ping
-	expect "flushall after the vector set comparison" "OK" flushall
-else
-	fail "reference vector set server" "container started" "docker run failed"
 fi
 
 if [ "$BENCH" == "1" ]; then

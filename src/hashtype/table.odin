@@ -31,7 +31,6 @@ Table :: struct {
 	vol_len: int,
 	vol_cap: int,
 	resize: ^Resize_State,
-	blob_content: int,
 }
 
 TABLE_MAX_CAPACITY :: (max(int) / size_of(Slot) + 1) / 2
@@ -67,7 +66,6 @@ blob_new :: proc "contextless" (t: ^Table, field, value: []u8) -> ^Blob {
 	copy(blob_field(b), field)
 	copy(blob_value(b), value)
 	t.blob_bytes += mem_usable_size(b)
-	t.blob_content += blob_charge(b)
 	return b
 }
 
@@ -82,7 +80,6 @@ blob_set_value :: proc "contextless" (t: ^Table, b: ^Blob, value: []u8) -> ^Blob
 		t.vol[n.hidx - 1].blob = n
 	}
 	t.blob_bytes -= mem_usable_size(b)
-	t.blob_content -= blob_charge(b)
 	mem_free(b)
 	return n
 }
@@ -92,7 +89,6 @@ blob_free :: proc "contextless" (t: ^Table, b: ^Blob) {
 		vol_remove(t, b)
 	}
 	t.blob_bytes -= mem_usable_size(b)
-	t.blob_content -= blob_charge(b)
 	mem_free(b)
 }
 
@@ -324,8 +320,12 @@ table_shrink_if_needed :: proc "contextless" (t: ^Table) {
 	table_resize(t, cap_for(t.count))
 }
 
-table_remove :: proc "contextless" (t: ^Table, slot: ^Slot) {
-	table_delete_at(t, slot)
+table_delete :: proc(t: ^Table, field: []u8) -> bool {
+	s := table_find(t, field, hash_field(field))
+	if s == nil {
+		return false
+	}
+	table_delete_at(t, s)
 	if t.count == 0 {
 		table_empty(t)
 	} else {
@@ -334,14 +334,6 @@ table_remove :: proc "contextless" (t: ^Table, slot: ^Slot) {
 		}
 		table_shrink_if_needed(t)
 	}
-}
-
-table_delete :: proc(t: ^Table, field: []u8) -> bool {
-	s := table_find(t, field, hash_field(field))
-	if s == nil {
-		return false
-	}
-	table_remove(t, s)
 	return true
 }
 

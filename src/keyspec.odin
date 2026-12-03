@@ -23,7 +23,6 @@ Cmd_Flag :: enum u32 {
 	Stale,
 	Touches_Arbitrary_Keys,
 	Write,
-	Module,
 }
 
 Cmd_Flags :: bit_set[Cmd_Flag;u32]
@@ -118,14 +117,10 @@ spec_index_build :: proc() {
 	}
 }
 
-cmd_spec_prepare :: #force_inline proc() {
+cmd_spec_lookup :: proc(cmd: ^Command, argv: [][]u8) -> ^Cmd_Spec {
 	if len(spec_index) == 0 {
 		spec_index_build()
 	}
-}
-
-cmd_spec_lookup :: proc(cmd: ^Command, argv: [][]u8) -> ^Cmd_Spec {
-	cmd_spec_prepare()
 	name := cmd.name
 	if len(argv) >= 2 && spec_containers[name] {
 		sub := argv[1]
@@ -136,7 +131,7 @@ cmd_spec_lookup :: proc(cmd: ^Command, argv: [][]u8) -> ^Cmd_Spec {
 		spec_name_buf[n] = '|'
 		n += 1
 		for b in sub {
-			spec_name_buf[n] = command_subcommand_byte(name, b)
+			spec_name_buf[n] = lower(b)
 			n += 1
 		}
 		if i, ok := spec_index[string(spec_name_buf[:n])]; ok {
@@ -148,22 +143,6 @@ cmd_spec_lookup :: proc(cmd: ^Command, argv: [][]u8) -> ^Cmd_Spec {
 		return &cmd_specs[i]
 	}
 	return nil
-}
-
-cmd_spec_plain :: proc(cmd: ^Command) -> (spec: ^Cmd_Spec, container: bool) {
-	name := cmd.name
-	n := len(name)
-	for &s in cmd_specs {
-		if s.name == name {
-			spec = &s
-		} else if len(s.name) > n && s.name[n] == '|' && s.name[:n] == name {
-			container = true
-		}
-		if spec != nil && container {
-			break
-		}
-	}
-	return
 }
 
 @(private = "file")
@@ -312,42 +291,6 @@ command_keys :: proc(spec: ^Cmd_Spec, argv: [][]u8, out: ^[dynamic]int) {
 }
 
 cmd_specs := [?]Cmd_Spec {
-	{"FT.AGGREGATE", -3, {.Readonly, .Module}, .None, 0, 0, 0, nil},
-	{"FT.ALIASADD", 3, {.Write, .Denyoom, .Module}, .None, 0, 0, 0, nil},
-	{"FT.ALIASDEL", 2, {.Write, .Module}, .None, 0, 0, 0, nil},
-	{"FT.ALIASUPDATE", 3, {.Write, .Denyoom, .Module}, .None, 0, 0, 0, nil},
-	{"FT.ALTER", -6, {.Write, .Denyoom, .Module}, .None, 0, 0, 0, nil},
-	{"FT.CONFIG", -2, {.Readonly, .Module}, .None, 0, 0, 0, nil},
-	{"FT.CONFIG|GET", -3, {.Readonly, .Module}, .None, 0, 0, 0, nil},
-	{"FT.CONFIG|HELP", -3, {.Readonly, .Module}, .None, 0, 0, 0, nil},
-	{"FT.CONFIG|SET", -3, {.Write, .Module}, .None, 0, 0, 0, nil},
-	{"FT.CREATE", -5, {.Write, .Denyoom, .Module}, .None, 0, 0, 0, nil},
-	{"FT.CURSOR", -2, {.Readonly, .Module}, .None, 0, 0, 0, nil},
-	{"FT.CURSOR|DEL", -4, {.Readonly, .Module}, .None, 0, 0, 0, nil},
-	{"FT.CURSOR|GC", -2, {.Readonly, .Module}, .None, 0, 0, 0, nil},
-	{"FT.CURSOR|READ", -4, {.Readonly, .Module}, .None, 0, 0, 0, nil},
-	{"FT.DROPINDEX", -2, {.Write, .Module}, .None, 0, 0, 0, nil},
-	{"FT.EXPLAIN", -3, {.Readonly, .Module}, .None, 0, 0, 0, nil},
-	{"FT.EXPLAINCLI", -3, {.Readonly, .Module}, .None, 0, 0, 0, nil},
-	{"FT.HYBRID", -7, {.Readonly, .Module}, .None, 0, 0, 0, nil},
-	{"FT.INFO", 2, {.Readonly, .Module}, .None, 0, 0, 0, nil},
-	{"FT.PROFILE", -5, {.Readonly, .Module}, .None, 0, 0, 0, nil},
-	{"FT.SEARCH", -3, {.Readonly, .Module}, .None, 0, 0, 0, nil},
-	{"FT.TAGVALS", 3, {.Readonly, .Module}, .None, 0, 0, 0, nil},
-	{"FT._LIST", -1, {.Readonly, .Module}, .None, 0, 0, 0, nil},
-	{"VADD", -5, {.Write, .Denyoom, .Module}, .None, 1, 0, 1, {{.Index, 1, "", 0, .Range, 0, 1, 0, {.Rw, .Access, .Update}}}},
-	{"VCARD", 2, {.Readonly, .Module, .Fast}, .None, 1, 0, 1, {{.Index, 1, "", 0, .Range, 0, 1, 0, {.Ro, .Access}}}},
-	{"VDIM", 2, {.Readonly, .Module, .Fast}, .None, 1, 0, 1, {{.Index, 1, "", 0, .Range, 0, 1, 0, {.Ro, .Access}}}},
-	{"VEMB", -3, {.Readonly, .Module, .Fast}, .None, 1, 0, 1, {{.Index, 1, "", 0, .Range, 0, 1, 0, {.Ro, .Access}}}},
-	{"VGETATTR", 3, {.Readonly, .Module, .Fast}, .None, 1, 0, 1, {{.Index, 1, "", 0, .Range, 0, 1, 0, {.Ro, .Access}}}},
-	{"VINFO", 2, {.Readonly, .Module, .Fast}, .None, 1, 0, 1, {{.Index, 1, "", 0, .Range, 0, 1, 0, {.Ro, .Access}}}},
-	{"VISMEMBER", 3, {.Readonly, .Module}, .None, 1, 0, 1, {{.Index, 1, "", 0, .Range, 0, 1, 0, {.Ro, .Access}}}},
-	{"VLINKS", -3, {.Readonly, .Module, .Fast}, .None, 1, 0, 1, {{.Index, 1, "", 0, .Range, 0, 1, 0, {.Ro, .Access}}}},
-	{"VRANDMEMBER", -2, {.Readonly, .Module}, .None, 1, 0, 1, {{.Index, 1, "", 0, .Range, 0, 1, 0, {.Ro, .Access}}}},
-	{"VRANGE", -4, {.Readonly, .Module}, .None, 1, 0, 1, {{.Index, 1, "", 0, .Range, 0, 1, 0, {.Ro, .Access}}}},
-	{"VREM", 3, {.Write, .Module}, .None, 1, 0, 1, {{.Index, 1, "", 0, .Range, 0, 1, 0, {.Rw, .Access, .Update}}}},
-	{"VSETATTR", 4, {.Write, .Module, .Fast}, .None, 1, 0, 1, {{.Index, 1, "", 0, .Range, 0, 1, 0, {.Rw, .Access, .Update}}}},
-	{"VSIM", -4, {.Readonly, .Module}, .None, 1, 0, 1, {{.Index, 1, "", 0, .Range, 0, 1, 0, {.Ro, .Access}}}},
 	{"acl", -2, {.Sentinel}, .None, 0, 0, 0, nil},
 	{"acl|cat", -2, {.Noscript, .Loading, .Stale, .Sentinel}, .None, 0, 0, 0, nil},
 	{"acl|deluser", -3, {.Admin, .Noscript, .Loading, .Stale, .Sentinel}, .None, 0, 0, 0, nil},
@@ -442,11 +385,6 @@ cmd_specs := [?]Cmd_Spec {
 	{"config|resetstat", 2, {.Admin, .Noscript, .Loading, .Stale}, .None, 0, 0, 0, nil},
 	{"config|rewrite", 2, {.Admin, .Noscript, .Loading, .Stale}, .None, 0, 0, 0, nil},
 	{"config|set", -4, {.Admin, .Noscript, .Loading, .Stale}, .None, 0, 0, 0, nil},
-	{"context", -2, {}, .None, 0, 0, 0, nil},
-	{"context|create", -2, {.Noscript, .Loading, .Stale}, .None, 0, 0, 0, nil},
-	{"context|drop", 3, {.Noscript, .Loading, .Stale, .Fast}, .None, 0, 0, 0, nil},
-	{"context|help", 2, {.Loading, .Stale}, .None, 0, 0, 0, nil},
-	{"context|info", 3, {.Noscript, .Loading, .Stale, .Fast}, .None, 0, 0, 0, nil},
 	{"copy", -3, {.Write, .Denyoom}, .None, 1, 1, 1, {{.Index, 1, "", 0, .Range, 0, 1, 0, {.Ro, .Access}}, {.Index, 2, "", 0, .Range, 0, 1, 0, {.Ow, .Update}}}},
 	{"dbsize", 1, {.Readonly, .Fast}, .None, 0, 0, 0, nil},
 	{"debug", -2, {.Admin, .Noscript, .Loading, .Stale, .Protected}, .None, 0, 0, 0, nil},
@@ -526,41 +464,7 @@ cmd_specs := [?]Cmd_Spec {
 	{"incrby", 3, {.Write, .Denyoom, .Fast}, .None, 1, 0, 1, {{.Index, 1, "", 0, .Range, 0, 1, 0, {.Rw, .Access, .Update}}}},
 	{"incrbyfloat", 3, {.Write, .Denyoom, .Fast}, .None, 1, 0, 1, {{.Index, 1, "", 0, .Range, 0, 1, 0, {.Rw, .Access, .Update}}}},
 	{"info", -1, {.Loading, .Stale, .Sentinel}, .None, 0, 0, 0, nil},
-	{"json.arrappend", -3, {.Write, .Denyoom, .Module}, .None, 1, 0, 1, {{.Index, 1, "", 0, .Range, 0, 1, 0, {.Rw}}}},
-	{"json.arrindex", -4, {.Readonly, .Module}, .None, 1, 0, 1, {{.Index, 1, "", 0, .Range, 0, 1, 0, {.Ro}}}},
-	{"json.arrinsert", -5, {.Write, .Denyoom, .Module}, .None, 1, 0, 1, {{.Index, 1, "", 0, .Range, 0, 1, 0, {.Rw}}}},
-	{"json.arrlen", -2, {.Readonly, .Module}, .None, 1, 0, 1, {{.Index, 1, "", 0, .Range, 0, 1, 0, {.Ro}}}},
-	{"json.arrpop", -2, {.Write, .Module}, .None, 1, 0, 1, {{.Index, 1, "", 0, .Range, 0, 1, 0, {.Rw}}}},
-	{"json.arrtrim", 5, {.Write, .Module}, .None, 1, 0, 1, {{.Index, 1, "", 0, .Range, 0, 1, 0, {.Rw}}}},
-	{"json.clear", -2, {.Write, .Module}, .None, 1, 0, 1, {{.Index, 1, "", 0, .Range, 0, 1, 0, {.Rw}}}},
-	{"json.debug", -2, {.Readonly, .Module}, .None, 0, 0, 0, {{.Keyword, 0, "MEMORY", 1, .Range, 0, 1, 0, {.Ro}}}},
-	{"json.del", -2, {.Write, .Module}, .None, 1, 0, 1, {{.Index, 1, "", 0, .Range, 0, 1, 0, {.Rw}}}},
-	{"json.forget", -2, {.Write, .Module}, .None, 1, 0, 1, {{.Index, 1, "", 0, .Range, 0, 1, 0, {.Rw}}}},
-	{"json.get", -2, {.Readonly, .Module}, .None, 1, 0, 1, {{.Index, 1, "", 0, .Range, 0, 1, 0, {.Ro}}}},
-	{"json.merge", -4, {.Write, .Denyoom, .Module}, .None, 1, 0, 1, {{.Index, 1, "", 0, .Range, 0, 1, 0, {.Rw}}}},
-	{"json.mget", -3, {.Readonly, .Module}, .None, 1, -2, 1, {{.Index, 1, "", 0, .Range, -2, 1, 0, {.Ro}}}},
-	{"json.mset", -4, {.Write, .Denyoom, .Module}, .None, 1, -1, 3, {{.Index, 1, "", 0, .Range, -1, 3, 0, {.Rw}}}},
-	{"json.numincrby", 4, {.Write, .Module}, .None, 1, 0, 1, {{.Index, 1, "", 0, .Range, 0, 1, 0, {.Rw}}}},
-	{"json.nummultby", 4, {.Write, .Module}, .None, 1, 0, 1, {{.Index, 1, "", 0, .Range, 0, 1, 0, {.Rw}}}},
-	{"json.numpowby", 4, {.Write, .Module}, .None, 1, 0, 1, {{.Index, 1, "", 0, .Range, 0, 1, 0, {.Rw}}}},
-	{"json.objkeys", -2, {.Readonly, .Module}, .None, 1, 0, 1, {{.Index, 1, "", 0, .Range, 0, 1, 0, {.Ro}}}},
-	{"json.objlen", -2, {.Readonly, .Module}, .None, 1, 0, 1, {{.Index, 1, "", 0, .Range, 0, 1, 0, {.Ro}}}},
-	{"json.resp", -2, {.Readonly, .Module}, .None, 1, 0, 1, {{.Index, 1, "", 0, .Range, 0, 1, 0, {.Ro}}}},
-	{"json.set", -4, {.Write, .Denyoom, .Module}, .None, 1, 0, 1, {{.Index, 1, "", 0, .Range, 0, 1, 0, {.Rw}}}},
-	{"json.strappend", -3, {.Write, .Denyoom, .Module}, .None, 1, 0, 1, {{.Index, 1, "", 0, .Range, 0, 1, 0, {.Rw}}}},
-	{"json.strlen", -2, {.Readonly, .Module}, .None, 1, 0, 1, {{.Index, 1, "", 0, .Range, 0, 1, 0, {.Ro}}}},
-	{"json.toggle", 3, {.Write, .Module}, .None, 1, 0, 1, {{.Index, 1, "", 0, .Range, 0, 1, 0, {.Rw}}}},
-	{"json.type", -2, {.Readonly, .Module}, .None, 1, 0, 1, {{.Index, 1, "", 0, .Range, 0, 1, 0, {.Ro}}}},
 	{"keys", 2, {.Readonly}, .None, 0, 0, 0, nil},
-	{"label", -2, {}, .None, 0, 0, 0, nil},
-	{"label|as", -4, {.Noscript, .Loading, .Stale, .Fast}, .None, 0, 0, 0, nil},
-	{"label|copies", -2, {.Admin, .Readonly, .Noscript}, .None, 0, 0, 0, nil},
-	{"label|declassify", -4, {.Write}, .None, 2, 0, 1, {{.Index, 2, "", 0, .Range, 0, 1, 0, {.Rw, .Update}}}},
-	{"label|help", 2, {.Loading, .Stale}, .None, 0, 0, 0, nil},
-	{"label|of", -3, {.Readonly, .Fast}, .None, 2, 0, 1, {{.Index, 2, "", 0, .Range, 0, 1, 0, {.Ro}}}},
-	{"label|quota", -3, {.Admin, .Noscript}, .None, 0, 0, 0, nil},
-	{"label|session", -3, {.Noscript, .Loading, .Stale, .Fast, .No_Multi}, .None, 0, 0, 0, nil},
-	{"label|whoami", 2, {.Loading, .Stale, .Fast}, .None, 0, 0, 0, nil},
 	{"lastsave", 1, {.Loading, .Stale, .Fast}, .None, 0, 0, 0, nil},
 	{"latency", -2, {}, .None, 0, 0, 0, nil},
 	{"latency|doctor", 2, {.Admin, .Noscript, .Loading, .Stale}, .None, 0, 0, 0, nil},
@@ -611,12 +515,6 @@ cmd_specs := [?]Cmd_Spec {
 	{"object|help", 2, {.Loading, .Stale}, .None, 0, 0, 0, nil},
 	{"object|idletime", 3, {.Readonly}, .None, 2, 0, 1, {{.Index, 2, "", 0, .Range, 0, 1, 0, {.Ro}}}},
 	{"object|refcount", 3, {.Readonly}, .None, 2, 0, 1, {{.Index, 2, "", 0, .Range, 0, 1, 0, {.Ro}}}},
-	{"owners", -2, {}, .None, 0, 0, 0, nil},
-	{"owners|forget", 3, {.Admin, .Noscript, .Write}, .None, 0, 0, 0, nil},
-	{"owners|help", 2, {.Loading, .Stale}, .None, 0, 0, 0, nil},
-	{"owners|info", 3, {.Admin, .Noscript}, .None, 0, 0, 0, nil},
-	{"owners|list", -3, {.Admin, .Noscript}, .None, 0, 0, 0, nil},
-	{"owners|quota", -3, {.Admin, .Noscript}, .None, 0, 0, 0, nil},
 	{"persist", 2, {.Write, .Fast}, .None, 1, 0, 1, {{.Index, 1, "", 0, .Range, 0, 1, 0, {.Rw, .Update}}}},
 	{"pexpire", -3, {.Write, .Fast}, .None, 1, 0, 1, {{.Index, 1, "", 0, .Range, 0, 1, 0, {.Rw, .Update}}}},
 	{"pexpireat", -3, {.Write, .Fast}, .None, 1, 0, 1, {{.Index, 1, "", 0, .Range, 0, 1, 0, {.Rw, .Update}}}},

@@ -1,7 +1,5 @@
 package main
 
-import ow "owner"
-
 PS_REJECT_TAIL :: "': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context"
 
 @(private = "file")
@@ -99,7 +97,6 @@ ps_detach :: proc(c: ^Conn, e: ^Ps_Entry) {
 		}
 	}
 	ps_metadata_adjust(e, 1)
-	ps_metadata_hold(c.pubsub, e, -1)
 	client_metadata_sync(c)
 	if len(e.subs) == 0 {
 		ps_free_entry(e)
@@ -137,7 +134,6 @@ ps_subscribe :: proc(c: ^Conn, kind: Ps_Kind, name: []u8) -> bool {
 	append(&e.subs, c)
 	append(&st.lists[kind], e)
 	ps_metadata_adjust(e, 1)
-	ps_metadata_hold(st, e, 1)
 	client_metadata_sync(c)
 	return true
 }
@@ -251,33 +247,11 @@ ps_reply_notice :: proc(c: ^Conn, kind: Ps_Kind, sub: bool, name: []u8, has_name
 }
 
 @(private = "file")
-ps_deliver :: proc(e: ^Ps_Entry, frame: []u8, msg: ow.Scope) -> int {
-	if labels_on {
-		return ps_deliver_labelled(e, frame, msg)
-	}
+ps_deliver :: proc(e: ^Ps_Entry, frame: []u8) -> int {
 	for t in e.subs {
 		ps_emit(t, frame)
 	}
 	return len(e.subs)
-}
-
-@(private = "file")
-ps_deliver_labelled :: #force_no_inline proc(e: ^Ps_Entry, frame: []u8, msg: ow.Scope) -> int {
-	l, ok := access_label_of(msg.label)
-	if !ok {
-		return 0
-	}
-	counted := 0
-	for t in e.subs {
-		if !access_subscriber_sees(t, l, msg.owner) {
-			continue
-		}
-		ps_emit(t, frame)
-		if access_receiver_exact(t) {
-			counted += 1
-		}
-	}
-	return counted
 }
 
 @(private = "file")
@@ -298,19 +272,19 @@ ps_build :: proc(kind: Ps_Kind, pattern: []u8, channel: []u8, message: []u8) -> 
 	return b[:]
 }
 
-ps_publish :: proc(channel: []u8, message: []u8, kind: Ps_Kind, msg: ow.Scope = ow.SHARED_BOTTOM) -> int {
+ps_publish :: proc(channel: []u8, message: []u8, kind: Ps_Kind) -> int {
 	receivers := 0
 	if kind == .Shard {
 		if e := ps_maps[.Shard][string(channel)]; e != nil {
-			receivers += ps_deliver(e, ps_build(.Shard, nil, channel, message), msg)
+			receivers += ps_deliver(e, ps_build(.Shard, nil, channel, message))
 		}
 	} else if len(ps_maps[.Channel]) > 0 || len(ps_patterns) > 0 {
 		if e := ps_maps[.Channel][string(channel)]; e != nil {
-			receivers += ps_deliver(e, ps_build(.Channel, nil, channel, message), msg)
+			receivers += ps_deliver(e, ps_build(.Channel, nil, channel, message))
 		}
 		for p in ps_patterns {
 			if glob_match(p.name, channel, false) {
-				receivers += ps_deliver(p, ps_build(.Pattern, p.name, channel, message), msg)
+				receivers += ps_deliver(p, ps_build(.Pattern, p.name, channel, message))
 			}
 		}
 	}
@@ -325,21 +299,8 @@ ps_publish :: proc(channel: []u8, message: []u8, kind: Ps_Kind, msg: ow.Scope = 
 	return receivers
 }
 
-pubsub_publish :: proc(channel: []u8, message: []u8, msg: ow.Scope = ow.SHARED_BOTTOM) -> int {
-	return ps_publish(channel, message, .Channel, msg)
-}
-
-ps_entry_visible :: proc(e: ^Ps_Entry) -> int {
-	if !labels_on || access.top {
-		return len(e.subs)
-	}
-	n := 0
-	for t in e.subs {
-		if access_counts_subscriber(t) {
-			n += 1
-		}
-	}
-	return n
+pubsub_publish :: proc(channel: []u8, message: []u8) -> int {
+	return ps_publish(channel, message, .Channel)
 }
 
 ps_allowed :: proc(cmd: ^Command) -> bool {

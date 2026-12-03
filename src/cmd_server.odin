@@ -80,11 +80,7 @@ debug_sleep :: proc(arg: []u8) {
 		return
 	}
 	sleep_microseconds(i64(micros))
-	if tx_exec_conn == nil {
-		update_clock()
-	} else {
-		tx_clock_owed = true
-	}
+	update_clock()
 }
 
 cmd_debug :: proc(c: ^Conn, argv: [][]u8) {
@@ -138,10 +134,7 @@ cmd_debug :: proc(c: ^Conn, argv: [][]u8) {
 		return
 	}
 	if eq_nocase(argv[1], "object") && len(argv) == 3 {
-		e := db_find_raw_in(db_cur if labels_on else c.db, argv[2])
-		if e == nil && labels_on {
-			e = db_find_notouch(argv[2])
-		}
+		e := db_find_raw_in(c.db, argv[2])
 		if e == nil {
 			reply_error(c, ERR_NO_KEY)
 			return
@@ -157,10 +150,6 @@ cmd_debug :: proc(c: ^Conn, argv: [][]u8) {
 			addr = uintptr(l)
 		} else if sm := entry_object(e, .Stream); sm != nil {
 			addr = uintptr(sm)
-		} else if vs := entry_object(e, .Vectorset); vs != nil {
-			addr = uintptr(vs)
-		} else if json := json_object_at(e); json != nil {
-			addr = uintptr(json)
 		}
 		size := debug_serialized_length(e, argv[2])
 		debug_lru := entry_debug_lru(e)
@@ -221,12 +210,6 @@ cmd_debug :: proc(c: ^Conn, argv: [][]u8) {
 
 @(private = "file")
 debug_serialized_length :: proc(e: ^Entry, key: []u8) -> int {
-	if vs := entry_object(e, .Vectorset); vs != nil {
-		if labels_on {
-			return vset_view_serialized(vs)
-		}
-		return vset_serialized_length(vs)
-	}
 	w: rdb.Writer
 	rdb.writer_init_mem(&w, pst.compression, false)
 	persist_write_value(&w, key, persist_slot_value(e.db, e.kp, e.vp), false)
@@ -247,10 +230,6 @@ cmd_time :: proc(c: ^Conn, argv: [][]u8) {
 }
 
 cmd_dbsize :: proc(c: ^Conn, argv: [][]u8) {
-	if labels_on {
-		reply_int(c, i64(label_dbsize(c.db.id)))
-		return
-	}
 	reply_int(c, i64(db_size()))
 }
 
@@ -265,9 +244,7 @@ flush_generic :: proc(c: ^Conn, argv: [][]u8, all: bool) {
 	}
 	blocking := !lazy && c.fd >= 0 && c.kind == .Redis && .Multi not_in c.txf && !deny_blocking
 	removed: i64 = 0
-	if labels_on {
-		removed = label_flush(c.db, all, lazy || blocking)
-	} else if all {
+	if all {
 		removed = persist_total_keys()
 		watch_flush(nil)
 		db_flush_all(lazy || blocking)
@@ -276,11 +253,8 @@ flush_generic :: proc(c: ^Conn, argv: [][]u8, all: bool) {
 		watch_flush(c.db)
 		db_flush_in(c.db, lazy || blocking)
 	}
-	removed += search_flush(c.db.id, all)
 	block_note_removed()
-	if !labels_on {
-		tracking_flush()
-	}
+	tracking_flush()
 	persist_flushed(all, removed)
 	if blocking {
 		lazyfree_block(c)
@@ -312,13 +286,8 @@ cmd_swapdb :: proc(c: ^Conn, argv: [][]u8) {
 	}
 	watch_swap(a, b)
 	db_swap(a, b)
-	if labels_on {
-		label_block_scan_db(a)
-		label_block_scan_db(b)
-	} else {
-		block_scan_ready(&dbs[a])
-		block_scan_ready(&dbs[b])
-	}
+	block_scan_ready(&dbs[a])
+	block_scan_ready(&dbs[b])
 	block_note_removed()
 	reply_ok(c)
 }

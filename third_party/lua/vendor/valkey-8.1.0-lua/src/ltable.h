@@ -8,7 +8,6 @@
 #define ltable_h
 
 #include "lobject.h"
-#include "lstate.h"
 
 
 #define gnode(t,i)	(&(t)->node[i])
@@ -18,16 +17,6 @@
 
 #define key2tval(n)	(&(n)->i_key.tvk)
 
-
-static inline void luaH_tagmethodscope (lua_State *L, Table *t, const TValue *key) {
-  if (ttisstring(key)) {
-    TString *name = rawtsvalue(key);
-    if (name == G(L)->tmname[TM_GC])
-      t->gc_scope = G(L)->finalizer_scope;
-    else if (name == G(L)->tmname[TM_CALL])
-      t->call_scope = G(L)->finalizer_scope;
-  }
-}
 
 LUAI_FUNC const TValue *luaH_getnum (Table *t, int key);
 LUAI_FUNC TValue *luaH_setnum (lua_State *L, Table *t, int key);

@@ -157,7 +157,7 @@ class InstallTests(unittest.TestCase):
         self.assertTrue(os.access(root / 'fill.sh', os.X_OK))
         engines = json.loads((root / 'engines.json').read_text())['engines']
         self.assertEqual([engine['target'] for engine in engines], ['eski-docker', 'redis', 'valkey', 'dragonfly'])
-        self.assertEqual(engines[1]['version'], '8.12.0')
+        self.assertEqual(engines[1]['version'], '7.4.12')
         self.assertFalse((root / 'control').exists())
         self.assertEqual((self.base / 'earlier-root' / 'marker').read_text(), 'untouched')
         self.assertEqual(sorted(path.name for path in self.base.iterdir()), ['comparison-v1', 'earlier-root'])

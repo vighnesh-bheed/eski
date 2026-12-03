@@ -15,7 +15,6 @@ from support import Client, Server, ServerError, info, wait_for
 BINARY = ROOT/'bin/eski'
 REFERENCE_PORT = None
 WORKERS = 0
-COMPUTE_THREADS = 0
 
 
 def crc64(data):
@@ -41,7 +40,7 @@ class Functions(unittest.TestCase):
     def setUp(self):
         self.server = None
         if REFERENCE_PORT is None:
-            self.server = Server(BINARY, workers=COMPUTE_THREADS, arguments=('--keyspace-threads', str(WORKERS)))
+            self.server = Server(BINARY, workers=0, arguments=('--keyspace-threads', str(WORKERS)))
             self.addCleanup(self.server.close)
             self.server.start()
             self.port = self.server.port
@@ -436,16 +435,14 @@ class Persistence(Functions):
 
 
 def main():
-    global BINARY, REFERENCE_PORT, WORKERS, COMPUTE_THREADS
+    global BINARY, REFERENCE_PORT, WORKERS
     parser = argparse.ArgumentParser()
     parser.add_argument('--server', type=Path, default=Path(os.environ.get('ESKI_SCRIPTING_BIN', BINARY)))
     parser.add_argument('--reference-port', type=int)
     parser.add_argument('--keyspace-threads', type=int, default=0)
-    parser.add_argument('--compute-threads', type=int, default=0)
     parser.add_argument('--case', action='append', default=[])
     args = parser.parse_args()
     BINARY, REFERENCE_PORT, WORKERS = args.server.resolve(), args.reference_port, args.keyspace_threads
-    COMPUTE_THREADS = args.compute_threads
     suite = unittest.TestSuite()
     for kind in [Functions, Persistence]:
         if REFERENCE_PORT is not None and not kind.portable:

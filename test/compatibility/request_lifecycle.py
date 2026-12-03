@@ -17,12 +17,11 @@ import transport
 
 BINARY = ROOT / 'bin/eski'
 KEYSPACE_THREADS = 0
-COMPUTE_THREADS = 0
 
 
 class RequestLifecycle(unittest.TestCase):
     def setUp(self):
-        self.server = Server(BINARY, workers=COMPUTE_THREADS, arguments=('--keyspace-threads', str(KEYSPACE_THREADS)))
+        self.server = Server(BINARY, workers=0, arguments=('--keyspace-threads', str(KEYSPACE_THREADS)))
         self.addCleanup(self.server.close)
         self.server.start()
         self.control = self.server.client()
@@ -182,7 +181,6 @@ class RequestLifecycle(unittest.TestCase):
     def test_mixed_pipeline_replies_follow_request_order(self):
         client = self.named('mixed-order')
         submitted, _ = self.worker_counters()
-        inline = self.inline_count()
         commands = [('SET', 'order:a', 'one'), ('GET', 'order:a'), ('INCR', 'order:n'), ('GET', 'order:a', 'extra'),
                     ('INCR', 'order:n'), ('PING',), ('NOSUCHCOMMAND', 'x'), ('GET', 'order:n'),
                     ('SELECT', 1), ('SET', 'order:a', 'db1'), ('GET', 'order:a'), ('SELECT', 0), ('GET', 'order:a'),
@@ -206,8 +204,7 @@ class RequestLifecycle(unittest.TestCase):
         self.assertEqual(replies[24:], [[b'tx!', b'skipped', b'3'], b'end'])
         self.assertFalse(client.available(.05))
         if KEYSPACE_THREADS:
-            self.assertGreaterEqual(self.worker_counters()[0] - submitted + self.inline_count() - inline, 12)
-            self.assertGreater(self.worker_counters()[0], submitted)
+            self.assertGreaterEqual(self.worker_counters()[0] - submitted, 12)
 
     def look_ahead_pipeline(self, prefix):
         commands = [('SET', prefix + 'k:%d' % index, index) for index in range(40)]
@@ -359,15 +356,13 @@ class RequestLifecycle(unittest.TestCase):
 
 
 def main():
-    global BINARY, KEYSPACE_THREADS, COMPUTE_THREADS
+    global BINARY, KEYSPACE_THREADS
     parser = argparse.ArgumentParser(description='Original fragmented protocol ownership and query-buffer lifecycle regressions.')
     parser.add_argument('--server', type=Path, default=BINARY)
     parser.add_argument('--keyspace-threads', type=int, choices=(0, 2), default=0)
-    parser.add_argument('--compute-threads', type=int, default=0)
     args = parser.parse_args()
     BINARY = args.server.resolve()
     KEYSPACE_THREADS = args.keyspace_threads
-    COMPUTE_THREADS = args.compute_threads
     if not BINARY.is_file():
         parser.error('existing server binary required')
     signal.signal(signal.SIGALRM, lambda *_: sys.exit(124))

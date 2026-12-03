@@ -3,7 +3,6 @@ package main
 import "base:intrinsics"
 import "base:runtime"
 import lr "lua_runtime"
-import ow "owner"
 import ht "hashtype"
 import st "settype"
 import zt "zsettype"
@@ -121,7 +120,7 @@ mem_storage :: proc "contextless" () -> (m: Storage_Memory) {
 	m.dead_payload = storage_dead_payload
 	m.lazy_payload = lazyfree_pending_bytes()
 	m.lazy_slab_live = lazyfree_pending_slab_bytes()
-	for d in db_parts {
+	for &d in dbs {
 		s := &d.slab
 		if s.base == nil {
 			continue
@@ -164,7 +163,7 @@ mem_keyspace :: #force_inline proc "contextless" () -> int {
 }
 
 mem_counter_total :: #force_inline proc "contextless" () -> int {
-	return search_memory.bytes + diagnostics_memory_used() + intrinsics.atomic_load_explicit(&storage_metadata_owned, .Relaxed) + ht.maintenance_metadata() + st.maintenance_metadata() + zt.maintenance_metadata() + mem_startup + db_used_memory + heap_slack_bytes() + mem_keyspace() + storage_dead_payload + client_metadata_total + conn_mem + tx_mem_total + mem_aof_buffer() + lazyfree_pending_bytes() + compute_reserved + keyspace_memory_used() + lua_host_memory_used() + owner_struct_bytes + ow.table_bytes(&owner_table)
+	return diagnostics_memory_used() + intrinsics.atomic_load_explicit(&storage_metadata_owned, .Relaxed) + ht.maintenance_metadata() + st.maintenance_metadata() + zt.maintenance_metadata() + mem_startup + db_used_memory + mem_keyspace() + storage_dead_payload + client_metadata_total + conn_mem + tx_mem_total + mem_aof_buffer() + lazyfree_pending_bytes() + compute_reserved + keyspace_memory_used() + lua_host_memory_used()
 }
 
 mem_registry_total :: #force_inline proc "contextless" () -> int {
@@ -208,29 +207,21 @@ mem_sample :: proc() {
 	mem_sample_used = mem_used()
 	mi := mallinfo2()
 	slab_live := lazyfree_pending_slab_bytes()
-	for d in db_parts {
+	for &d in dbs {
 		slab_live += d.slab.live
 	}
 	mapped, retired, _ := ht.maintenance_memory()
 	set_mapped, set_retired, _ := st.maintenance_memory()
 	zset_mapped, zset_retired, _ := zt.maintenance_memory()
-	mem_sample_allocated = int(mi.uordblks + mi.hblkhd) + slab_live + storage_table_mapped_live() + mapped - retired + set_mapped - set_retired + zset_mapped - zset_retired + intrinsics.atomic_load_explicit(&storage_metadata_owned, .Relaxed) + diagnostics_memory_used()
+	mem_sample_allocated = int(mi.uordblks + mi.hblkhd) + slab_live + storage_table_allocated() + mapped - retired + set_mapped - set_retired + zset_mapped - zset_retired + intrinsics.atomic_load_explicit(&storage_metadata_owned, .Relaxed) + diagnostics_memory_used()
 	mem_sample_ms = srv.now_ms
-}
-
-@(private = "file")
-mem_sample_refresh :: proc() {
-	if labels_on && !access.top {
-		return
-	}
-	age := srv.now_ms - mem_sample_ms
-	if age < 0 || age >= MEM_SAMPLE_MS {
-		mem_sample()
-	}
 }
 
 mem_cron :: proc() {
 	mem_note_peak()
+	if srv.now_ms - mem_sample_ms >= MEM_SAMPLE_MS {
+		mem_sample()
+	}
 }
 
 mem_reset_peak :: proc() {
@@ -241,24 +232,7 @@ mem_db_overhead :: proc "contextless" (db: ^Db) -> int {
 	return db.t[0].size + db.t[1].size + db.next.size
 }
 
-mem_db_total_overhead :: proc "contextless" (db: ^Db) -> int {
-	if !labels_on {
-		return mem_db_overhead(db)
-	}
-	total := 0
-	for p in db_parts {
-		if p.id == db.id {
-			total += mem_db_overhead(p)
-		}
-	}
-	if db.id >= 0 && db.id < len(owner_dbs) {
-		total += owner_dbs[db.id].tables
-	}
-	return total
-}
-
 mem_overhead :: proc() -> (mh: Mem_Overhead) {
-	mem_sample_refresh()
 	used := mem_used()
 	mh.total = used
 	mh.startup = mem_startup
@@ -270,16 +244,15 @@ mem_overhead :: proc() -> (mh: Mem_Overhead) {
 	mh.frag_bytes = mem_sample_rss - i64(mem_sample_used)
 	mh.clients = conn_mem + tx_mem_total + client_metadata_total
 	mh.aof = mem_aof_buffer()
-	total := mem_startup + mh.clients + client_registry_memory() + mh.aof + mem_keyspace() + ht.maintenance_metadata() + st.maintenance_metadata() + zt.maintenance_metadata() + intrinsics.atomic_load_explicit(&storage_metadata_owned, .Relaxed) + compute_reserved + keyspace_memory_used() + lua_memory_used() + stat_error_memory() + diagnostics_memory_used() + owner_struct_bytes + ow.table_bytes(&owner_table)
+	total := mem_startup + mh.clients + client_registry_memory() + mh.aof + mem_keyspace() + ht.maintenance_metadata() + st.maintenance_metadata() + zt.maintenance_metadata() + intrinsics.atomic_load_explicit(&storage_metadata_owned, .Relaxed) + compute_reserved + keyspace_memory_used() + lua_memory_used() + stat_error_memory() + diagnostics_memory_used()
 	mh.lut = mem_keyspace()
-	for d in db_parts {
-		mh.keys += db_size_of(d)
+	for &d in dbs {
+		mh.keys += db_size_of(&d)
 		if d.rehash_idx >= 0 {
 			mh.rehashing += d.t[0].size
 			mh.rehash_count += 1
 		}
 	}
-	mh.keys += owner_keys_total
 	mh.overhead = total
 	mh.dataset = used - total
 	mh.peak_perc = f32(used) * 100 / f32(max(mh.peak, 1))
@@ -288,8 +261,8 @@ mem_overhead :: proc() -> (mh: Mem_Overhead) {
 		net = used - mem_startup
 	}
 	mh.dataset_perc = f32(mh.dataset) * 100 / f32(net)
-	if mh.keys > 0 && used > mem_startup {
-		mh.bytes_per_key = (used - mem_startup) / mh.keys
+	if mh.keys > 0 {
+		mh.bytes_per_key = mh.dataset / mh.keys
 	}
 	return
 }
@@ -497,7 +470,7 @@ memory_stats :: proc(c: ^Conn) {
 	mh := mem_overhead()
 	ndbs := 0
 	for &d in dbs {
-		if mem_db_total_overhead(&d) > 0 {
+		if mem_db_overhead(&d) > 0 {
 			ndbs += 1
 		}
 	}
@@ -514,7 +487,7 @@ memory_stats :: proc(c: ^Conn) {
 	library_host, _ := lua_library_memory()
 	reply_kv_int(c, "functions.caches", i64(library_host))
 	for &d in dbs {
-		if mem_db_total_overhead(&d) == 0 {
+		if mem_db_overhead(&d) == 0 {
 			continue
 		}
 		clear(&scratch)
@@ -522,7 +495,7 @@ memory_stats :: proc(c: ^Conn) {
 		sb_int(&scratch, i64(d.id))
 		reply_bulk(c, scratch[:])
 		reply_map(c, 2)
-		reply_kv_int(c, "overhead.hashtable.main", i64(mem_db_total_overhead(&d)))
+		reply_kv_int(c, "overhead.hashtable.main", i64(mem_db_overhead(&d)))
 		reply_kv_int(c, "overhead.hashtable.expires", 0)
 	}
 	reply_kv_int(c, "overhead.db.hashtable.lut", i64(mh.lut))
@@ -571,55 +544,7 @@ memory_usage :: proc(c: ^Conn, argv: [][]u8) {
 		reply_null(c)
 		return
 	}
-	below := labels_on && (!access.top || owner_user())
-	size := entry_memory_seen(e) if below else entry_memory(e)
-	reply_int(c, i64(TABLE_SLOT_BYTES + entry_key_memory(e, !below) + size))
-}
-
-entry_key_memory :: proc "contextless" (e: ^Entry, real: bool) -> int {
-	kp := e.kp
-	switch kp.small.tag.key_form {
-	case FORM_SLAB:
-		extra := DEADLINE_BYTES if kp.slab.timed != 0 else 0
-		return slab_size_of(int(kp.slab.len) + extra)
-	case FORM_HEAP:
-		extra := DEADLINE_BYTES if kp.heap.timed != 0 else 0
-		if real {
-			return heap_chunk_bytes(rawptr(kp.heap.addr - uintptr(extra)))
-		}
-		return (^int)(kp.heap.addr)^ + 8 + extra
-	}
-	return 0
-}
-
-entry_string_memory :: proc "contextless" (e: ^Entry, real: bool) -> int {
-	switch e.kp.small.tag.val_form {
-	case FORM_SLAB:
-		return slab_size_of(int(e.vp.slab.len))
-	case FORM_HEAP:
-		bs := (^Big_Str)(e.vp.ref.addr)
-		if real {
-			return heap_chunk_bytes(bs) + heap_chunk_bytes(bs.data)
-		}
-		return int(bs.cap) + BIG_STR_BYTES
-	}
-	return 0
-}
-
-entry_memory_seen :: proc(e: ^Entry) -> int {
-	if e.kp.small.tag.val_form == FORM_OBJECT {
-		#partial switch type := e.vp.slab.info.type; type {
-		case .Hash, .Set, .List, .Zset, .Stream:
-			return object_chg_of(type, rawptr(e.vp.ref.addr))
-		}
-	}
-	if v := entry_object(e, .Vectorset); v != nil {
-		return vset_view_memory(v)
-	}
-	if json := json_object_at(e); json != nil {
-		return json_object_content_memory(json)
-	}
-	return entry_string_memory(e, false)
+	reply_int(c, i64(len(argv[2]) + entry_memory(e) + ENTRY_OVERHEAD))
 }
 
 entry_memory :: proc(e: ^Entry) -> int {
@@ -638,16 +563,7 @@ entry_memory :: proc(e: ^Entry) -> int {
 	if sm := entry_object(e, .Stream); sm != nil {
 		return stream_memory(sm)
 	}
-	if v := entry_object(e, .Vectorset); v != nil {
-		if labels_on {
-			return vset_view_memory(v)
-		}
-		return vset_object_acct(v)
-	}
-	if json := json_object_at(e); json != nil {
-		return json.bytes
-	}
-	return entry_string_memory(e, true)
+	return int(e.cap)
 }
 
 cmd_memory :: proc(c: ^Conn, argv: [][]u8) {

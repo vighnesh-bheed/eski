@@ -1,6 +1,5 @@
 package main
 
-import "base:runtime"
 import "base:intrinsics"
 import ht "hashtype"
 import ld "ldfloat"
@@ -14,7 +13,6 @@ FIELD_SWEEP_BATCH :: 1000
 hash_db_next: int
 
 hash_tick_due: i64
-hash_owners_first: bool
 
 stat_expired_subkeys: i64
 
@@ -103,12 +101,6 @@ hash_key_ref_move :: proc "contextless" (ref: rawptr, registry: ^ht.Registry) {
 }
 
 object_release :: proc "contextless" (type: Obj_Type, obj: rawptr) -> int {
-	if type == .Vectorset {
-		return vset_object_release(obj)
-	}
-	if type == .Json {
-		return json_object_release(obj)
-	}
 	if type != .Hash || obj == nil {
 		return 0
 	}
@@ -120,18 +112,12 @@ object_release :: proc "contextless" (type: Obj_Type, obj: rawptr) -> int {
 }
 
 object_move :: proc "contextless" (type: Obj_Type, obj: rawptr, from: ^Db, to: ^Db) -> int {
-	if type == .Vectorset {
-		return vset_object_moved(obj)
-	}
-	if type == .Json {
-		return object_held_of(type, obj)
-	}
 	if type != .Hash || obj == nil {
 		return 0
 	}
 	h := ht.Hash(obj)
 	hash_move_registry(h, from, to)
-	return h.chg if labels_on else h.acct
+	return h.acct
 }
 
 @(private)
@@ -142,14 +128,8 @@ hash_sort_field :: proc(key: []u8, e: ^Entry, field: []u8) -> (val: []u8, ok: bo
 	if h == nil {
 		return nil, false
 	}
-	elsewhere := label_entry_foreign(e)
-	v, read := ht.get(h, field, hash_now(), !elsewhere)
+	v, read := ht.get(h, field, hash_now())
 	if .Live not_in read {
-		if elsewhere {
-			if _, _, held := ht.get_raw(h, field); held {
-				sort_stepped_expired = true
-			}
-		}
 		hash_lazy(key, e, h, read)
 		return nil, false
 	}
@@ -174,7 +154,6 @@ hash_copy_attach :: proc(dst: ^Entry, key: []u8, obj: rawptr, min_expire: u64) {
 		ht.set_key_ref(h, hash_key_ref_new(key, dst.db.hreg))
 		ht.registry_add(dst.db.hreg, h, min_expire)
 	}
-	search_hash_changed(dst.db, key, h)
 }
 
 c_atoi :: proc "contextless" (s: []u8) -> i64 {
@@ -207,12 +186,7 @@ hash_subexpiry :: proc "contextless" (db: ^Db) -> int {
 hash_sync :: #force_inline proc "contextless" (db: ^Db, h: ht.Hash) {
 	m := ht.memory_usage(h)
 	d := m - h.acct
-	if labels_on {
-		c := ht.charge(h)
-		object_charged(db, d, c - h.chg)
-		h.chg = c
-		h.acct = m
-	} else if d != 0 {
+	if d != 0 {
 		h.acct = m
 		object_account(db, d)
 	}
@@ -220,12 +194,9 @@ hash_sync :: #force_inline proc "contextless" (db: ^Db, h: ht.Hash) {
 }
 
 @(private)
-hash_done :: #force_inline proc "contextless" (e: ^Entry, h: ht.Hash, index_change: bool = true) {
+hash_done :: #force_inline proc "contextless" (e: ^Entry, h: ht.Hash) {
 	entry_set_encoding(e, hash_obj_encoding(h))
 	hash_sync(e.db, h)
-	if index_change && search_active_in(e.db) {
-		search_hash_changed(e.db, key_bytes(e.kp, &e.db.slab), h)
-	}
 }
 
 @(private)
@@ -339,10 +310,10 @@ hash_resize_tick :: proc "contextless" () {
 	scans, moves, grants := 4096, 256, 64
 	empty, visits := 0, 0
 	finished := false
-	for grants > 0 && empty < len(db_parts) && visits < 128 && !finished {
+	for grants > 0 && empty < len(dbs) && visits < 128 && !finished {
 		visits += 1
-		d := db_parts[hash_resize_db_next]
-		hash_resize_db_next = (hash_resize_db_next + 1) % len(db_parts)
+		d := &dbs[hash_resize_db_next]
+		hash_resize_db_next = (hash_resize_db_next + 1) % len(dbs)
 		if d.hreg.resize_head == nil {
 			empty += 1
 			continue
@@ -362,10 +333,6 @@ hash_resize_tick :: proc "contextless" () {
 				break
 			}
 		}
-	}
-	if owners_on && len(owner_active[.Hash_Resize]) > 0 && now_ns() < deadline {
-		context = runtime.default_context()
-		owner_resize_tick(.Hash_Resize, deadline)
 	}
 	ht.maintenance_release(deadline_ns = now_ns() + 50_000)
 }

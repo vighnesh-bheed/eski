@@ -871,7 +871,7 @@ mc_cap_all :: proc(db: ^Db, at: i64) #no_bounds_check {
 				if exp != 0 && exp <= at {
 					continue
 				}
-				key_set_deadline(db, &t.slots[i].key, &t.slots[i].val, at)
+				key_set_deadline(db, &t.slots[i].key, at)
 				if aof.feed {
 					aof_mc_pexpireat(key_bytes(&t.slots[i].key, &db.slab), at)
 				}

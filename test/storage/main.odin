@@ -43,13 +43,6 @@ check :: proc(ok: bool, name: string, loc := #caller_location) {
 	}
 }
 
-uncounted_check :: proc(ok: bool, name: string, loc := #caller_location) {
-	if !ok {
-		fmt.eprintf("FAIL %s (%s:%d)\n", name, loc.file_path, loc.line)
-		os.exit(2)
-	}
-}
-
 settle :: proc() {
 	for _ in 0 ..< 10000 {
 		db_tick()
@@ -361,7 +354,6 @@ fork_pending_worker :: proc() {
 	pipes: [2]linux.Fd
 	check(linux.pipe2(&pipes, {.CLOEXEC, .NONBLOCK}) == .NONE, "create bounded parent-child ordering pipe")
 	cfg.dbfilename = "pending-worker.rdb"
-	parent := linux.getpid()
 	pid, err := linux.fork()
 	check(err == .NONE, "fork while the real worker job is pending")
 	if pid == 0 {
@@ -375,7 +367,7 @@ fork_pending_worker :: proc() {
 				got = true
 				break
 			}
-			uncounted_check(rerr == .EAGAIN || rerr == .EINTR, "child pipe remains valid before parent cleanup")
+			check(rerr == .EAGAIN || rerr == .EINTR, "child pipe remains valid before parent cleanup")
 			ts := linux.Time_Spec{time_nsec = 100_000}
 			linux.nanosleep(&ts, nil)
 		}
@@ -390,7 +382,7 @@ fork_pending_worker :: proc() {
 		v, _, found := ht.get_raw(pending_hash, transmute([]u8)string("field:255"))
 		check(found && string(v.str) == "value\x00suffix", "parent worker cannot invalidate child pending hash banks")
 		check(db_size() == 1 && string(db_find(transmute([]u8)string("live-new")).val) == "snapshot", "child live keyspace excludes the detached pending database")
-		persist_child_setup(parent)
+		persist_child_setup()
 		check(persist_rdb_save(), "child persists live keyspace with pending worker snapshot")
 		linux.exit_group(0)
 	}
@@ -467,7 +459,6 @@ zset_fork_pending_worker :: proc() {
 	pipes: [2]linux.Fd
 	check(linux.pipe2(&pipes, {.CLOEXEC, .NONBLOCK}) == .NONE, "create bounded parent-child ordering pipe")
 	cfg.dbfilename = "pending-zset-worker.rdb"
-	parent := linux.getpid()
 	pid, err := linux.fork()
 	check(err == .NONE, "fork while the real worker job is pending")
 	if pid == 0 {
@@ -481,7 +472,7 @@ zset_fork_pending_worker :: proc() {
 				got = true
 				break
 			}
-			uncounted_check(rerr == .EAGAIN || rerr == .EINTR, "child pipe remains valid before parent cleanup")
+			check(rerr == .EAGAIN || rerr == .EINTR, "child pipe remains valid before parent cleanup")
 			ts := linux.Time_Spec{time_nsec = 100_000}
 			linux.nanosleep(&ts, nil)
 		}
@@ -498,7 +489,7 @@ zset_fork_pending_worker :: proc() {
 		child_score, child_found := zt.score(pending_zset, transmute([]u8)string("pending\x00member"))
 		check(child_found && child_score == 2048, "parent worker cannot invalidate child pending Zset banks")
 		check(db_size() == 1 && string(db_find(transmute([]u8)string("live-new")).val) == "snapshot", "child live keyspace excludes the detached pending database")
-		persist_child_setup(parent)
+		persist_child_setup()
 		check(persist_rdb_save(), "child persists live keyspace with pending worker snapshot")
 		linux.exit_group(0)
 	}
@@ -579,7 +570,6 @@ set_fork_pending_worker :: proc() {
 	pipes: [2]linux.Fd
 	check(linux.pipe2(&pipes, {.CLOEXEC, .NONBLOCK}) == .NONE, "create bounded parent-child ordering pipe")
 	cfg.dbfilename = "pending-set-worker.rdb"
-	parent := linux.getpid()
 	pid, err := linux.fork()
 	check(err == .NONE, "fork while the real worker job is pending")
 	if pid == 0 {
@@ -593,7 +583,7 @@ set_fork_pending_worker :: proc() {
 				got = true
 				break
 			}
-			uncounted_check(rerr == .EAGAIN || rerr == .EINTR, "child pipe remains valid before parent cleanup")
+			check(rerr == .EAGAIN || rerr == .EINTR, "child pipe remains valid before parent cleanup")
 			ts := linux.Time_Spec{time_nsec = 100_000}
 			linux.nanosleep(&ts, nil)
 		}
@@ -609,7 +599,7 @@ set_fork_pending_worker :: proc() {
 		check(pending_set.table.resize.old_slots == pending_blob && pending_set.table.resize.reg.resize_epoch != pending_set.table.resize.epoch, "child pending Set retains cancelled generation and mapped source")
 		check(st.is_member(pending_set, transmute([]u8)string("pending\x00member")), "parent worker cannot invalidate child pending Set banks")
 		check(db_size() == 1 && string(db_find(transmute([]u8)string("live-new")).val) == "snapshot", "child live keyspace excludes the detached pending database")
-		persist_child_setup(parent)
+		persist_child_setup()
 		check(persist_rdb_save(), "child persists live keyspace with pending worker snapshot")
 		linux.exit_group(0)
 	}
@@ -807,11 +797,10 @@ hash_ownership :: proc() {
 	h = hash_fixture("fork-hash")
 	cfg.dbfilename = "hash-banks.rdb"
 	mapped, _, _ := ht.maintenance_memory()
-	parent := linux.getpid()
 	pid, err := linux.fork()
 	check(err == .NONE, "fork with active hash-member migration")
 	if pid == 0 {
-		persist_child_setup(parent)
+		persist_child_setup()
 		check(persist_rdb_save(), "child persists both live hash banks before migration")
 		settle()
 		check(h.table.resize == nil && db_cur.heap_bytes == h.acct && h.acct == ht.memory_usage(h), "child completes private migration and ownership accounting")
@@ -1157,15 +1146,15 @@ storage_debug_bank :: proc(text: string, counts: []int, bank: int) -> int {
 			continue
 		}
 		fields := strings.fields(line)
-		uncounted_check(len(fields) == 3, "DEBUG chain row shape")
+		check(len(fields) == 3, "DEBUG chain row shape")
 		chain, chain_ok := strconv.parse_int(fields[0][:len(fields[0]) - 1])
 		n, n_ok := strconv.parse_int(fields[1])
-		uncounted_check(chain_ok && n_ok && chain >= 0 && chain <= longest, "DEBUG chain row numeric fields")
+		check(chain_ok && n_ok && chain >= 0 && chain <= longest, "DEBUG chain row numeric fields")
 		expected := 0
 		for c in counts {
 			expected += int(c == chain)
 		}
-		uncounted_check(n == expected, "DEBUG distribution counts match independent physical buckets")
+		check(n == expected, "DEBUG distribution counts match independent physical buckets")
 		chain_sum += chain * n
 		bucket_sum += n
 		delete(fields)
@@ -1313,11 +1302,10 @@ zset_active_fork :: proc() {
 	storage_command(cmd_zadd, "ZADD", "fork-zset", "2048", "fork\x00member")
 	mapped, _, _ := zt.maintenance_memory()
 	cfg.dbfilename = "zset-banks.rdb"
-	parent := linux.getpid()
 	pid, err := linux.fork()
 	check(err == .NONE, "fork with active Zset member migration")
 	if pid == 0 {
-		persist_child_setup(parent)
+		persist_child_setup()
 		check(persist_rdb_save(), "child persists both Zset banks before migration")
 		settle()
 		check(s.sl.resize == nil && s.acct == zt.memory_usage(s) && db_cur.heap_bytes == s.acct, "child Zset migration refreshes private owner counters")
@@ -1331,7 +1319,7 @@ zset_active_fork :: proc() {
 	done := false
 	for now_ns() < deadline {
 		got, waiterr := linux.waitpid(pid, &status, {.WNOHANG}, nil)
-		uncounted_check(waiterr == .NONE, "poll active Zset child")
+		check(waiterr == .NONE, "poll active Zset child")
 		if got == pid {
 			done = true
 			break
@@ -1362,11 +1350,10 @@ set_active_fork :: proc() {
 	storage_command(cmd_sadd, "SADD", "fork-set", "fork\x00member")
 	mapped, _, _ := st.maintenance_memory()
 	cfg.dbfilename = "set-banks.rdb"
-	parent := linux.getpid()
 	pid, err := linux.fork()
 	check(err == .NONE, "fork with active Set member migration")
 	if pid == 0 {
-		persist_child_setup(parent)
+		persist_child_setup()
 		check(persist_rdb_save(), "child persists both Set banks before migration")
 		settle()
 		check(s.table.resize == nil && s.acct == st.memory_usage(s) && db_cur.heap_bytes == s.acct, "child Set migration refreshes private owner counters")
@@ -1379,7 +1366,7 @@ set_active_fork :: proc() {
 	done := false
 	for now_ns() < deadline {
 		got, waiterr := linux.waitpid(pid, &status, {.WNOHANG}, nil)
-		uncounted_check(waiterr == .NONE, "poll active Set child")
+		check(waiterr == .NONE, "poll active Set child")
 		if got == pid {
 			done = true
 			break
@@ -1696,21 +1683,8 @@ main :: proc() {
 	sampled_allocated, sampled_rss, libc_allocated := storage_test_memory_sample()
 	overhead := mem_overhead()
 	check(overhead.allocated == sampled_allocated && sampled_allocated == libc_allocated && overhead.rss == sampled_rss && sampled_rss > 0, "drained allocation sample matches the actual libc allocator independently of positive process RSS")
-	sample_on_demand()
 	check(intrinsics.atomic_load_explicit(&storage_table_bytes, .Relaxed) == 0, "final table ownership empty")
 	fmt.printf("PASS storage ownership checks=%d slab_bytes=%d\n", checks, size_of(Slab))
-}
-
-sample_on_demand :: proc() {
-	srv.now_ms += MEM_SAMPLE_MS + 1
-	before := mem_overhead().allocated
-	block := mem_alloc(1 << 20)
-	inside := mem_overhead().allocated
-	srv.now_ms += MEM_SAMPLE_MS + 1
-	after := mem_overhead().allocated
-	direct, _, _ := storage_test_memory_sample()
-	check(lp.lp_malloc_size(block) >= 1 << 20 && inside == before && after == direct, "a memory report keeps its allocator sample inside the sample period and takes a new one past it with no timer tick")
-	mem_free(block)
 }
 
 compute_active_accounting :: proc() {
@@ -1756,7 +1730,7 @@ compute_active_accounting :: proc() {
 		ts := linux.Time_Spec{time_nsec = 100_000}
 		linux.nanosleep(&ts, nil)
 	}
-	check(intrinsics.atomic_load_explicit(&task.job.state, .Acquire) == .Completed && (cast(^Lcs_Task)task).table[cells - 1] == u32(len(a)), "actual worker completes the expected LCS while its job stays unpolled")
+	check(intrinsics.atomic_load_explicit(&task.job.state, .Acquire) == .Completed && task.table[cells - 1] == u32(len(a)), "actual worker completes the expected LCS while its job stays unpolled")
 	check(compute_pending == 1 && cp.pending(&compute_pool) == 1 && compute_reserved > 0 && compute_tasks[task.slot] == task, "completed unpolled job retains real reservation and task ownership")
 	check(mem_used() == before_used + compute_reserved && mem_overhead().overhead == before_overhead + compute_reserved, "manual memory accounting includes an outstanding job reservation exactly once")
 	allocated, _, libc_allocated := storage_test_memory_sample()
@@ -1994,7 +1968,6 @@ slab_fork_reclaim :: proc() {
 	pipes: [2]linux.Fd
 	check(linux.pipe2(&pipes, {.CLOEXEC, .NONBLOCK}) == .NONE, "create deterministic slab persistence COW ordering pipe")
 	cfg.dbfilename = "slab-reclaim.rdb"
-	parent := linux.getpid()
 	pid, err := linux.fork()
 	check(err == .NONE, "fork the actual live slab keyspace before parent reclaim")
 	if pid == 0 {
@@ -2008,14 +1981,14 @@ slab_fork_reclaim :: proc() {
 				got = true
 				break
 			}
-			uncounted_check(rerr == .EAGAIN || rerr == .EINTR, "child slab persistence ordering pipe remains valid")
+			check(rerr == .EAGAIN || rerr == .EINTR, "child slab persistence ordering pipe remains valid")
 			ts := linux.Time_Spec{time_nsec = 100_000}
 			linux.nanosleep(&ts, nil)
 		}
 		check(got && old_metadata[old_run].node.class == u8(slab_class(64)), "parent advice and class reassignment preserve the child metadata snapshot")
 		check(string(db_find(transmute([]u8)string("dead")).val) == string(value[:]) && string(db_find(transmute([]u8)string("keep")).val) == string(keeper[:]), "child live values survive parent DONTNEED and reuse")
 		check(mem_storage().metadata_owned == before.metadata_owned, "parent slab changes cannot decrement child metadata ownership")
-		persist_child_setup(parent)
+		persist_child_setup()
 		check(persist_rdb_save(), "child persists the unchanged slab bytes after parent reclaim")
 		linux.exit_group(0)
 	}
@@ -2035,7 +2008,7 @@ slab_fork_reclaim :: proc() {
 	done := false
 	for now_ns() < deadline {
 		got, waiterr := linux.waitpid(pid, &status, {.WNOHANG}, nil)
-		uncounted_check(waiterr == .NONE, "poll slab persistence child")
+		check(waiterr == .NONE, "poll slab persistence child")
 		if got == pid {
 			done = true
 			break

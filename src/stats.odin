@@ -3,7 +3,6 @@ package main
 import "core:slice"
 import "base:runtime"
 import "hdr"
-import ow "owner"
 
 foreign import libc_stats "system:c"
 
@@ -56,7 +55,6 @@ Stat_Blocked :: struct {
 	carry:  i64,
 	bytes:  [dynamic]u8,
 	spans:  [dynamic][2]int,
-	scope:  ow.Scope,
 }
 
 stat_cur: ^Cmd_Stats
@@ -181,7 +179,7 @@ stat_target :: proc(st: ^Cmd_Stats, argv: [][]u8) -> ^Cmd_Stats {
 		return st
 	}
 	for &s in st.subs {
-		if command_subcommand_matches(argv[1], s.short) {
+		if eq_nocase(argv[1], s.short) {
 			return &s.stats
 		}
 	}
@@ -194,7 +192,7 @@ container_precheck :: proc(c: ^Conn, argv: [][]u8, name: string, upper: string) 
 		return false
 	}
 	for &s in slot.stats.subs {
-		if command_subcommand_matches(argv[1], s.short) {
+		if eq_nocase(argv[1], s.short) {
 			if !arity_ok(int(s.stats.arity), len(argv)) {
 				reply_wrong_args(c, s.stats.name)
 				return true
@@ -214,7 +212,7 @@ stat_lookup_name :: proc(name: []u8) -> ^Cmd_Stats {
 				return nil
 			}
 			for &s in parent.stats.subs {
-				if command_subcommand_matches(name[i + 1:], s.short) {
+				if eq_nocase(name[i + 1:], s.short) {
 					return &s.stats
 				}
 			}
@@ -293,7 +291,6 @@ stat_block_note :: proc(c: ^Conn, st: ^Cmd_Stats, us: i64, argv: [][]u8) {
 	}
 	e.target = st
 	e.carry += us
-	e.scope = access_scope() if labels_on else ow.SHARED_BOTTOM
 	if c.blocked == .Lazyfree {
 		clear(&e.bytes)
 		clear(&e.spans)
@@ -394,13 +391,7 @@ stats_unblocked :: #force_no_inline proc(c: ^Conn, argv: [][]u8, failed: bool) {
 	}
 	stat_record(e.target, e.carry)
 	if args != nil {
-		if labels_on {
-			access_resume(e.scope)
-		}
 		stat_slowlog(c, e.target, args, e.carry)
-		if labels_on {
-			access_reset_to_bottom()
-		}
 	}
 	delete(e.bytes)
 	delete(e.spans)

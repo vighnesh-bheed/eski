@@ -4,7 +4,7 @@ import lp "../listpack"
 import "base:intrinsics"
 import "base:runtime"
 import "core:mem/virtual"
-import "core:sys/posix"
+import "core:sys/linux"
 import "core:sync"
 import "../sysclock"
 
@@ -54,7 +54,7 @@ resize_retired_mapped: int
 
 #assert(size_of(Blob) == 4)
 #assert(size_of(Slot) == 16)
-#assert(size_of(Set_Object) == 40)
+#assert(size_of(Set_Object) == 32)
 #assert(size_of(Table) == 40)
 #assert(offset_of(Table, slots) == 0 && offset_of(Table, cap) == 8)
 #assert(offset_of(Table, count) == 16 && offset_of(Table, blob_bytes) == 24)
@@ -105,7 +105,7 @@ slots_free :: proc "contextless" (slots: [^]Slot, cap: int) {
 		return
 	}
 	n := cap * size_of(Slot)
-	resize_require(posix.munmap(slots, uint(n)) == .OK)
+	resize_require(linux.munmap(slots, uint(n)) == .NONE)
 	intrinsics.atomic_sub_explicit(&resize_mapped, n, .Relaxed)
 }
 
@@ -281,7 +281,7 @@ maintenance_release :: proc "contextless" (budget: int = RESIZE_RELEASE_BYTES, d
 		n := min(r.release_remaining, budget - released)
 		offset := r.old_cap * size_of(Slot) - r.release_remaining
 		p := rawptr(uintptr(r.old_slots) + uintptr(offset))
-		resize_require(posix.munmap(p, uint(n)) == .OK)
+		resize_require(linux.munmap(p, uint(n)) == .NONE)
 		intrinsics.atomic_sub_explicit(&resize_retired_mapped, n, .Relaxed)
 		intrinsics.atomic_sub_explicit(&resize_mapped, n, .Relaxed)
 		r.release_remaining -= n

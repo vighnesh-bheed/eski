@@ -5,7 +5,7 @@ cd "$(dirname "$0")/../.."
 PORT="${ESKI_AOF_PORT:-6611}"
 REF_PORT="${ESKI_AOF_REF_PORT:-6613}"
 SERVER="${ESKI_AOF_SERVER:-bin/eski}"
-IMAGE="${ESKI_REDIS_IMAGE:-docker.io/library/redis:7.4.11@sha256:44960b3100c48159a66d28c18b0588c193492e25f7551d60e51dd464fc3eca5b}"
+IMAGE="${ESKI_REDIS_IMAGE:-docker.io/library/redis:7}"
 NAME="eski-aof-roundtrip-$REF_PORT"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/eski-aof-roundtrip.XXXXXX")"
 PY=(python3 -I -B)

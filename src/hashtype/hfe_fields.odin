@@ -32,22 +32,11 @@ store_deadline :: proc(h: Hash, field: []u8, deadline: u64) {
 		pack_retime(h, field_at, deadline)
 		return
 	}
-	if h.table == nil {
-		if deadline == 0 || deadline == DEADLINE_UNSET {
-			return
-		}
-		held := compact_find(compact_of(h), field, hash_field(field))
-		resize_require(held >= 0)
-		compact_inflate(h)
-		vol_set(h.table, h.table.slots[held].blob, deadline)
-		return
-	}
 	slot := table_find(h.table, field, hash_field(field))
 	vol_set(h.table, slot.blob, deadline)
 	if h.table.resize != nil {
 		table_step(h.table, RESIZE_WRITE_SCANS, RESIZE_WRITE_MOVES)
 	}
-	settle(h)
 }
 
 retime_field :: proc(h: Hash, field: []u8, target: u64, cond: Expire_Condition, now: u64, tally: ^Expire_Tally) -> i64 {

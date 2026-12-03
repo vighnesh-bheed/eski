@@ -7,7 +7,7 @@ import rdb "../rdb"
 import "core:testing"
 
 #assert(size_of(Hash_Object) == 40)
-#assert(size_of(Table) == 72)
+#assert(size_of(Table) == 64)
 #assert(size_of(Slot) == 16)
 #assert(size_of(Blob) == 12)
 #assert(size_of(Vol_Item) == 16)
@@ -141,9 +141,6 @@ ordinary_check_fields :: proc(t: ^testing.T, h: Hash, start, end: int) {
 
 @(test)
 ordinary_resize_and_scan :: proc(t: ^testing.T) {
-	old_compact := compact_content_limit
-	defer compact_content_limit = old_compact
-	compact_content_limit = -1
 	h := create()
 	defer ordinary_cleanup()
 	defer destroy(h)
@@ -273,9 +270,6 @@ ordinary_expiry_and_increments :: proc(t: ^testing.T) {
 
 @(test)
 ordinary_random_pairing :: proc(t: ^testing.T) {
-	old_compact := compact_content_limit
-	defer compact_content_limit = old_compact
-	compact_content_limit = -1
 	for table in ([2]bool{false, true}) {
 		h := create()
 		defer destroy(h)
@@ -377,9 +371,6 @@ ordinary_cursor_and_options :: proc(t: ^testing.T) {
 
 @(test)
 ordinary_resize_queue_ownership :: proc(t: ^testing.T) {
-	old_compact := compact_content_limit
-	defer compact_content_limit = old_compact
-	compact_content_limit = -1
 	ordinary_cleanup()
 	baseline := resize_jobs
 	reg: Registry
@@ -513,9 +504,6 @@ ordinary_rdb_duplicate_validation :: proc(t: ^testing.T) {
 
 @(test)
 ordinary_metadata_copy_and_reset_accounting :: proc(t: ^testing.T) {
-	old_compact := compact_content_limit
-	defer compact_content_limit = old_compact
-	compact_content_limit = -1
 	for table in ([2]bool{false, true}) {
 		for volatile in ([2]bool{false, true}) {
 			reg: Registry
@@ -735,9 +723,6 @@ ordinary_large_rdb_load_across_resize :: proc(t: ^testing.T) {
 
 @(test)
 ordinary_all_fields_preserves_observed_order :: proc(t: ^testing.T) {
-	old_compact := compact_content_limit
-	defer compact_content_limit = old_compact
-	compact_content_limit = -1
 	for encoding in ([3]Encoding{.Listpack, .Listpack_Ex, .Hashtable}) {
 		h := create()
 		defer ordinary_cleanup()
@@ -810,9 +795,6 @@ ordinary_destroy_releases_owned_banks_immediately :: proc(t: ^testing.T) {
 
 @(test)
 ordinary_duplicate_add_preserves_both_banks_and_expiry :: proc(t: ^testing.T) {
-	old_compact := compact_content_limit
-	defer compact_content_limit = old_compact
-	compact_content_limit = -1
 	h := create()
 	defer ordinary_cleanup()
 	defer destroy(h)
@@ -961,9 +943,6 @@ ordinary_persistence_minimum_header_by_encoding :: proc(t: ^testing.T) {
 
 @(test)
 ordinary_scan_progresses_past_empty_buckets :: proc(t: ^testing.T) {
-	old_compact := compact_content_limit
-	defer compact_content_limit = old_compact
-	compact_content_limit = -1
 	h := create()
 	defer ordinary_cleanup()
 	defer destroy(h)

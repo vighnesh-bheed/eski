@@ -75,7 +75,6 @@ Job :: struct {
 	executed:     bool,
 	abort:        bool,
 	cancelled:    bool,
-	batchable:    bool,
 }
 
 @(private)
@@ -85,7 +84,6 @@ Shard :: struct {
 	head:   int,
 	len:    int,
 	parked: bool,
-	output_seen: u64,
 }
 
 Pool :: struct {
@@ -96,15 +94,6 @@ Pool :: struct {
 	threads:      [MAX_WORKERS]^thread.Thread,
 	worker_enter: proc(),
 	worker_leave: proc(),
-	input_work:   proc(rawptr),
-	input_data:   rawptr,
-	input_waiting: bool,
-	output_work:  proc(rawptr),
-	output_data:  rawptr,
-	output_epoch: u64,
-	output_active: int,
-	output_waiting: bool,
-	crowded:      bool,
 	assertion_failure: runtime.Assertion_Failure_Proc,
 	configured:   int,
 	nthreads:     int,
@@ -127,17 +116,7 @@ Pool :: struct {
 	memory_bytes: int,
 	owed:         u64,
 	signals:      u64,
-	attention_lead: [7]u64,
-	attention:    u64,
-	attention_tail: [7]u64,
-	output_attention: u64,
-	output_attention_tail: [7]u64,
 }
-
-INPUT_LINGER_NS :: 50_000
-INPUT_LINGER_TURNS :: 1024
-INPUT_LINGER_SPINS :: 32
-AFFINITY_WORDS :: 16
 
 @(private)
 Allocation_Header :: struct {
@@ -161,23 +140,15 @@ memory_used :: proc "contextless" (p: ^Pool) -> int {
 	return intrinsics.atomic_load_explicit(&p.memory_bytes, .Acquire) if p != nil else 0
 }
 
-allocation_charge :: #force_inline proc "contextless" (size: int, reservation := 0) -> int {
-	if size <= 0 || size > max(int) - size_of(Allocation_Header) || reservation < 0 || reservation > max(int) - size_of(Allocation_Header) - size {
-		return 0
+allocate :: proc "contextless" (p: ^Pool, size: int) -> []u8 {
+	if p == nil || size <= 0 || size > max(int) - size_of(Allocation_Header) {
+		return nil
 	}
-	return size + size_of(Allocation_Header) + reservation
-}
-
-budget :: #force_inline proc "contextless" (p: ^Pool) -> (limit: int, initialized: bool) {
-	initialized = intrinsics.atomic_load_explicit(&p.initialized, .Acquire)
-	limit = intrinsics.atomic_load_explicit(&p.memory_limit, .Acquire)
-	return
-}
-
-allocate :: proc "contextless" (p: ^Pool, size: int, reservation := 0) -> []u8 {
-	charge := allocation_charge(size, reservation)
-	if p == nil || charge == 0 { return nil }
-	limit, initialized := budget(p)
+	charge := size + size_of(Allocation_Header)
+	sync.mutex_lock(&p.mutex)
+	limit := p.memory_limit
+	initialized := p.initialized
+	sync.mutex_unlock(&p.mutex)
 	if !initialized || charge > limit {
 		return nil
 	}
@@ -192,7 +163,7 @@ allocate :: proc "contextless" (p: ^Pool, size: int, reservation := 0) -> []u8 {
 		}
 		used = previous
 	}
-	base := runtime.heap_alloc(size + size_of(Allocation_Header), false)
+	base := runtime.heap_alloc(charge, false)
 	if base == nil {
 		intrinsics.atomic_sub_explicit(&p.memory_bytes, charge, .Release)
 		return nil
@@ -360,7 +331,7 @@ execute_job :: proc(job: ^Job) {
 
 @(private = "file")
 idle :: proc "contextless" (p: ^Pool) -> bool {
-	return p.input_work == nil && p.queued == 0 && p.running == 0 && p.parked == p.nthreads
+	return p.queued == 0 && p.running == 0 && p.parked == p.nthreads
 }
 
 @(private = "file")
@@ -375,79 +346,6 @@ notify_completion :: proc "contextless" (fd: linux.Fd) {
 }
 
 @(private = "file")
-worker_batch :: proc(p: ^Pool, shard: ^Shard) {
-	jobs: [16]^Job = ---
-	count := 0
-	for count < min(shard.len, len(jobs)) {
-		slot := (shard.head + count) % CAPACITY
-		job := shard.queued[slot]
-		if !job.batchable { break }
-		jobs[count] = job
-		shard.queued[slot] = nil
-		count += 1
-	}
-	shard.head = (shard.head + count) % CAPACITY
-	shard.len -= count
-	p.queued -= count
-	p.running += 1
-	halted := p.halted
-	sync.mutex_unlock(&p.mutex)
-	for job in jobs[:count] {
-		intrinsics.atomic_store_explicit(&job.state, .Running, .Release)
-		job.arrived = 1
-		job.cancelled = halted
-		start := clock_ns()
-		if !halted { execute_job(job) }
-		job.elapsed_ns = max(clock_ns() - start, 0)
-		job.executed = true
-		job.departed = 1
-		if job.abort && !halted {
-			sync.mutex_lock(&p.mutex)
-			p.halted = true
-			sync.mutex_unlock(&p.mutex)
-			halted = true
-		}
-	}
-	sync.mutex_lock(&p.mutex)
-	notify := p.done_len == 0
-	for job in jobs[:count] {
-		p.completed[(p.done_head + p.done_len) % CAPACITY] = job
-		p.done_len += 1
-		intrinsics.atomic_store_explicit(&job.state, .Completed, .Release)
-	}
-	p.running -= 1
-	sync.mutex_unlock(&p.mutex)
-	if notify { notify_completion(p.fd) }
-}
-
-@(private = "file")
-affinity_crowded :: proc "contextless" (threads: int) -> bool {
-	mask: [AFFINITY_WORDS]u64
-	size, err := linux.sched_getaffinity(0, size_of(mask), &mask)
-	if err != .NONE || size <= 0 { return false }
-	cpus := 0
-	for word in mask { cpus += int(intrinsics.count_ones(word)) }
-	return cpus > 0 && cpus < threads
-}
-
-crowded :: #force_inline proc "contextless" (p: ^Pool) -> bool {
-	return p.crowded
-}
-
-input_linger :: proc "contextless" (p: ^Pool, seen: u64, word: ^u64 = nil) {
-	watched := word if word != nil else &p.attention
-	start := clock_ns()
-	for _ in 0 ..< INPUT_LINGER_TURNS {
-		for _ in 0 ..< INPUT_LINGER_SPINS {
-			if intrinsics.atomic_load_explicit(watched, .Acquire) != seen { return }
-			intrinsics.cpu_relax()
-		}
-		if clock_ns() - start >= INPUT_LINGER_NS { return }
-		linux.sched_yield()
-	}
-}
-
-@(private = "file")
 worker_main :: proc(t: ^thread.Thread) {
 	context.allocator = runtime.heap_allocator()
 	context.temp_allocator = runtime.nil_allocator()
@@ -458,7 +356,7 @@ worker_main :: proc(t: ^thread.Thread) {
 	shard := &p.shards[t.user_index]
 	for {
 		sync.mutex_lock(&p.mutex)
-		for shard.len == 0 && !(t.user_index == 0 && p.input_work != nil) && !(p.output_work != nil && shard.output_seen != p.output_epoch) && !p.stopping {
+		for shard.len == 0 && !p.stopping {
 			if !shard.parked {
 				shard.parked = true
 				p.parked += 1
@@ -472,42 +370,9 @@ worker_main :: proc(t: ^thread.Thread) {
 			shard.parked = false
 			p.parked -= 1
 		}
-		if t.user_index == 0 && p.input_work != nil {
-			work, data := p.input_work, p.input_data
-			sync.mutex_unlock(&p.mutex)
-			work(data)
-			sync.mutex_lock(&p.mutex)
-			p.input_work, p.input_data = nil, nil
-			if p.input_waiting { sync.cond_broadcast(&p.quiescent) }
-			seen := intrinsics.atomic_load_explicit(&p.attention, .Acquire)
-			linger := shard.len == 0 && p.pausing == 0 && !p.stopping && !p.crowded
-			sync.mutex_unlock(&p.mutex)
-			if linger { input_linger(p, seen) }
-			continue
-		}
-		if p.output_work != nil && shard.output_seen != p.output_epoch {
-			shard.output_seen = p.output_epoch
-			work, data := p.output_work, p.output_data
-			p.output_active += 1
-			sync.mutex_unlock(&p.mutex)
-			work(data)
-			sync.mutex_lock(&p.mutex)
-			p.output_active -= 1
-			if p.output_active == 0 && p.output_waiting { sync.cond_broadcast(&p.quiescent) }
-			word := &p.attention if t.user_index == 0 else &p.output_attention
-			seen := intrinsics.atomic_load_explicit(word, .Acquire)
-			linger := shard.len == 0 && p.pausing == 0 && !p.stopping && !p.crowded
-			sync.mutex_unlock(&p.mutex)
-			if linger { input_linger(p, seen, word) }
-			continue
-		}
 		if shard.len == 0 {
 			sync.mutex_unlock(&p.mutex)
 			return
-		}
-		if p.configured == 1 && shard.len > 1 && shard.queued[shard.head].batchable && shard.queued[(shard.head + 1) % CAPACITY].batchable {
-			worker_batch(p, shard)
-			continue
 		}
 		job := shard.queued[shard.head]
 		shard.queued[shard.head] = nil
@@ -567,8 +432,7 @@ init :: proc(p: ^Pool, workers, max_memory: int, worker_enter: proc() = nil, wor
 	}
 	p.fd = fd
 	p.configured = workers
-	p.crowded = affinity_crowded(workers + 1)
-	intrinsics.atomic_store_explicit(&p.memory_limit, max_memory, .Release)
+	p.memory_limit = max_memory
 	p.worker_enter = worker_enter
 	p.worker_leave = worker_leave
 	p.assertion_failure = assertion_failure
@@ -632,70 +496,6 @@ resume :: proc(p: ^Pool) -> bool {
 	return true
 }
 
-start_input :: proc "contextless" (p: ^Pool, work: proc(rawptr), data: rawptr, wake := true) -> bool {
-	sync.mutex_lock(&p.mutex)
-	defer sync.mutex_unlock(&p.mutex)
-	shard := &p.shards[0]
-	if p.nthreads == 0 || p.stopping || p.pausing > 0 || p.halted || !p.accepting && !p.paused ||
-	   p.outstanding != 0 || p.input_work != nil || work == nil || shard.parked && !wake {
-		return false
-	}
-	p.input_work, p.input_data = work, data
-	intrinsics.atomic_add_explicit(&p.attention, 1, .Release)
-	if shard.parked {
-		shard.parked = false
-		p.parked -= 1
-		sync.cond_signal(&shard.ready)
-	}
-	return true
-}
-
-join_input :: proc "contextless" (p: ^Pool) {
-	sync.mutex_lock(&p.mutex)
-	defer sync.mutex_unlock(&p.mutex)
-	for p.input_work != nil {
-		p.input_waiting = true
-		sync.cond_wait(&p.quiescent, &p.mutex)
-	}
-	p.input_waiting = false
-}
-
-start_output :: proc "contextless" (p: ^Pool, work: proc(rawptr), data: rawptr, helpers: int) -> bool {
-	sync.mutex_lock(&p.mutex)
-	defer sync.mutex_unlock(&p.mutex)
-	if p.nthreads == 0 || p.crowded || p.stopping || p.pausing > 0 || p.halted || !p.accepting && !p.paused ||
-	   p.input_work != nil || p.output_work != nil || p.output_active != 0 || work == nil {
-		return false
-	}
-	p.output_epoch += 1
-	p.output_work, p.output_data = work, data
-	intrinsics.atomic_add_explicit(&p.attention, 1, .Release)
-	intrinsics.atomic_add_explicit(&p.output_attention, 1, .Release)
-	missing := helpers - (p.nthreads - p.parked)
-	for index in 0 ..< p.nthreads {
-		if missing <= 0 { break }
-		shard := &p.shards[index]
-		if shard.parked {
-			shard.parked = false
-			p.parked -= 1
-			sync.cond_signal(&shard.ready)
-			missing -= 1
-		}
-	}
-	return true
-}
-
-join_output :: proc "contextless" (p: ^Pool) {
-	sync.mutex_lock(&p.mutex)
-	defer sync.mutex_unlock(&p.mutex)
-	p.output_work, p.output_data = nil, nil
-	for p.output_active != 0 {
-		p.output_waiting = true
-		sync.cond_wait(&p.quiescent, &p.mutex)
-	}
-	p.output_waiting = false
-}
-
 submit :: proc "contextless" (p: ^Pool, job: ^Job) -> bool {
 	if p == nil || job == nil {
 		return false
@@ -741,12 +541,10 @@ submit :: proc "contextless" (p: ^Pool, job: ^Job) -> bool {
 	job.abort = false
 	job.cancelled = false
 	wake: u64
-	others := false
 	for owned, owner in owners[:p.configured] {
 		if !owned {
 			continue
 		}
-		if owner != 0 { others = true }
 		shard := &p.shards[owner]
 		shard.queued[(shard.head + shard.len) % CAPACITY] = job
 		shard.len += 1
@@ -759,12 +557,6 @@ submit :: proc "contextless" (p: ^Pool, job: ^Job) -> bool {
 		}
 	}
 	p.outstanding += 1
-	if owners[0] {
-		intrinsics.atomic_add_explicit(&p.attention, 1, .Release)
-	}
-	if others {
-		intrinsics.atomic_add_explicit(&p.output_attention, 1, .Release)
-	}
 	if wake != 0 {
 		intrinsics.atomic_or_explicit(&p.owed, wake, .Release)
 	}
@@ -866,8 +658,6 @@ pause :: proc "contextless" (p: ^Pool) {
 	signal_owed(p)
 	sync.mutex_lock(&p.mutex)
 	intrinsics.atomic_store_explicit(&p.accepting, false, .Release)
-	intrinsics.atomic_add_explicit(&p.attention, 1, .Release)
-	intrinsics.atomic_add_explicit(&p.output_attention, 1, .Release)
 	signal_owed(p)
 	for !idle(p) {
 		p.pausing += 1
@@ -917,7 +707,7 @@ destroy :: proc(p: ^Pool) -> bool {
 		p.fd = -1
 	}
 	p.configured = 0
-	intrinsics.atomic_store_explicit(&p.memory_limit, 0, .Release)
+	p.memory_limit = 0
 	return true
 }
 
@@ -964,7 +754,10 @@ pending :: proc "contextless" (p: ^Pool) -> int {
 
 reserve_external :: proc "contextless" (p: ^Pool, bytes: int) -> bool {
 	if p == nil || bytes < 0 { return false }
-	limit, initialized := budget(p)
+	sync.mutex_lock(&p.mutex)
+	limit := p.memory_limit
+	initialized := p.initialized
+	sync.mutex_unlock(&p.mutex)
 	if !initialized || bytes > limit { return false }
 	used := intrinsics.atomic_load_explicit(&p.memory_bytes, .Relaxed)
 	for {

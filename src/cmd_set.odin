@@ -1,6 +1,5 @@
 package main
 
-import "base:runtime"
 import st "settype"
 import ht "hashtype"
 
@@ -63,7 +62,7 @@ set_object_move :: proc "contextless" (obj: rawptr, from: ^Db, to: ^Db) -> int {
 		return 0
 	}
 	st.maintenance_bind(s, to.sctx)
-	return s.chg if labels_on else s.acct
+	return s.acct
 }
 
 set_object_acct :: proc "contextless" (obj: rawptr) -> int {
@@ -74,13 +73,7 @@ set_object_acct :: proc "contextless" (obj: rawptr) -> int {
 set_sync :: proc "contextless" (db: ^Db, s: st.Set) {
 	st.maintenance_bind(s, db.sctx)
 	n := st.memory_usage(s)
-	if labels_on {
-		c := st.charge(s)
-		object_charged(db, n - s.acct, c - s.chg)
-		s.chg = c
-	} else {
-		object_account(db, n - s.acct)
-	}
+	object_account(db, n - s.acct)
 	s.acct = n
 }
 
@@ -686,10 +679,10 @@ set_resize_tick :: proc "contextless" () {
 	scans, moves, grants := 4096, 256, 64
 	empty, visits := 0, 0
 	finished := false
-	for grants > 0 && empty < len(db_parts) && visits < 128 && !finished {
+	for grants > 0 && empty < len(dbs) && visits < 128 && !finished {
 		visits += 1
-		d := db_parts[set_resize_db_next]
-		set_resize_db_next = (set_resize_db_next + 1) % len(db_parts)
+		d := &dbs[set_resize_db_next]
+		set_resize_db_next = (set_resize_db_next + 1) % len(dbs)
 		if d.sctx.resize_head == nil {
 			empty += 1
 			continue
@@ -709,10 +702,6 @@ set_resize_tick :: proc "contextless" () {
 				break
 			}
 		}
-	}
-	if owners_on && len(owner_active[.Set_Resize]) > 0 && now_ns() < deadline {
-		context = runtime.default_context()
-		owner_resize_tick(.Set_Resize, deadline)
 	}
 	st.maintenance_release(deadline_ns = now_ns() + 50_000)
 }

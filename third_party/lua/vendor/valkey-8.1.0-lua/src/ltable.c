@@ -357,7 +357,6 @@ static void rehash (lua_State *L, Table *t, const TValue *ek) {
 
 Table *luaH_new (lua_State *L, int narray, int nhash) {
   Table *t = luaM_new(L, Table);
-  G(L)->scopebytes += sizeof(Table) - LUA_GC_TABLE_HEADER;
   luaC_link(L, obj2gco(t), LUA_TTABLE);
   t->metatable = NULL;
   t->flags = cast_byte(~0);
@@ -366,8 +365,6 @@ Table *luaH_new (lua_State *L, int narray, int nhash) {
   t->sizearray = 0;
   t->lsizenode = 0;
   t->readonly = 0;
-  t->gc_scope = 0;
-  t->call_scope = 0;
   t->node = cast(Node *, dummynode);
   setarrayvector(L, t, narray);
   setnodevector(L, t, nhash);
@@ -379,7 +376,6 @@ void luaH_free (lua_State *L, Table *t) {
   if (t->node != dummynode)
     luaM_freearray(L, t->node, sizenode(t), Node);
   luaM_freearray(L, t->array, t->sizearray, TValue);
-  G(L)->scopebytes -= sizeof(Table) - LUA_GC_TABLE_HEADER;
   luaM_free(L, t);
 }
 

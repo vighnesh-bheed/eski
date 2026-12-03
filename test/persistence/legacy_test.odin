@@ -355,28 +355,23 @@ listpack_duplicate_validation :: proc(t: ^testing.T) {
 		testing.expectf(t, rdb.lp_validate_dups(lp.lp_view(p), c.deep, c.tuple), "%v should validate", c.items)
 		lp.lp_free(p)
 	}
-	Reject :: struct {
-		items:      []string,
-		tuple:      int,
-		shallow_ok: bool,
-	}
-	rejects := []Reject {
+	rejects := []Case {
 		{{"a", "b", "a"}, 1, true},
 		{{"1", "x", "01", "1"}, 1, true},
 		{{"m", "1", "m", "2"}, 2, true},
-		{{"m", "1", "n"}, 2, false},
-		{{"f", "v", "7", "g", "w", "5"}, 3, false},
-		{{"f", "v", "0", "g", "w", "5"}, 3, false},
-		{{"f", "v", "abc"}, 3, false},
-		{{"f", "v", "-1"}, 3, false},
-		{{"f", "v", "281474976710656"}, 3, false},
+		{{"m", "1", "n"}, 2, true},
+		{{"f", "v", "7", "g", "w", "5"}, 3, true},
+		{{"f", "v", "0", "g", "w", "5"}, 3, true},
+		{{"f", "v", "abc"}, 3, true},
+		{{"f", "v", "-1"}, 3, true},
+		{{"f", "v", "281474976710656"}, 3, true},
 		{{"f", "v", "1", "f", "w", "2"}, 3, true},
 	}
 	for c in rejects {
 		p := lp_of(c.items)
-		ok := rdb.lp_validate_dups(lp.lp_view(p), true, c.tuple)
+		ok := rdb.lp_validate_dups(lp.lp_view(p), c.deep, c.tuple)
 		testing.expectf(t, !ok, "%v should be rejected", c.items)
-		testing.expectf(t, rdb.lp_validate_dups(lp.lp_view(p), false, c.tuple) == c.shallow_ok, "%v without the deep check", c.items)
+		testing.expect(t, rdb.lp_validate_dups(lp.lp_view(p), false, c.tuple))
 		lp.lp_free(p)
 	}
 	broken := lp_of({"a", "b"})

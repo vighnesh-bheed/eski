@@ -18,7 +18,7 @@ REF_PORT="${ESKI_GEO_REF_PORT:-6498}"
 PORT="${ESKI_GEO_PORT:-6497}"
 SERVER="${ESKI_GEO_SERVER:-bin/eski}"
 SERVER_PID=""
-IMAGE="${ESKI_GEO_REF_IMAGE:-docker.io/library/redis:7.4.11@sha256:44960b3100c48159a66d28c18b0588c193492e25f7551d60e51dd464fc3eca5b}"
+IMAGE="${ESKI_GEO_REF_IMAGE:-docker.io/library/redis:7}"
 NAME="eski-geo-compare-$REF_PORT"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/eski-geo-compare.XXXXXX")"
 

@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 PORT="${ESKI_LPEX_REF_PORT:-6491}"
-IMAGE="docker.io/library/redis:7.4.11@sha256:44960b3100c48159a66d28c18b0588c193492e25f7551d60e51dd464fc3eca5b"
+IMAGE="docker.io/library/redis:7"
 NAME="eski-lpex-capture-$PORT"
 
 cleanup() {

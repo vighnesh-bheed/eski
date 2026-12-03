@@ -15,8 +15,6 @@ from support import Client, Server, ServerError, wait_for
 import transport
 
 REFERENCE_PORT = None
-KEYSPACE_THREADS = 0
-COMPUTE_THREADS = 0
 
 
 class Debugger(transport.Transport):
@@ -176,8 +174,7 @@ class Replies(unittest.TestCase):
     def setUp(self):
         self.instance = None
         if REFERENCE_PORT is None:
-            self.instance = Server(transport.BINARY, workers=COMPUTE_THREADS,
-                                   arguments=('--keyspace-threads', str(KEYSPACE_THREADS)) if KEYSPACE_THREADS else ())
+            self.instance = Server(transport.BINARY, workers=0)
             self.addCleanup(self.instance.close)
             self.instance.start()
         self.admin = self.connect()
@@ -305,16 +302,13 @@ class Replies(unittest.TestCase):
 
 
 def main():
-    global REFERENCE_PORT, KEYSPACE_THREADS, COMPUTE_THREADS
+    global REFERENCE_PORT
     parser = argparse.ArgumentParser()
     parser.add_argument('--server', type=Path, default=ROOT/'bin/eski')
     parser.add_argument('--reference-port', type=int)
     parser.add_argument('--case', action='append', default=[])
-    parser.add_argument('--keyspace-threads', type=int, default=0)
-    parser.add_argument('--compute-threads', type=int, default=0)
     args = parser.parse_args()
     transport.BINARY = args.server.resolve()
-    KEYSPACE_THREADS, COMPUTE_THREADS = args.keyspace_threads, args.compute_threads
     REFERENCE_PORT = args.reference_port
     suite = unittest.TestSuite()
     for kind in (Replies,) if REFERENCE_PORT is not None else (Debugger, Replies):

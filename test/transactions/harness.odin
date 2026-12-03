@@ -26,7 +26,6 @@ boot :: proc() -> runtime.Allocator {
 		context.allocator = runtime.heap_allocator()
 		j.mono_init()
 		j.config_init()
-		clear(&j.pst.save_params)
 		j.db_init()
 		j.commands_init()
 		j.acl_init()

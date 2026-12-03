@@ -19,8 +19,6 @@ from support import Client, Push, Server, ServerError, info, wait_for
 
 
 BINARY = ROOT/'bin/eski'
-KEYSPACE_THREADS = 0
-COMPUTE_THREADS = 0
 REFERENCE_PORT = None
 
 
@@ -86,7 +84,7 @@ class Fixture(unittest.TestCase):
             self.client.call('FLUSHDB')
             self.client.call('SCRIPT', 'FLUSH', 'SYNC')
         else:
-            self.server = Server(BINARY, workers=COMPUTE_THREADS, arguments=threads())
+            self.server = Server(BINARY, workers=0)
             self.addCleanup(self.server.close)
             self.server.start()
             self.client = self.server.client()
@@ -110,9 +108,8 @@ class Fixture(unittest.TestCase):
         self.client.call('CONFIG', 'SET', name, value)
         self.addCleanup(self.client.call, 'CONFIG', 'SET', name, old)
 
-    def new_server(self, arguments=(), workers=None):
-        instance = Server(BINARY, workers=COMPUTE_THREADS if workers is None else workers,
-                          arguments=tuple(arguments) if '--keyspace-threads' in arguments else threads() + tuple(arguments))
+    def new_server(self, arguments=(), workers=0):
+        instance = Server(BINARY, workers=workers, arguments=arguments)
         self.addCleanup(instance.close)
         return instance.start()
 
@@ -1031,9 +1028,9 @@ class Integration(Fixture):
         client = instance.client()
         payload = b'a'*1024
         before = info(client)
-        self.assertEqual(client.pipeline([('SETRANGE', 'worker:a', 0, payload), ('SETRANGE', 'worker:b', 0, payload),
+        self.assertEqual(client.pipeline([('SET', 'worker:a', payload), ('SET', 'worker:b', payload),
                                           ('EVAL', "return {redis.call('GET',KEYS[1]),redis.call('LCS',KEYS[1],KEYS[2],'LEN'),redis.call('SET','worker:out','done')}", 2, 'worker:a', 'worker:b')]),
-                         [1024, 1024, [payload, 1024, 'OK']])
+                         ['OK', 'OK', [payload, 1024, 'OK']])
         after = info(client)
         self.assertEqual(int(after['keyspace_jobs_submitted'])-int(before['keyspace_jobs_submitted']), 2)
         self.assertEqual(after['keyspace_jobs_pending'], '0')
@@ -1121,7 +1118,7 @@ class Busy(Fixture):
         self.assertEqual(log.count('* Lua script killed by user with SCRIPT KILL.'), 2)
 
     def test_unkillable_texts_and_nosave_shutdown_remove_pid_file(self):
-        instance = Server(BINARY, workers=COMPUTE_THREADS, arguments=threads())
+        instance = Server(BINARY, workers=0)
         self.addCleanup(instance.close)
         pidfile = instance.directory/'busy.pid'
         instance.arguments += ['--pidfile', str(pidfile), '--busy-reply-threshold', '1']
@@ -1383,23 +1380,16 @@ class Busy(Fixture):
         self.server.stop()
 
 
-def threads():
-    return ('--keyspace-threads', str(KEYSPACE_THREADS)) if KEYSPACE_THREADS else ()
-
-
 def main(argv=None):
-    global BINARY, REFERENCE_PORT, KEYSPACE_THREADS, COMPUTE_THREADS
+    global BINARY, REFERENCE_PORT
     parser = argparse.ArgumentParser(description='Original Lua correctness checks; no benchmarks or automatic compilation.')
     fallback = os.environ.get('ESKI_SCRIPTING_BIN', os.environ.get('ESKI_THREADING_BIN', ROOT/'bin/eski'))
     parser.add_argument('--server', type=Path, default=Path(fallback))
     parser.add_argument('--case', default='*', help='Class.method glob')
     parser.add_argument('--reference-port', type=int, help='run portable cases against an explicitly isolated localhost reference server')
     parser.add_argument('--timeout', type=int, default=240)
-    parser.add_argument('--keyspace-threads', type=int, default=0)
-    parser.add_argument('--compute-threads', type=int, default=0)
     args = parser.parse_args(argv)
     BINARY = args.server.resolve()
-    KEYSPACE_THREADS, COMPUTE_THREADS = args.keyspace_threads, args.compute_threads
     REFERENCE_PORT = args.reference_port
     if args.timeout <= 0 or (REFERENCE_PORT is None and not BINARY.is_file()):
         parser.error('positive timeout and an existing --server binary are required')

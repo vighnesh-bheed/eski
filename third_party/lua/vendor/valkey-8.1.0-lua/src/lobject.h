@@ -10,8 +10,6 @@
 
 
 #include <stdarg.h>
-#include <stdint.h>
-#include <stddef.h>
 
 
 #include "llimits.h"
@@ -221,11 +219,8 @@ typedef union Udata {
     struct Table *metatable;
     struct Table *env;
     size_t len;
-    uint64_t proxy_scope;
   } uv;
 } Udata;
-
-#define LUA_GC_UDATA_HEADER offsetof(Udata, uv.proxy_scope)
 
 
 
@@ -351,11 +346,7 @@ typedef struct Table {
   Node *lastfree;  /* any free position is before this position */
   GCObject *gclist;
   int sizearray;  /* size of `array' array */
-  uint64_t gc_scope;
-  uint64_t call_scope;
 } Table;
-
-#define LUA_GC_TABLE_HEADER offsetof(Table, gc_scope)
 
 
 

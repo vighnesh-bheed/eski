@@ -44,7 +44,7 @@ class ProcessTitle(unittest.TestCase):
             self.assertEqual(client.call('CONFIG', 'SET', 'proc-title-template', template), 'OK')
             self.assertEqual(read_title(server.process.pid), 'generation-%d %s' % (index, expected))
         self.assertEqual(info(client)['executable'], str(BINARY))
-        self.assertEqual(client.call('SETRANGE', 'title:workers', 0, 'alive'), 5)
+        self.assertEqual(client.call('SET', 'title:workers', 'alive'), 'OK')
         self.assertEqual(client.call('EVAL', 'return redis.call("GET",KEYS[1])', 1, 'title:workers'), b'alive')
         self.assertGreater(int(info(client)['keyspace_jobs_submitted']), 0)
 

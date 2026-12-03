@@ -78,9 +78,6 @@ random_element :: proc(h: Hash) -> (field: Value, value: Value) {
 		return
 	}
 	if h.encoding == .Hashtable {
-		if h.table == nil {
-			return compact_random_element(h)
-		}
 		b := table_random_blob(h.table)
 		return Value{str = blob_field(b)}, Value{str = blob_value(b)}
 	}
@@ -132,10 +129,6 @@ random_with_repeats :: proc(h: Hash, count: int, with_values: bool, fields: ^[dy
 	}
 	if h.encoding != .Hashtable {
 		packed_repeats(h, count, with_values, fields, values)
-		return
-	}
-	if h.table == nil {
-		compact_repeats(h, count, with_values, fields, values)
 		return
 	}
 	for _ in 0 ..< count {
@@ -213,10 +206,6 @@ random_unique :: proc(h: Hash, count: int, with_values: bool, fields: ^[dynamic]
 		every_row(h, with_values, fields, values)
 	case h.encoding != .Hashtable:
 		packed_ordered_subset(h, want, total, with_values, fields, values)
-	case h.table == nil && want * 2 <= total:
-		compact_distinct_draws(h, want, with_values, fields, values)
-	case h.table == nil:
-		compact_shuffled_prefix(h, want, with_values, fields, values)
 	case want * 2 <= total:
 		table_distinct_draws(h.table, want, with_values, fields, values)
 	case:

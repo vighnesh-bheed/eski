@@ -1,5 +1,0 @@
-{
- "note": "written by tools/improve_report.py reference from the main bundle of a full run; bench/baseline.py reads it for the match profile",
- "reference": null,
- "schema": "eski-match-reference-v1"
-}

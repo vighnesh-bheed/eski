@@ -5,7 +5,6 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import resp
-import saves
 
 
 def norm(r):
@@ -35,20 +34,6 @@ def dirty(c):
 def scenario(src_port, dst_port, auth, idle_wait):
     a = resp.Client(src_port)
     b = resp.Client(dst_port)
-    held = []
-    try:
-        for c in (a, b):
-            held.append((c, saves.hold(c)))
-        out = steps(a, b, dst_port, auth, idle_wait)
-    finally:
-        for c, points in held:
-            saves.release(c, points)
-    a.call("FLUSHALL")
-    b.call("FLUSHALL")
-    return out
-
-
-def steps(a, b, dst_port, auth, idle_wait):
     out = []
     host = "127.0.0.1"
     dst = str(dst_port)
@@ -99,8 +84,7 @@ def steps(a, b, dst_port, auth, idle_wait):
     out.append(("target keys", sorted(norm(b.call("KEYS", "*")))))
     out.append(("target ttl in range", 4000 <= b.call("PTTL", "ttlk") <= 5000))
     out.append(("target list length", b.call("LLEN", "big")))
-    groups = b.call("XINFO", "GROUPS", "st")
-    out.append(("target stream groups", len(groups) if isinstance(groups, list) else norm(groups)))
+    out.append(("target stream groups", len(b.call("XINFO", "GROUPS", "st"))))
     b.call("SELECT", "5")
     out.append(("target db 5", norm(b.call("GET", "k3"))))
     b.call("SELECT", "0")
@@ -133,6 +117,8 @@ def steps(a, b, dst_port, auth, idle_wait):
     if idle_wait:
         time.sleep(11.5)
         out.append(("cached after 11 seconds idle", cached(a)))
+    a.call("FLUSHALL")
+    b.call("FLUSHALL")
     return out
 
 

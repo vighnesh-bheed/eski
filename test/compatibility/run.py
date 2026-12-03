@@ -16,7 +16,6 @@ from support import Client, Server, ServerError, info, wait_for
 BINARY = ROOT / 'bin/eski'
 REFERENCE_PORT = None
 KEYSPACE_THREADS = 0
-COMPUTE_THREADS = 0
 
 
 class ConfiguredServer(Server):
@@ -28,7 +27,7 @@ class ConfiguredServer(Server):
         command = [str(self.binary), str(self.configuration), '--bind', '127.0.0.1',
                    '--port', str(self.port), '--dir', str(self.directory),
                    '--enable-debug-command', 'yes', '--enable-protected-configs', 'yes',
-                   '--compute-threads', str(COMPUTE_THREADS), '--keyspace-threads', str(KEYSPACE_THREADS)]
+                   '--compute-threads', '0', '--keyspace-threads', str(KEYSPACE_THREADS)]
         self.process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=self.log,
                                         stderr=subprocess.STDOUT, start_new_session=True)
         def ready():
@@ -49,7 +48,7 @@ class ConfiguredServer(Server):
 class Compatibility(unittest.TestCase):
     def setUp(self):
         if REFERENCE_PORT is None:
-            self.server = Server(BINARY, workers=COMPUTE_THREADS, arguments=('--keyspace-threads', str(KEYSPACE_THREADS)))
+            self.server = Server(BINARY, workers=0, arguments=('--keyspace-threads', str(KEYSPACE_THREADS)))
             self.addCleanup(self.server.close)
             self.server.start()
             self.port = self.server.port
@@ -109,7 +108,7 @@ class Compatibility(unittest.TestCase):
                                              b'__keyevent@0__:' + event, b'event-zset'])
 
     def test_config_rewrite_survives_restart(self):
-        server = ConfiguredServer(BINARY, workers=COMPUTE_THREADS)
+        server = ConfiguredServer(BINARY, workers=0)
         self.addCleanup(server.close)
         server.start()
         client = server.client()
@@ -125,7 +124,7 @@ class Compatibility(unittest.TestCase):
         self.assertEqual(client.call('CONFIG', 'GET', 'hz')[1], b'20')
 
     def test_maxclients_refusal_and_recovery(self):
-        server = Server(BINARY, workers=COMPUTE_THREADS, arguments=('--maxclients', '3'))
+        server = Server(BINARY, workers=0, arguments=('--maxclients', '3'))
         self.addCleanup(server.close)
         server.start()
         clients = [server.client() for unused in range(3)]
@@ -145,7 +144,7 @@ class Compatibility(unittest.TestCase):
         self.assertEqual(replacement.call('PING'), 'PONG')
 
     def test_migrate_copy_replace_auth_and_ttl(self):
-        destination = Server(BINARY, workers=COMPUTE_THREADS)
+        destination = Server(BINARY, workers=0)
         self.addCleanup(destination.close)
         destination.start()
         target = Client(destination.port)
@@ -169,7 +168,7 @@ class Compatibility(unittest.TestCase):
         self.assertEqual(target.call('PTTL', 'migration-key'), -1)
 
     def test_migrate_multiple_keys_preserves_types_and_missing_keys(self):
-        destination = Server(BINARY, workers=COMPUTE_THREADS)
+        destination = Server(BINARY, workers=0)
         self.addCleanup(destination.close)
         destination.start()
         target = destination.client()
@@ -531,19 +530,17 @@ class Compatibility(unittest.TestCase):
 
 
 def main():
-    global BINARY, REFERENCE_PORT, KEYSPACE_THREADS, COMPUTE_THREADS
+    global BINARY, REFERENCE_PORT, KEYSPACE_THREADS
     parser = argparse.ArgumentParser(description='Original single-node compatibility regressions; no compilation or benchmarks.')
     parser.add_argument('--server', type=Path, default=BINARY)
     parser.add_argument('--reference-port', type=int, help='explicitly isolated localhost reference fixture')
     parser.add_argument('--keyspace-threads', type=int, default=0)
-    parser.add_argument('--compute-threads', type=int, default=0)
     parser.add_argument('--case', default='*')
     parser.add_argument('--timeout', type=int, default=120)
     args = parser.parse_args()
     BINARY = args.server.resolve()
     REFERENCE_PORT = args.reference_port
     KEYSPACE_THREADS = args.keyspace_threads
-    COMPUTE_THREADS = args.compute_threads
     if args.timeout <= 0 or (REFERENCE_PORT is None and not BINARY.is_file()):
         parser.error('existing binary and positive timeout required')
     names = [name for name in unittest.defaultTestLoader.getTestCaseNames(Compatibility)

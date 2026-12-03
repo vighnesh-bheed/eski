@@ -18,7 +18,6 @@ Cmd_Group :: enum u8 {
 	Geo,
 	Stream,
 	Bitmap,
-	Module,
 }
 
 Acl_Cat :: enum u8 {
@@ -43,8 +42,6 @@ Acl_Cat :: enum u8 {
 	Connection,
 	Transaction,
 	Scripting,
-	Search,
-	Json,
 }
 
 Acl_Cats :: bit_set[Acl_Cat;u32]
@@ -108,7 +105,6 @@ Cmd_Doc :: struct {
 	acl:              Acl_Cats,
 	group:            Cmd_Group,
 	doc_flags:        Doc_Flags,
-	module:           string,
 }
 
 #assert(len(cmd_docs) == len(cmd_specs))
@@ -129,7 +125,6 @@ info_flags := [?]Info_Flag {
 	{.Write, "write"},
 	{.Readonly, "readonly"},
 	{.Denyoom, "denyoom"},
-	{.Module, "module"},
 	{.Admin, "admin"},
 	{.Pubsub, "pubsub"},
 	{.Noscript, "noscript"},
@@ -165,7 +160,6 @@ group_names := [Cmd_Group]string {
 	.Geo          = "geo",
 	.Stream       = "stream",
 	.Bitmap       = "bitmap",
-	.Module       = "module",
 }
 
 acl_names := [Acl_Cat]string {
@@ -190,8 +184,6 @@ acl_names := [Acl_Cat]string {
 	.Connection  = "@connection",
 	.Transaction = "@transaction",
 	.Scripting   = "@scripting",
-	.Search      = "@search",
-	.Json        = "@json",
 }
 
 @(private = "file")
@@ -354,7 +346,7 @@ doc_sub_find :: proc(parent: int, sub: []u8) -> int {
 	buf[n] = '|'
 	n += 1
 	for b in sub {
-		buf[n] = command_subcommand_byte(name, b)
+		buf[n] = lower(b)
 		n += 1
 	}
 	return doc_find(string(buf[:n]))
@@ -721,9 +713,6 @@ reply_docs :: proc(c: ^Conn, i: int) {
 	if d.complexity != "" {
 		n += 1
 	}
-	if d.module != "" {
-		n += 1
-	}
 	if d.doc_flags != {} {
 		n += 1
 	}
@@ -753,18 +742,9 @@ reply_docs :: proc(c: ^Conn, i: int) {
 	}
 	reply_bulk_str(c, "group")
 	reply_bulk_str(c, group_names[d.group])
-	module_late := d.module == JSON_MODULE_NAME || d.module == SEARCH_MODULE_NAME
-	if d.module != "" && !module_late {
-		reply_bulk_str(c, "module")
-		reply_bulk_str(c, d.module)
-	}
 	if d.complexity != "" {
 		reply_bulk_str(c, "complexity")
 		reply_bulk_str(c, d.complexity)
-	}
-	if module_late {
-		reply_bulk_str(c, "module")
-		reply_bulk_str(c, d.module)
 	}
 	if d.doc_flags != {} {
 		reply_bulk_str(c, "doc_flags")
@@ -916,12 +896,12 @@ acl_cat_by_name :: proc(name: []u8) -> (Acl_Cat, bool) {
 }
 
 @(private = "file")
-list_match :: proc(filter: List_Filter, arg: []u8, name: string, acl: Acl_Cats, module: string = "") -> bool {
+list_match :: proc(filter: List_Filter, arg: []u8, name: string, acl: Acl_Cats) -> bool {
 	switch filter {
 	case .None:
 		return true
 	case .Module:
-		return module != "" && eq_fold(arg, transmute([]u8)module)
+		return false
 	case .Aclcat:
 		cat, ok := acl_cat_by_name(arg)
 		return ok && cat in acl
@@ -949,14 +929,14 @@ list_walk :: proc(c: ^Conn, filter: List_Filter, arg: []u8, emit: bool) -> int {
 			continue
 		}
 		lo, hi := doc_subs(i)
-		if list_match(filter, arg, cmd_docs[i].name, cmd_docs[i].acl, cmd_docs[i].module) {
+		if list_match(filter, arg, cmd_docs[i].name, cmd_docs[i].acl) {
 			n += 1
 			if emit {
 				reply_bulk_str(c, cmd_docs[i].name)
 			}
 		}
 		for j in lo ..< hi {
-			if list_match(filter, arg, cmd_docs[j].name, cmd_docs[j].acl, cmd_docs[j].module) {
+			if list_match(filter, arg, cmd_docs[j].name, cmd_docs[j].acl) {
 				n += 1
 				if emit {
 					reply_bulk_str(c, cmd_docs[j].name)

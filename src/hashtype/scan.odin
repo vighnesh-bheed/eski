@@ -209,9 +209,6 @@ scan :: proc(h: Hash, cursor: u64, opts: Scan_Options, out: ^[dynamic]Value, now
 		scan_packed(h, &packed, out, now)
 		return 0
 	}
-	if h.table == nil {
-		return compact_scan(h, cursor, opts, out)
-	}
 	page := Scan_Page{opts = opts, out = out, table = h.table, now = now}
 	goal := max(opts.count, 1)
 	steps_left, overflow := intrinsics.overflow_mul(goal, SCAN_STEPS_PER_COUNT)

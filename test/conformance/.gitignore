@@ -3,4 +3,3 @@
 results/
 .redis
 .valkey
-.vectorset/

@@ -10,11 +10,9 @@ import unittest
 
 DOCKER = '''#!{python}
 import hashlib
-import io
 import json
 import os
 import sys
-import tarfile
 from pathlib import Path
 a = sys.argv[1:]
 with open(os.environ["FAKE_DOCKER_LOG"], "a") as f:
@@ -37,21 +35,11 @@ elif a[0] == "inspect":
         print(json.dumps({{"CpusetCpus": "6", "Memory": 1073741824, "MemorySwap": 1073741824, "NetworkMode": "host"}}))
 elif a[0] in ("version", "info"):
     print("29.0.0")
-elif a[0] == "create":
-    print("info-container")
-elif a[0] == "cp":
-    if a[1:] != ["info-container:/usr/share/doc/eski/build-info.txt", "-"]:
-        sys.exit(1)
-    data = ("name=eski\\nversion=eski v=0.1.0\\nbinary_sha256=" + "b" * 64 + "\\n").encode()
-    stream = io.BytesIO()
-    with tarfile.open(fileobj=stream, mode="w") as archive:
-        entry = tarfile.TarInfo("build-info.txt")
-        entry.size = len(data)
-        archive.addfile(entry, io.BytesIO(data))
-    sys.stdout.buffer.write(stream.getvalue())
 elif a[0] == "run":
     if "-d" in a:
         print("owned-container")
+    elif "--entrypoint" in a:
+        print("name=eski\\nversion=eski v=0.1.0\\nbinary_sha256=" + "b" * 64)
     elif "redis-cli" in a:
         cmd = a[a.index("redis-cli") + 5:]
         filled = Path(os.environ["FAKE_DOCKER_LOG"] + ".filled")
@@ -151,12 +139,6 @@ class RunnerHarnessTests(unittest.TestCase):
         target = summary['meta']['targets']['eski-docker']
         self.assertEqual(target['status'], 'ok')
         self.assertEqual(target['maxmemory_bytes'], 700000000)
-        self.assertEqual(target['binary_sha256'], 'b' * 64)
-        creates = [call for call in calls if call[0] == 'create']
-        self.assertEqual(len(creates), 1)
-        self.assertIn('--pull=never', creates[0])
-        self.assertEqual(creates[0][creates[0].index('--label') + 1], 'eski-bench=exam-fixture')
-        self.assertIn(['rm', 'info-container'], calls)
         self.assertEqual(summary['meta']['server_container_memory'], '1g')
         servers = [call for call in calls if call[0] == 'run' and '--workdir=/data' in call]
         self.assertEqual(len(servers), 2)
@@ -165,12 +147,11 @@ class RunnerHarnessTests(unittest.TestCase):
                 self.assertIn(flag, argv)
             self.assertEqual(argv[argv.index('--label') + 1], 'eski-bench=exam-fixture')
             self.assertEqual(argv[argv.index('--name') + 1], 'bench-eski-docker-exam-fixture')
-            image = argv.index('--bind') - 1
+            image = argv.index('--port') - 1
             self.assertTrue(argv[image].startswith('sha256:'))
-            self.assertEqual(argv[image + 1:], ['--bind', '127.0.0.1', '--port', '6791', '--save', '', '--appendonly', 'no', '--maxmemory', '700000000'])
+            self.assertEqual(argv[image + 1:], ['--port', '6791', '--save', '', '--appendonly', 'no', '--maxmemory', '700000000'])
         probes = [call for call in calls if call[0] == 'run' and '-d' in call and '--workdir=/data' not in call]
         self.assertTrue(all('--pull=never' in call and call[-4:] == ['--save', '', '--appendonly', 'no'] for call in probes))
-        self.assertTrue(probes and all(call[call.index('--bind') + 1] == '127.0.0.1' for call in probes))
         clients = [call for call in calls if call[0] == 'run' and any(value.startswith('--json-out-file=') for value in call)]
         self.assertTrue(all('--memory=256m' in call and '--pull=never' in call and call[call.index('-v') + 2].startswith('sha256:') for call in clients))
         self.assertTrue(all(call[0] != 'run' or '--pull=never' in call for call in calls))

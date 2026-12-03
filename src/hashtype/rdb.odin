@@ -12,7 +12,7 @@ rdb_type :: proc "contextless" (h: Hash) -> u8 {
 	case .Listpack_Ex:
 		return rdb.TYPE_HASH_LISTPACK_EX
 	case .Hashtable:
-		if h.table != nil && h.table.vol_len > 0 {
+		if h.table.vol_len > 0 {
 			return rdb.TYPE_HASH_TABLE_EX
 		}
 		return rdb.TYPE_HASH
@@ -31,8 +31,7 @@ rdb_save :: proc "contextless" (w: ^rdb.Writer, h: Hash) {
 		rdb.put_string(w, lp.lp_view(h.lp))
 		return
 	}
-	held := int(compact_of(h).count) if h.table == nil else h.table.count
-	rdb.put_len(w, u64(held))
+	rdb.put_len(w, u64(h.table.count))
 	it := iterator(h)
 	for next(&it) {
 		if type == rdb.TYPE_HASH_TABLE_EX {
@@ -101,16 +100,6 @@ admit_row :: proc(r: ^rdb.Reader, h: Hash, field, value: []u8, deadline: u64, la
 		pack_row(h, field, value, deadline, layout.stride)
 		return true
 	}
-	if h.table == nil {
-		if deadline == 0 || deadline == DEADLINE_UNSET {
-			if !compact_add_new(h, field, value) {
-				rdb.corrupt(r, "Duplicate hash fields detected")
-				return false
-			}
-			return true
-		}
-		compact_inflate(h)
-	}
 	blob := table_add_new(h.table, field, value)
 	if blob == nil {
 		rdb.corrupt(r, "Duplicate hash fields detected")
@@ -160,7 +149,6 @@ load_rows :: proc(r: ^rdb.Reader, count: u64, layout: Row_Layout, deep: bool) ->
 		destroy(h)
 		return nil
 	}
-	settle(h)
 	return h
 }
 
