@@ -576,29 +576,187 @@ class Model:
             return self.cost(kids[0])
         return min(self.cost(c) for c in kids)
 
-    def score(self, node, N, avg, d):
+    def estimate(self, node):
         kind = node[0]
         if kind in 'at':
-            f = 1 if kind == 'a' else self.posting(node[1], d)['frequency']
-            return contribution(avg, self.weights[node[2]], idf(N, self.cost(node)), f, doc_length(d))
+            return float(self.cost(node))
         kids = node[-1]
-        if kind in 'ilk':
-            order = sorted(range(len(kids)), key=lambda i: (self.cost(kids[i]), i))
-            return 1.0 * fold([self.score(kids[i], N, avg, d) for i in order])
         if kind in 'uf':
-            matched = [c for c in kids if d in set(self.eval_set(c))]
-            if kind == 'f':
-                return 1.0 * self.score(matched[0], N, avg, d)
-            return 1.0 * fold([self.score(c, N, avg, d) for c in matched])
+            total = 0.0
+            for c in kids:
+                total += self.estimate(c)
+            return total
         if kind == 'd':
-            return self.score(kids[0], N, avg, d)
-        return 1.0 * fold([self.score(c, N, avg, d) for c in kids])
+            return self.estimate(kids[0])
+        return min(self.estimate(c) for c in kids) / len(kids)
+
+    def score(self, node, N, avg, d):
+        f = 1 if node[0] == 'a' else self.posting(node[1], d)['frequency']
+        return contribution(avg, self.weights[node[2]], idf(N, self.cost(node)), f, doc_length(d))
+
+    def ranked(self, node, N, avg, mode=None):
+        run = Run(self, node, mode)
+        rows = []
+        d = run.next()
+        while d != END:
+            rows.append(f'{d}:{fbits(run.score(N, avg) * doc_score(d))}')
+            d = run.next()
+        return rows
 
     def visible(self, i):
         if i >= self.built or i >= len(self.table):
             return False
         lv, cs = self.table[i]
         return lv <= self.reader[0] and cs <= self.reader[1]
+
+
+class Run:
+    def __init__(self, m, node, mode=None):
+        self.m, self.node, self.kind, self.mode, self.doc = m, node, node[0], mode, 0
+        if self.kind in 'at':
+            self.docs = m.leaf_docs(node)
+            return
+        kids = node[-1]
+        self.kids = [Run(m, c, mode) for c in kids]
+        key = m.cost if mode == 'cost' else m.estimate
+        self.req = sorted(range(len(kids)), key=lambda i: (key(kids[i]), i))
+        self.conj, self.started, self.live, self.matched = 0, False, set(), []
+        self.order = list(range(len(kids)))
+
+    def next(self):
+        if self.doc == END:
+            return END
+        kind = self.kind
+        if kind in 'at':
+            i = bisect.bisect_right(self.docs, self.doc)
+            self.doc = self.docs[i] if i < len(self.docs) else END
+        elif kind in 'ilk':
+            self.doc = self.seek(self.doc + 1)
+        elif kind in 'uf':
+            if not self.started:
+                return self.start(1)
+            gone = []
+            for i in self.matched:
+                if self.kids[i].next() != END:
+                    self.live.add(i)
+                else:
+                    gone.append(i)
+            self.retire(gone)
+            return self.gather()
+        elif kind == 'd':
+            return self.settle(self.kids[0].next())
+        else:
+            return self.settle(self.conjunction(None))
+        return self.doc
+
+    def advance(self, t):
+        if self.doc != 0 and self.doc >= t:
+            return self.doc
+        kind = self.kind
+        if kind in 'at':
+            i = bisect.bisect_left(self.docs, t)
+            self.doc = self.docs[i] if i < len(self.docs) else END
+        elif kind in 'ilk':
+            self.doc = self.seek(max(t, 1))
+        elif kind in 'uf':
+            if not self.started:
+                return self.start(max(t, 1))
+            gone = []
+            for i in self.matched:
+                if self.kids[i].advance(t) != END:
+                    self.live.add(i)
+                else:
+                    gone.append(i)
+            self.matched = []
+            for i in sorted(i for i in self.live if self.kids[i].doc < t):
+                if self.kids[i].advance(t) == END:
+                    self.live.discard(i)
+                    gone.append(i)
+            self.retire(gone)
+            return self.gather()
+        elif kind == 'd':
+            return self.settle(self.kids[0].advance(t))
+        else:
+            return self.settle(self.conjunction(t))
+        return self.doc
+
+    def seek(self, target):
+        r = [self.kids[i] for i in self.req]
+        candidate = r[0].advance(target)
+        while candidate != END:
+            for c in r[1:]:
+                d = c.advance(candidate)
+                if d != candidate:
+                    candidate = r[0].advance(d)
+                    break
+            else:
+                return candidate
+        return END
+
+    def conjunction(self, t):
+        if t is None:
+            if self.conj != END:
+                self.conj = self.seek(self.conj + 1)
+        elif not (self.conj != 0 and self.conj >= t):
+            self.conj = self.seek(max(t, 1))
+        return self.conj
+
+    def settle(self, d):
+        while d != END:
+            if self.kind == 'd':
+                if self.kids[1].advance(d) != d:
+                    self.doc = d
+                    return d
+                d = self.kids[0].next()
+            else:
+                if self.m.phrase_ok(self.node, d):
+                    self.doc = d
+                    return d
+                d = self.conjunction(None)
+        self.doc = END
+        return END
+
+    def start(self, t):
+        self.started = True
+        gone = []
+        for i, c in enumerate(self.kids):
+            if c.advance(t) != END:
+                self.live.add(i)
+            else:
+                gone.append(i)
+        self.retire(gone)
+        return self.gather()
+
+    def retire(self, gone):
+        for p in sorted(self.order.index(i) for i in gone):
+            while p < len(self.order) and self.kids[self.order[p]].doc == END:
+                self.order[p] = self.order[-1]
+                self.order.pop()
+
+    def gather(self):
+        self.matched = []
+        if not self.live:
+            self.doc = END
+            return END
+        self.doc = min(self.kids[i].doc for i in self.live)
+        self.matched = sorted(i for i in self.live if self.kids[i].doc == self.doc)
+        self.live -= set(self.matched)
+        return self.doc
+
+    def score(self, N, avg):
+        kind = self.kind
+        if kind in 'at':
+            return self.m.score(self.node, N, avg, self.doc)
+        if kind in 'ilk':
+            return 1.0 * fold([self.kids[i].score(N, avg) for i in self.req])
+        if kind == 'f':
+            return 1.0 * self.kids[self.matched[0]].score(N, avg)
+        if kind == 'u':
+            ranked = self.matched if self.mode == 'query' else sorted(self.matched, key=self.order.index)
+            return 1.0 * fold([self.kids[i].score(N, avg) for i in ranked])
+        if kind == 'd':
+            return self.kids[0].score(N, avg)
+        return 1.0 * fold([c.score(N, avg) for c in self.kids])
 
 
 def tree_text(node):
@@ -639,13 +797,26 @@ def corpus():
     stats = {kind: 0 for kind in ROW_AREAS}
     extra = {'svbyte_values': 0, 'roaring_bitsets': 0, 'roaring_runs': 0, 'roaring_decodes_accepted': 0,
              'roaring_decodes_rejected': 0, 'postings': 0, 'posting_errors': {}, 'trees': 0, 'phrase_lists': 0,
-             'phrase_disjoint_checked': 0, 'stat_errors': {}, 'hidden_ops': 0, 'ordered_true': 0, 'unordered_true': 0}
+             'phrase_disjoint_checked': 0, 'stat_errors': {}, 'hidden_ops': 0, 'ordered_true': 0, 'unordered_true': 0,
+             'scores_union_order': 0, 'scores_estimate_order': 0}
     m = Model()
+    earlier = {}
 
     def emit(line, row):
         lines.append(line)
         expected.append(row)
         stats[line.split(' ')[0]] += 1
+
+    def emit_scores(N, tl, node, docs):
+        rows = m.ranked(node, N, tl / N)
+        assert [int(r.split(':')[0]) for r in rows] == docs, 'the cursor run visits the tree set'
+        for name, mode, count in (('union_adds_in_query_order', 'query', 'scores_union_order'),
+                                  ('intersection_adds_by_cost', 'cost', 'scores_estimate_order')):
+            alt = m.ranked(node, N, tl / N, mode)
+            if alt != rows:
+                extra[count] += 1
+                earlier.setdefault(name, (len(expected), 'TS|' + (','.join(alt) if alt else '-')))
+        emit(f'TS {N} {tl} {tree_text(node)}', 'TS|' + (','.join(rows) if rows else '-'))
 
     def random_values(n):
         out = []
@@ -960,9 +1131,7 @@ def corpus():
         emit(f'TA {tree_text(node)} {nats(targets)}', f'TA|{protocol(docs, targets)}')
         N = rng.choice([1, 10, 200, 5000])
         tl = N * rng.randrange(1, 20)
-        avg = tl / N
-        rows = [f'{d}:{fbits(m.score(node, N, avg, d) * doc_score(d))}' for d in docs]
-        emit(f'TS {N} {tl} {tree_text(node)}', 'TS|' + (','.join(rows) if rows else '-'))
+        emit_scores(N, tl, node, docs)
     set_deleted([])
     for _ in range(500):
         node = phrase_tree()
@@ -970,8 +1139,25 @@ def corpus():
         emit(f'TP {tree_text(node)}', f'TP|{nats(docs)}')
         N = rng.choice([10, 300])
         tl = N * 9
-        rows = [f'{d}:{fbits(m.score(node, N, tl / N, d) * doc_score(d))}' for d in docs]
-        emit(f'TS {N} {tl} {tree_text(node)}', 'TS|' + (','.join(rows) if rows else '-'))
+        emit_scores(N, tl, node, docs)
+    order_rng = random.Random(SEED + 1)
+    for k in range(12):
+        docs = sorted(order_rng.sample(range(1, 40), order_rng.choice([2, 9, 20, 26, 32, 36])))
+        m.arrays[k] = docs
+        emit(f'AR {k} {nats(docs)}', 'AR')
+
+    def wide(depth):
+        if depth == 0 or order_rng.randrange(5) == 0:
+            return ('a', order_rng.randrange(12), order_rng.randrange(len(weights)))
+        kind = order_rng.choice('uuiilf')
+        return (kind, [wide(depth - 1) for _ in range(order_rng.randrange(3, 6) if kind in 'uf' else order_rng.randrange(2, 5))])
+
+    for i in range(200):
+        node = wide(order_rng.choice([1, 2, 3]))
+        if i % 3 == 0:
+            node = (order_rng.choice('il'), [('i', [wide(0), wide(0)])] + [wide(0) for _ in range(order_rng.randrange(2, 4))])
+        N = order_rng.choice([40, 200])
+        emit_scores(N, N * order_rng.randrange(2, 12), node, m.eval_set(node))
     for _ in range(2500):
         k = rng.randrange(1, 5)
         lists = []
@@ -1153,7 +1339,7 @@ def corpus():
     for kind, count in stats.items():
         if count == 0:
             raise AssertionError('corpus has no ' + kind + ' rows')
-    return '\n'.join(lines) + '\n', expected, stats, extra
+    return '\n'.join(lines) + '\n', expected, stats, extra, earlier
 
 
 def compare(label, got, want):
@@ -1221,7 +1407,7 @@ def first_row(expected, prefix, accept):
     return next((i for i, row in enumerate(expected) if row.startswith(prefix) and accept(row)), None)
 
 
-def negative_controls(lines, expected):
+def negative_controls(lines, expected, earlier):
     cases = {'empty': '', 'truncated': '\n'.join(expected[:-1]) + '\n',
              'extra': '\n'.join(expected + [expected[0]]) + '\n'}
     kinds = {}
@@ -1314,6 +1500,13 @@ def negative_controls(lines, expected):
         mutated = list(expected)
         mutated[index] = mutate(index, expected[index])
         cases['semantic_' + name] = '\n'.join(mutated) + '\n'
+    for name in ('union_adds_in_query_order', 'intersection_adds_by_cost'):
+        if name not in earlier:
+            raise AssertionError('no row for semantic negative control ' + name)
+        index, row = earlier[name]
+        mutated = list(expected)
+        mutated[index] = row
+        cases['semantic_' + name] = '\n'.join(mutated) + '\n'
     rejected = []
     for name, mutant in cases.items():
         try:
@@ -1340,7 +1533,7 @@ def run():
         os.nice(10)
     fingerprints = check_fingerprints()
     lean_model, odin_bridge, axioms, kernel, versions, tools = build(output, args.lean_bin, args.odin)
-    trace, expected, stats, extra = corpus()
+    trace, expected, stats, extra, earlier = corpus()
     lines = trace.splitlines()
     path = output / 'cases.txt'
     path.write_text(trace)
@@ -1354,7 +1547,7 @@ def run():
         results[name] = hashlib.sha256(result.stdout.encode()).hexdigest()
     if results['lean'] != results['odin']:
         raise AssertionError('Lean oracle and Odin rows differ')
-    rejected = negative_controls(lines, expected)
+    rejected = negative_controls(lines, expected, earlier)
     modules = {module: set(re.findall(r'^theorem\s+(\w+)', (PACKAGE / f'Postings/{module}.lean').read_text(), re.M))
                for files in AREAS.values() for module in files}
     comparisons = {area: sum(count for kind, count in stats.items() if ROW_AREAS[kind] == area) for area in AREAS}

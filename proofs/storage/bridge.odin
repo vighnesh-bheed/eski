@@ -92,6 +92,10 @@ heap_slack_add :: proc "contextless" (p: rawptr, counted: int) {}
 heap_slack_drop :: proc "contextless" (p: rawptr, counted: int) {}
 heap_key_slack_drop :: proc "contextless" (kp: ^Key_Handle) {}
 heap_big_slack_drop :: proc "contextless" (bs: ^Big_Str) {}
+search_active_in :: proc "contextless" (db: ^Db) -> bool { no_objects() }
+search_document_changed :: proc "contextless" (db: ^Db, key: []u8, value: rawptr, on_json: bool) { no_objects() }
+search_deadline_written :: proc "contextless" (db: ^Db, key: []u8, on_json: bool, at: i64) { no_objects() }
+object_chg_of :: proc "contextless" (type: Obj_Type, obj: rawptr) -> int { no_objects() }
 mc_meta_on_write :: proc "contextless" (db: ^Db, kp: ^Key_Handle) {
 	if db.mc != nil || kp == nil { store_fatal("bridge has no memcached metadata") }
 }
@@ -427,7 +431,7 @@ main :: proc() {
 					}
 					reply = 1
 				} else {
-					key_set_deadline(&db, &t.slots[i].key, i64(deadline))
+					key_set_deadline(&db, &t.slots[i].key, &t.slots[i].val, i64(deadline))
 				}
 				t.slots[i].val.bits = unsigned(fields[3])
 				t.slots[i].meta = Slot_Meta{stamp = u16(number(fields[5]))}

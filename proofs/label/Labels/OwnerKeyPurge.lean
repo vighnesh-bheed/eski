@@ -25,7 +25,7 @@ def ocstep (c : OKCmd N V) (s : OState N V) : OState N V :=
   match c.op with
   | .write op => (okstep c.scope op s).2
   | .read _ => s
-  | .flush f => oflush c.scope f (orecord c.scope s)
+  | .flush f => oflush c.scope f s
   | .forget u => oforget (.user u) s
 
 def ocreply (ord : List TLabel → List TLabel) (c : OKCmd N V) (s : OState N V) : OKOut N V :=
@@ -67,7 +67,7 @@ theorem ocstep_local {R : Scope} {c : OKCmd N V} (hl : OLocal c) (hv : seesP R c
   · rfl
   · rename_i f hop
     rw [hop] at hl
-    rw [orestrict_eq, oflush_filter_hidden (by simp [everything, hl]) ?_, orecord_filter_hidden hv]
+    rw [orestrict_eq, oflush_filter_hidden (by simp [everything, hl]) ?_]
     · rfl
     · intro d h1 h2
       rcases h2 with h | h
@@ -92,8 +92,7 @@ theorem ocstep_consistent {R : Scope} {c : OKCmd N V} (hl : OLocal c) (hv : sees
     exact ht.2
   · exact he
   · rename_i f _
-    rw [orestrict_eq, orestrict_eq, ← oflush_filter, ← oflush_filter, ← orecord_filter hv, ← orecord_filter hv,
-      ← orestrict_eq, ← orestrict_eq, he]
+    rw [orestrict_eq, orestrict_eq, ← oflush_filter, ← oflush_filter, ← orestrict_eq, ← orestrict_eq, he]
   · rename_i u hop
     rw [hop] at hl
     exact hl.elim
@@ -125,13 +124,12 @@ theorem ocstep_parts_keep {c : OKCmd N V} (hf : ∀ u, c.op ≠ .forget u) {s : 
   split
   · exact okstep_parts_keep _ h
   · exact h
-  · exact orecord_keeps h
+  · exact h
   · rename_i u hop
     exact absurd hop (hf u)
 
-theorem oflush_records {W : Scope} {f : FlushCtx} (hu : isUserO W.2 = true) (s : OState N V) :
-    W ∈ (ocstep ⟨W, .flush f⟩ s).parts :=
-  orecord_records hu s
+theorem oflush_parts {W : Scope} {f : FlushCtx} (s : OState N V) : (ocstep ⟨W, .flush f⟩ s).parts = s.parts :=
+  rfl
 
 def okouts (ord : List TLabel → List TLabel) (R : Scope) (cs : List (OKCmd N V)) (s : OState N V) : List (OKOut N V) :=
   outsK seesP OKCmd.scope ocstep (ocreply ord) R cs s
@@ -182,7 +180,7 @@ theorem drop_local {v : List Nat} {c : OKCmd N V} (ha : OwnerAllowed v c) (hv : 
     simp [hW]
   · rfl
   · rename_i f _
-    rw [oflush_filter_hidden (oflush_user_own (by simp [hW, isUserO])) ?_, orecord_filter_hidden (by simp [hW])]
+    rw [oflush_filter_hidden (oflush_user_own (by simp [hW, isUserO])) ?_]
     intro d h1 _
     simp [h1, hW]
   · rename_i u hop
@@ -206,7 +204,7 @@ theorem drop_consistent {v : List Nat} {c : OKCmd N V} (ha : OwnerAllowed v c)
     exact ht.2
   · exact he
   · rename_i f _
-    rw [← oflush_filter, ← oflush_filter, ← orecord_filter hk.1, ← orecord_filter hk.1, he]
+    rw [← oflush_filter, ← oflush_filter, he]
   · rename_i u _
     rw [← oforget_filter, ← oforget_filter, he]
 

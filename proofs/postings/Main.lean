@@ -284,22 +284,197 @@ def foldScores : List Float → Float
   | [] => 0
   | x :: xs => xs.foldl (· + ·) x
 
-partial def scoreAt (st : St) (N : Nat) (avg : Float) (n : ANode) (d : Nat) : Float :=
-  match n with
-  | .leaf false _ w _ c => contribF avg (st.weights.getD w 1.0) (idfF N c) 1 (docLength d)
-  | .leaf true k w _ c =>
+def minEst : List Float → Float
+  | [] => 0
+  | x :: xs => xs.foldl (fun a b => if b < a then b else a) x
+
+partial def ANode.est : ANode → Float
+  | .leaf _ _ _ _ c => c.toFloat
+  | .inter kids _ _ => minEst (kids.map ANode.est) / kids.length.toFloat
+  | .uni _ kids _ _ => kids.foldl (fun acc k => acc + k.est) 0
+  | .diff a _ _ _ => a.est
+  | .phrase _ _ kids _ _ => minEst (kids.map ANode.est) / kids.length.toFloat
+
+def estOrder (kids : List ANode) : List Nat :=
+  (List.range kids.length).mergeSort fun i j => (kids.getD i default).est ≤ (kids.getD j default).est
+
+inductive Cur where
+  | leaf (docs : List Nat) (doc : Nat)
+  | inter (kids : Array Cur) (req : List Nat) (doc : Nat)
+  | uni (kids : Array Cur) (started : Bool) (live matched order : List Nat) (doc : Nat)
+  | diff (inc exc : Cur) (doc : Nat)
+  | phrase (kids : Array Cur) (req set : List Nat) (conj doc : Nat)
+
+instance : Inhabited Cur := ⟨.leaf [] 0⟩
+
+def Cur.doc : Cur → Nat
+  | .leaf _ d | .inter _ _ d | .uni _ _ _ _ _ d | .diff _ _ d | .phrase _ _ _ _ d => d
+
+partial def mkCur : ANode → Cur
+  | .leaf _ _ _ s _ => .leaf s 0
+  | .inter kids _ _ => .inter (kids.map mkCur).toArray (estOrder kids) 0
+  | .uni _ kids _ _ => .uni (kids.map mkCur).toArray false [] [] (List.range kids.length) 0
+  | .diff a b _ _ => .diff (mkCur a) (mkCur b) 0
+  | .phrase _ _ kids s _ => .phrase (kids.map mkCur).toArray (estOrder kids) s 0 0
+
+inductive Move where
+  | next
+  | adv (t : Nat)
+
+def retire (ks : Array Cur) (order gone : List Nat) : List Nat := Id.run do
+  let mut ord := order.toArray
+  for p in (gone.map order.idxOf).mergeSort (· ≤ ·) do
+    let mut more := true
+    while more do
+      if p < ord.size then
+        if (ks[ord[p]!]!).doc == endDoc then
+          ord := (ord.set! p ord[ord.size - 1]!).pop
+        else
+          more := false
+      else
+        more := false
+  return ord.toList
+
+def uniFinish (ks : Array Cur) (live gone order : List Nat) : Cur × Nat :=
+  let order := retire ks order gone
+  if live.isEmpty then (.uni ks true [] [] order endDoc, endDoc)
+  else
+    let d := live.foldl (fun m i => min m (ks[i]!).doc) endDoc
+    let matched := (live.filter fun i => (ks[i]!).doc == d).mergeSort (· ≤ ·)
+    (.uni ks true (live.filter fun i => (ks[i]!).doc != d) matched order d, d)
+
+mutual
+
+partial def curStep (c : Cur) (op : Move) : Cur × Nat :=
+  match c, op with
+  | .leaf docs d, .next =>
+    if d == endDoc then (c, endDoc) else
+      let e := (docs.find? (· > d)).getD endDoc
+      (.leaf docs e, e)
+  | .leaf docs d, .adv t =>
+    if d != 0 && d ≥ t then (c, d) else
+      let e := (docs.find? (· ≥ t)).getD endDoc
+      (.leaf docs e, e)
+  | .inter kids req d, .next =>
+    if d == endDoc then (c, endDoc) else
+      let (ks, e) := seekReq kids req (d + 1)
+      (.inter ks req e, e)
+  | .inter kids req d, .adv t =>
+    if d != 0 && d ≥ t then (c, d) else
+      let (ks, e) := seekReq kids req (max t 1)
+      (.inter ks req e, e)
+  | .uni kids started live matched order d, .next =>
+    if d == endDoc then (c, endDoc)
+    else if !started then uniStart kids order 1
+    else
+      let (ks, lv, gone) := stepAll kids matched .next live []
+      uniFinish ks lv gone order
+  | .uni kids started live matched order d, .adv t =>
+    if d != 0 && d ≥ t then (c, d)
+    else if !started then uniStart kids order (max t 1)
+    else
+      let (ks, lv, gone) := stepAll kids matched (.adv t) live []
+      let (ks, lv, gone) := stepAll ks (lv.filter fun i => (ks[i]!).doc < t) (.adv t)
+        (lv.filter fun i => (ks[i]!).doc ≥ t) gone
+      uniFinish ks lv gone order
+  | .diff inc exc d, .next =>
+    if d == endDoc then (c, endDoc) else
+      let (inc, e) := curStep inc .next
+      diffSettle inc exc e
+  | .diff inc exc d, .adv t =>
+    if d != 0 && d ≥ t then (c, d) else
+      let (inc, e) := curStep inc (.adv t)
+      diffSettle inc exc e
+  | .phrase kids req s conj d, .next =>
+    if d == endDoc then (c, endDoc) else
+      let (ks, e) := conjNext kids req conj
+      phraseSettle ks req s e
+  | .phrase kids req s conj d, .adv t =>
+    if d != 0 && d ≥ t then (c, d) else
+      let (ks, e) := if conj != 0 && conj ≥ t then (kids, conj) else seekReq kids req (max t 1)
+      phraseSettle ks req s e
+
+partial def stepAll (ks : Array Cur) (idx : List Nat) (op : Move) (live gone : List Nat) :
+    Array Cur × List Nat × List Nat :=
+  match idx with
+  | [] => (ks, live, gone)
+  | i :: rest =>
+    let (k, e) := curStep ks[i]! op
+    if e == endDoc then stepAll (ks.set! i k) rest op live (gone ++ [i])
+    else stepAll (ks.set! i k) rest op (live ++ [i]) gone
+
+partial def uniStart (kids : Array Cur) (order : List Nat) (t : Nat) : Cur × Nat :=
+  let (ks, live, gone) := stepAll kids (List.range kids.size) (.adv t) [] []
+  uniFinish ks live gone order
+
+partial def diffSettle (inc exc : Cur) (d : Nat) : Cur × Nat :=
+  if d == endDoc then (.diff inc exc endDoc, endDoc)
+  else
+    let (exc, e) := curStep exc (.adv d)
+    if e != d then (.diff inc exc d, d)
+    else
+      let (inc, d) := curStep inc .next
+      diffSettle inc exc d
+
+partial def seekReq (kids : Array Cur) (req : List Nat) (target : Nat) : Array Cur × Nat :=
+  match req with
+  | [] => (kids, endDoc)
+  | r0 :: rest =>
+    let (k0, c0) := curStep kids[r0]! (.adv target)
+    leap (kids.set! r0 k0) r0 rest c0
+
+partial def leap (kids : Array Cur) (r0 : Nat) (rest : List Nat) (cand : Nat) : Array Cur × Nat :=
+  if cand == endDoc then (kids, endDoc)
+  else
+    match agree kids rest cand with
+    | (ks, none) => (ks, cand)
+    | (ks, some d) =>
+      let (k0, c0) := curStep ks[r0]! (.adv d)
+      leap (ks.set! r0 k0) r0 rest c0
+
+partial def agree (kids : Array Cur) (rest : List Nat) (cand : Nat) : Array Cur × Option Nat :=
+  match rest with
+  | [] => (kids, none)
+  | i :: more =>
+    let (k, d) := curStep kids[i]! (.adv cand)
+    if d != cand then (kids.set! i k, some d) else agree (kids.set! i k) more cand
+
+partial def conjNext (kids : Array Cur) (req : List Nat) (conj : Nat) : Array Cur × Nat :=
+  if conj == endDoc then (kids, endDoc) else seekReq kids req (conj + 1)
+
+partial def phraseSettle (kids : Array Cur) (req s : List Nat) (d : Nat) : Cur × Nat :=
+  if d == endDoc then (.phrase kids req s endDoc endDoc, endDoc)
+  else if s.contains d then (.phrase kids req s d d, d)
+  else
+    let (ks, e) := conjNext kids req d
+    phraseSettle ks req s e
+
+end
+
+partial def scoreCur (st : St) (N : Nat) (avg : Float) (n : ANode) (c : Cur) : Float :=
+  match n, c with
+  | .leaf false _ w _ cost, .leaf _ d => contribF avg (st.weights.getD w 1.0) (idfF N cost) 1 (docLength d)
+  | .leaf true k w _ cost, .leaf _ d =>
     let f := ((posting st k d).map (·.freq)).getD 0
-    contribF avg (st.weights.getD w 1.0) (idfF N c) f (docLength d)
-  | .inter kids _ _ =>
-    let sorted := kids.mergeSort fun a b => a.cost ≤ b.cost
-    1.0 * foldScores ((sorted.filter (·.has d)).map fun c => scoreAt st N avg c d)
-  | .uni first kids _ _ =>
-    let m := kids.filter (·.has d)
-    if m.isEmpty then 0
-    else if first then 1.0 * scoreAt st N avg (m.getD 0 (.leaf false 0 0 [] 0)) d
-    else 1.0 * foldScores (m.map fun c => scoreAt st N avg c d)
-  | .diff a _ _ _ => scoreAt st N avg a d
-  | .phrase _ _ kids _ _ => 1.0 * foldScores (kids.map fun c => scoreAt st N avg c d)
+    contribF avg (st.weights.getD w 1.0) (idfF N cost) f (docLength d)
+  | .inter kids _ _, .inter ks req _ =>
+    1.0 * foldScores (req.map fun i => scoreCur st N avg (kids.getD i default) ks[i]!)
+  | .uni first kids _ _, .uni ks _ _ matched order _ =>
+    match matched with
+    | [] => 0
+    | m0 :: _ =>
+      if first then 1.0 * scoreCur st N avg (kids.getD m0 default) ks[m0]!
+      else 1.0 * foldScores ((matched.mergeSort fun i j => order.idxOf i ≤ order.idxOf j).map fun i =>
+        scoreCur st N avg (kids.getD i default) ks[i]!)
+  | .diff a _ _ _, .diff inc _ _ => scoreCur st N avg a inc
+  | .phrase _ _ kids _ _, .phrase ks _ _ _ _ =>
+    1.0 * foldScores ((List.range kids.length).map fun i => scoreCur st N avg (kids.getD i default) ks[i]!)
+  | _, _ => 0
+
+partial def scoredRows (st : St) (N : Nat) (avg : Float) (a : ANode) (c : Cur) (acc : List String) : List String :=
+  let (c, d) := curStep c .next
+  if d == endDoc then acc.reverse
+  else scoredRows st N avg a c (s!"{d}:{fbits (scoreCur st N avg a c * docScore d)}" :: acc)
 
 def domLabel (a b : Nat × List Nat) : Bool := b.1 ≤ a.1 && b.2.all (a.2.contains ·)
 
@@ -477,8 +652,7 @@ def step (st : St) (f : List String) : Except String (St × String) := do
     let (n, _) ← parseNode t.toList
     let avg : Float := if N > 0 then tl.toFloat / N.toFloat else 0
     let a := annotate st n
-    let rows := a.set.map fun d => s!"{d}:{fbits (scoreAt st N avg a d * docScore d)}"
-    return (st, s!"TS|{joinOr rows}")
+    return (st, s!"TS|{joinOr (scoredRows st N avg a (mkCur a) [])}")
   | ["LB", lv, cs] =>
     let l := canonLabel (← parseNat lv) (← parseNats cs)
     match st.table.findIdx? (· == l) with

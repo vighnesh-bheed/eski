@@ -244,8 +244,6 @@ def afterRefusal (OD : ODyn) (id : Nat) (oc : OConn) (m : String) : ODyn :=
 
 def topLabelOf (E : AEnv) (l : TLabel) : Bool := domT l (ttop E.cfg.base.levels.length E.cfg.base.comps.length)
 
-def errOwnerAof : String :=
-  "ERR the append-only file is off while owner mode is on; SAVE and BGSAVE write owner snapshots"
 def errOwnerMigrate : String := "ERR MIGRATE is off while owner mode is on; move keys with DUMP and RESTORE"
 
 def schemeLabelled (E : AEnv) : Bool :=
@@ -253,7 +251,6 @@ def schemeLabelled (E : AEnv) : Bool :=
 
 def ownerMsg (E : AEnv) (m : String) : String :=
   if schemeLabelled E then m
-  else if m == errAof then errOwnerAof
   else if m == errMigrate then errOwnerMigrate
   else m
 
@@ -1286,12 +1283,15 @@ theorem ownerTop_exists {args : List Arg} (h : ownerTop args = true) : cmdExists
 
 theorem ownerTop_snapshot {args : List Arg}
     (h : isCmd args "save" = true ∨ isCmd args "bgsave" = true ∨ isCmd args "shutdown" = true ∨
-      (isCmd args "config" = true ∧ configPersistence args = true)) : ownerTop args = true := by
-  rcases h with h | h | h | ⟨h, hs⟩
+      isCmd args "bgrewriteaof" = true ∨ (isCmd args "config" = true ∧
+        (argIs args 1 "set" = true ∨ argIs args 1 "rewrite" = true ∨ argIs args 1 "resetstat" = true))) :
+    ownerTop args = true := by
+  rcases h with h | h | h | h | ⟨h, hs⟩
   · simp [ownerTop, (snapshot_commands_top (Or.inl h)).1]
   · simp [ownerTop, (snapshot_commands_top (Or.inr (Or.inl h))).1]
-  · simp [ownerTop, (snapshot_commands_top (Or.inr (Or.inr h))).1]
-  · simp [ownerTop, (config_persistence_top h hs).1]
+  · simp [ownerTop, (snapshot_commands_top (Or.inr (Or.inr (Or.inl h)))).1]
+  · simp [ownerTop, (snapshot_commands_top (Or.inr (Or.inr (Or.inr h)))).1]
+  · simp [ownerTop, (config_write_top h hs).1]
 
 theorem ownerPhase_top {r : ORules} {oc : OConn} {inMulti : Bool} {inner : List Arg} {topLabel : Bool} {pick : Pick}
     {ctx : Option Owner} {tok : Option TokOwner} {o : Owner} {oc' : OConn}
@@ -1310,15 +1310,14 @@ theorem ownerPhase_top_text {r : ORules} {oc : OConn} {inMulti : Bool} {inner : 
   simp [ownerPhase, ht, hn]
 
 theorem ownerMsg_unlabelled (E : AEnv) (h : schemeLabelled E = false) :
-    ownerMsg E errAof = errOwnerAof ∧ ownerMsg E errMigrate = errOwnerMigrate := by
-  have hne : (errMigrate == errAof) = false := by decide
-  simp [ownerMsg, h, hne]
+    ownerMsg E errMigrate = errOwnerMigrate := by
+  simp [ownerMsg, h]
 
 theorem ownerMsg_labelled (E : AEnv) (h : schemeLabelled E = true) (m : String) : ownerMsg E m = m := by
   simp [ownerMsg, h]
 
-theorem ownerMsg_other (E : AEnv) {m : String} (h1 : m ≠ errAof) (h2 : m ≠ errMigrate) : ownerMsg E m = m := by
-  simp [ownerMsg, h1, h2]
+theorem ownerMsg_other (E : AEnv) {m : String} (h : m ≠ errMigrate) : ownerMsg E m = m := by
+  simp [ownerMsg, h]
 
 theorem labelStepO_gate {E : AEnv} {OE : OEnv} {D : ADyn} {id : Nat} {c : AConn} {args inner : List Arg} {l : TLabel}
     {ctx : Option ACtx} (h : (labelStepO E OE D id c args).arrival = .ok l inner ctx) :

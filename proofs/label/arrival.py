@@ -6,13 +6,9 @@ KNOWN = {b'get', b'set', b'ping', b'echo', b'select', b'auth', b'hello', b'quit'
          b'multi', b'exec', b'discard', b'watch', b'unwatch', b'subscribe', b'psubscribe', b'ssubscribe', b'save', b'bgsave',
          b'bgrewriteaof', b'dump', b'restore', b'migrate', b'debug', b'monitor', b'swapdb', b'latency', b'memory', b'slowlog', b'config', b'shutdown', b'eval', b'publish',
          b'script', b'function', b'lastsave'}
-PERSISTENCE = {b'bgrewriteaof', b'migrate'}
+PERSISTENCE = {b'migrate'}
 OLD_PERSISTENCE = {b'save', b'bgsave', b'bgrewriteaof', b'dump', b'restore', b'migrate'}
-PERSISTENCE_NAMES = {b'save', b'appendonly', b'appendfsync', b'dir', b'dbfilename', b'appenddirname', b'appendfilename',
-                     b'stop-writes-on-bgsave-error', b'rdbcompression', b'rdbchecksum', b'key-load-delay',
-                     b'owners-forget-snapshot-delay'}
-PERSISTENCE_PREFIXES = (b'aof-', b'auto-aof-', b'rdb-', b'shutdown-')
-SNAPSHOT_TOP = {b'save', b'bgsave', b'shutdown'}
+SNAPSHOT_TOP = {b'save', b'bgsave', b'shutdown', b'bgrewriteaof'}
 INVALID = 'ERR invalid label'
 CONTEXT = 'ERR invalid context'
 TOKEN = 'ERR invalid label token'
@@ -39,17 +35,15 @@ OWNER_MIGRATE = 'ERR MIGRATE is off while owner mode is on; move keys with DUMP 
 OLD_OWNER_PERSIST = 'ERR persistence is off while owner mode is on'
 OWNER_TEXTS = {AOF: OWNER_AOF, MIGRATE_OFF: OWNER_MIGRATE, OLD_PERSIST: OLD_OWNER_PERSIST}
 REFUSALS = {PER_COMMAND: 'refused_per_command', TOKEN_ONLY: 'refused_token_only', TRANSACTION: 'refused_transaction',
-            NESTED: 'refused_nested', MISMATCH: 'refused_mismatch', TOP: 'refused_top', AOF: 'refused_persist',
-            MIGRATE_OFF: 'refused_migrate',
+            NESTED: 'refused_nested', MISMATCH: 'refused_mismatch', TOP: 'refused_top', MIGRATE_OFF: 'refused_migrate',
             SESSION_NEEDED: 'refused_session_needed', INVALID: 'refused_invalid', CONTEXT: 'refused_context',
             TOKEN: 'refused_token'}
 
 
 MUTANTS = ('pin_before_acl', 'kill_by_dominance', 'pin_at_admission', 'multi_naming_ignored', 'token_counts_as_named',
-           'persistence_old_set', 'top_only_old_set', 'persistence_single_text', 'migrate_text_as_aof',
-           'owner_migrate_unmapped', 'top_before_persistence', 'shutdown_abort_open', 'config_set_any_position',
-           'config_set_first_name', 'config_get_counts', 'prefix_without_dash', 'lastsave_saved_below_top',
-           'lastsave_label_top')
+           'persistence_old_set', 'top_only_old_set', 'persistence_single_text', 'aof_refused_before_top',
+           'owner_migrate_unmapped', 'shutdown_abort_open', 'config_set_open', 'config_rewrite_open', 'config_get_top',
+           'lastsave_saved_below_top', 'lastsave_label_top')
 ACL_POOL = [b'subscribe', b'psubscribe', b'ssubscribe', b'client|tracking', b'get', b'swapdb', b'monitor', b'bgrewriteaof']
 
 
@@ -382,8 +376,6 @@ class Arrival:
                 self.note(event + '_push')
             return msg
         top = self.top(label)
-        if self.mutant == 'top_before_persistence' and self.top_only(args) and not top:
-            return TOP
         if self.persist_refused(args):
             if top:
                 self.note('refused_persist_at_top')
@@ -391,33 +383,14 @@ class Arrival:
         if self.top_only(args) and not top:
             if n in SNAPSHOT_TOP:
                 self.note('refused_top_snapshot')
-            if n == b'config' and self.config_persistence(args):
+            if n == b'config':
                 self.note('refused_top_config')
             return TOP
         if not top and n in (b'dump', b'restore', b'lastsave'):
             self.note('open_below_top')
-        if not top and n == b'config' and self.arg_is(args, 1, b'set'):
-            self.note('config_set_open')
+        if not top and n == b'config':
+            self.note('config_read_open')
         return None
-
-    def persistence_name(self, a):
-        b = self.lit(a)
-        if b is None:
-            return False
-        b = b.lower()
-        prefixes = tuple(p[:-1] for p in PERSISTENCE_PREFIXES) if self.mutant == 'prefix_without_dash' else PERSISTENCE_PREFIXES
-        return b in PERSISTENCE_NAMES or any(b.startswith(p) for p in prefixes)
-
-    def config_persistence(self, args):
-        if not (self.arg_is(args, 1, b'set') or (self.mutant == 'config_get_counts' and self.arg_is(args, 1, b'get'))):
-            return False
-        if self.mutant == 'config_set_any_position':
-            names = args[2:]
-        elif self.mutant == 'config_set_first_name':
-            names = args[2:3]
-        else:
-            names = args[2::2]
-        return any(self.persistence_name(a) for a in names)
 
     def persist_refused(self, args):
         n = self.name(args)
@@ -425,14 +398,16 @@ class Arrival:
             return n in OLD_PERSISTENCE or \
                 (n == b'debug' and (self.arg_is(args, 1, b'reload') or self.arg_is(args, 1, b'loadaof'))) or \
                 (n == b'shutdown' and any(self.word(a, b'save') for a in args[1:]))
-        return n in PERSISTENCE or (n == b'debug' and self.arg_is(args, 1, b'loadaof'))
+        if self.mutant == 'aof_refused_before_top' and (n == b'bgrewriteaof' or (n == b'debug' and self.arg_is(args, 1, b'loadaof'))):
+            return True
+        return n in PERSISTENCE
 
     def persist_text(self, args):
         if self.mutant == 'persistence_single_text':
             return OLD_PERSIST
-        if self.is_cmd(args, b'migrate') and self.mutant != 'migrate_text_as_aof':
-            return MIGRATE_OFF
-        return AOF
+        if self.mutant == 'aof_refused_before_top' and not self.is_cmd(args, b'migrate'):
+            return AOF
+        return MIGRATE_OFF
 
     def top_only(self, args):
         n = self.name(args)
@@ -446,7 +421,10 @@ class Arrival:
             return old
         if self.mutant == 'shutdown_abort_open' and n == b'shutdown' and any(self.word(a, b'abort') for a in args[1:]):
             return old
-        return old or n in SNAPSHOT_TOP or (n == b'config' and self.config_persistence(args))
+        config = n == b'config' and ((self.arg_is(args, 1, b'set') and self.mutant != 'config_set_open') or
+                                     (self.arg_is(args, 1, b'rewrite') and self.mutant != 'config_rewrite_open') or
+                                     (self.arg_is(args, 1, b'get') and self.mutant == 'config_get_top'))
+        return old or n in SNAPSHOT_TOP or config
 
     def arrive(self, c, args, run=True):
         login = c['login']
