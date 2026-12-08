@@ -178,12 +178,6 @@ theorem embed_oconflict (w : Owner) (s : KState N V) (W : TLabel) :
         | none => exact embed_oconflict w s W rest
       · exact embed_oconflict w s W rest
 
-theorem orecord_embed (w : Owner) (W : TLabel) (s : KState N V) (hr : isUserO w = false ∨ W ∈ s.parts) :
-    orecord (W, w) (embedS w s) = embedS w s := by
-  rcases hr with h | h
-  · exact orecord_shared h _
-  · exact orecord_present (by unfold embedS; exact List.mem_map.2 ⟨W, h, rfl⟩)
-
 theorem setOwn_parts_keep {W l : TLabel} {s : KState N V} (n : N) (v : V) (h : l ∈ s.parts) :
     l ∈ (setOwn s W n v).parts := by
   unfold setOwn
@@ -255,7 +249,7 @@ theorem cstep_parts_keep {l : TLabel} (c : KCmd N V) {s : KState N V} (h : l ∈
   · exact kstep_parts_keep _ h
   · exact h
 
-theorem embed_okstep (w : Owner) (W : TLabel) (op : WOp N V) (s : KState N V) (hr : isUserO w = false ∨ W ∈ s.parts) :
+theorem embed_okstep (w : Owner) (W : TLabel) (op : WOp N V) (s : KState N V) :
     okstep (W, w) op (embedS w s) = (liftRep w (kstep W op s).1, embedS w (kstep W op s).2) := by
   unfold okstep kstep
   rw [embed_oconflict]
@@ -263,7 +257,6 @@ theorem embed_okstep (w : Owner) (W : TLabel) (op : WOp N V) (s : KState N V) (h
   | some l => rfl
   | none =>
     simp only [Option.map_none]
-    rw [orecord_embed w W s hr]
     cases op with
     | put n v => simp only [oapplyW, applyW, embed_osetOwn, liftRep]
     | del ns => simp only [oapplyW, applyW, embed_odelMany, liftRep]
@@ -512,53 +505,45 @@ def liftOut (w : Owner) : KOut N V → OKOut N V
   | .wrote r => .wrote (liftRep w r)
   | .read x => .read (liftReply w x)
 
-theorem embed_ocstep (w : Owner) (c : KCmd N V) (s : KState N V) (hr : isUserO w = false ∨ c.label ∈ s.parts) :
+theorem embed_ocstep (w : Owner) (c : KCmd N V) (s : KState N V) :
     ocstep (liftCmd w c) (embedS w s) = embedS w (cstep c s) := by
   unfold liftCmd ocstep cstep
   cases c with
   | mk l op =>
     cases op with
-    | write op => simp only [liftOp, embed_okstep w l op s hr]
+    | write op => simp only [liftOp, embed_okstep w l op s]
     | read q => rfl
 
 theorem embed_ocreply {w : Owner} (hw : w ≠ .every) {ord : List TLabel → List TLabel} (hord : ∀ L l, l ∈ ord L ↔ l ∈ L)
-    (c : KCmd N V) (s : KState N V) (hr : isUserO w = false ∨ c.label ∈ s.parts) :
+    (c : KCmd N V) (s : KState N V) :
     ocreply ord (liftCmd w c) (embedS w s) = liftOut w (creply ord c s) := by
   unfold liftCmd ocreply creply
   cases c with
   | mk l op =>
     cases op with
-    | write op => simp only [liftOp, embed_okstep w l op s hr, liftOut]
+    | write op => simp only [liftOp, embed_okstep w l op s, liftOut]
     | read q => simp only [liftOp, liftOut, embed_oreply hw hord]
 
 theorem embed_history {w : Owner} (hw : w ≠ .every) {ord : List TLabel → List TLabel} (hord : ∀ L l, l ∈ ord L ↔ l ∈ L)
-    (R : TLabel) : ∀ (cs : List (KCmd N V)) (s : KState N V), (isUserO w = false ∨ ∀ c ∈ cs, c.label ∈ s.parts) →
+    (R : TLabel) : ∀ (cs : List (KCmd N V)) (s : KState N V),
       okouts ord (R, w) (cs.map (liftCmd w)) (embedS w s) = (kouts ord R cs s).map (liftOut w)
-  | [], _, _ => rfl
-  | c :: cs, s, hr => by
-    have hc : isUserO w = false ∨ c.label ∈ s.parts := by
-      rcases hr with h | h
-      · exact Or.inl h
-      · exact Or.inr (h c List.mem_cons_self)
-    have hr' : isUserO w = false ∨ ∀ x ∈ cs, x.label ∈ (cstep c s).parts := by
-      rcases hr with h | h
-      · exact Or.inl h
-      · exact Or.inr (fun x hx => cstep_parts_keep c (h x (List.mem_cons_of_mem _ hx)))
+  | [], _ => rfl
+  | c :: cs, s => by
     unfold okouts kouts
     simp only [List.map_cons, outsK]
     rw [show (liftCmd w c).scope = (c.label, w) from rfl, embed_seesP]
-    rw [embed_ocstep w c s hc]
-    have ih := embed_history hw hord R cs (cstep c s) hr'
+    rw [embed_ocstep w c s]
+    have ih := embed_history hw hord R cs (cstep c s)
     unfold okouts kouts at ih
     split
     · simp only [List.map_cons]
-      rw [embed_ocreply hw hord c s hc, ih]
+      rw [embed_ocreply hw hord c s, ih]
     · exact ih
 
 theorem owners_off_history {ord : List TLabel → List TLabel} (hord : ∀ L l, l ∈ ord L ↔ l ∈ L) (R : TLabel)
     (cs : List (KCmd N V)) (s : KState N V) :
     okouts ord (R, .shared) (cs.map (liftCmd .shared)) (embedS .shared s) = (kouts ord R cs s).map (liftOut .shared) :=
-  embed_history (by simp) hord R cs s (Or.inl rfl)
+  embed_history (by simp) hord R cs s
 
 def dropC (c : OCopy N V) : KCopy N V := ⟨c.name, c.scope.1, c.val⟩
 
@@ -616,12 +601,10 @@ theorem kouts_single (ord : List TLabel → List TLabel) (L : TLabel) :
 
 theorem one_user_plain {ord : List TLabel → List TLabel} (hord : ∀ L l, l ∈ ord L ↔ l ∈ L) (hsing : ∀ L, ord [L] = [L])
     (u : List Nat) (L : TLabel) (ops : List (KOp N V)) (hp : ∀ o ∈ ops, PlainOp o) (s : KState N V)
-    (h : SingleAt L s) (hL : L ∈ s.parts) :
+    (h : SingleAt L s) :
     ((okouts ord (L, .user u) ((ops.map (fun o => (⟨L, o⟩ : KCmd N V))).map (liftCmd (.user u)))
       (embedS (.user u) s)).map lowerOut).map forget = plainOuts ops (plainOf s) := by
-  rw [embed_history (by simp) hord L _ s (Or.inr (fun c hc => by
-    obtain ⟨o, _, rfl⟩ := List.mem_map.1 hc
-    exact hL)), List.map_map, List.map_map]
+  rw [embed_history (by simp) hord L _ s, List.map_map, List.map_map]
   have : ((forget ∘ lowerOut) ∘ liftOut (.user u) : KOut N V → POut N V) = forget := by
     funext o
     simp only [Function.comp, lower_lift]

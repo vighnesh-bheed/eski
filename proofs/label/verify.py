@@ -82,14 +82,14 @@ ARRIVAL_NOTES = ['created', 'create_full', 'dropped', 'swept', 'find_ok', 'find_
                  'owner_kill_refused_user', 'owner_kill_refused_label', 'vetoed_unpinned', 'vetoed_owner_unpinned',
                  'refused_operator', 'exec_owner_watch_text', 'refused_owner_persist', 'tx_named', 'token_unnamed',
                  'refused_migrate', 'refused_persist_at_top', 'refused_top_snapshot', 'refused_top_config', 'open_below_top',
-                 'config_set_open', 'lastsave_start', 'lastsave_saved', 'refused_owner_migrate', 'owner_lastsave_not_operator']
+                 'config_read_open', 'lastsave_start', 'lastsave_saved', 'refused_owner_migrate', 'owner_lastsave_not_operator']
 ARRIVAL_SEMANTIC = {'expired_handle_used': 'find_expired', 'other_login_handle_used': 'find_other_login',
                     'handle_above_clearance_used': 'find_outside_ceiling', 'expired_token_used': 'token_expired',
                     'token_above_clearance_used': 'token_outside_ceiling', 'token_context_mismatch_used': 'token_context_refused',
                     'per_command_bypassed': 'refused_per_command', 'require_token_bypassed': 'refused_token_only',
                     'transaction_label_ignored': 'refused_transaction', 'nested_prefix_accepted': 'refused_nested',
                     'context_label_mismatch_accepted': 'refused_mismatch', 'top_only_accepted': 'refused_top',
-                    'persistence_accepted': 'refused_persist', 'subscribe_without_session': 'refused_session_needed',
+                    'subscribe_without_session': 'refused_session_needed',
                     'label_above_clearance_accepted': 'refused_invalid', 'session_for_per_command_login': 'session_denied',
                     'context_cap_ignored': 'create_full', 'cron_keeps_expired': 'swept_several', 'dirty_exec_runs': 'exec_dirty',
                     'boundary_handle_used': 'find_expired_boundary', 'boundary_token_used': 'token_expired_boundary',
@@ -100,7 +100,7 @@ ARRIVAL_SEMANTIC = {'expired_handle_used': 'find_expired', 'other_login_handle_u
                     'token_owner_unchecked': 'refused_token_owner', 'context_owner_unchecked': 'refused_context_owner',
                     'owner_watch_ignored': 'exec_owner_watch_refused', 'acl_refusal_skipped': 'refused_noperm',
                     'owner_acl_refusal_skipped': 'owner_noperm', 'snapshot_below_top_accepted': 'refused_top_snapshot',
-                    'config_persistence_accepted': 'refused_top_config', 'migrate_accepted': 'refused_migrate',
+                    'config_write_accepted': 'refused_top_config', 'migrate_accepted': 'refused_migrate',
                     'persistence_at_top_accepted': 'refused_persist_at_top'}
 ARRIVAL_COUNT_SEMANTIC = {'mark_drops_watches': 'marked_keeps_watches', 'marked_watch_adds_nothing': 'watch_added_marked'}
 ARRIVAL_VERDICT_SEMANTIC = {'label_kill_rule_skipped': 'kill_refused', 'shared_script_killed_by_user': 'owner_kill_refused_shared',
@@ -1703,7 +1703,7 @@ def owner_key_evidence(bridge, lean_model, output):
         raise AssertionError('owner twins lost raw, notification or EXEC coverage')
     twin_real = []
 
-    def plain_twins(name, cases):
+    def plain_twins(name, cases, witness_changes=True):
         pairs = compared = hidden = witnessed = 0
         runs = []
         for k, (setup, base, twin, observers, marker) in enumerate(cases):
@@ -1727,9 +1727,11 @@ def owner_key_evidence(bridge, lean_model, output):
                 elif c[1] not in OWNER_SKIP:
                     compared += 1
                 j += 1
-            if witness and not differed:
+            if witness and witness_changes and not differed:
                 raise AssertionError(f'{name} {k}: no witness row shows the hidden command')
-            witnessed += differed
+            if witness and not witness_changes and differed:
+                raise AssertionError(f'{name} {k}: the refused command changed what its own scope reads')
+            witnessed += differed if witness_changes else len(witness)
             pairs += 1
             hidden += len(twin) - len(base)
         stats['PH'] += compared
@@ -1762,7 +1764,7 @@ def owner_key_evidence(bridge, lean_model, output):
         detail['declassify_element_stream_sensitive'] += 1
     copies = keys.copy_twin_corpus(random.Random(OWNER_KEY_SEED ^ 0xC9), 77, 16)
     detail['copy_twin_pairs'], detail['copy_twin_rows'], detail['copy_twin_hidden'], detail['copy_witness_rows'], _ = \
-        plain_twins('copy-vset', copies)
+        plain_twins('copy-vset', copies, witness_changes=False)
     p10 = random.Random(OWNER_KEY_SEED ^ 0x10)
     shared_sessions = keys.corpus(p10, 77, 8, 170)
     detail['p10_shared_rows'] = detail['p10_user_rows'] = detail['p10_single_rows'] = 0

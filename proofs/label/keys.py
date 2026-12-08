@@ -1292,8 +1292,6 @@ class OKeys(Keys):
         self.names[d].setdefault(name, []).append(c)
         if W[1] is None:
             self.ordered[d].add(W[0])
-        else:
-            self.ever_add(d, W)
         if len(self.names[d][name]) > 1:
             self.note('copies_held')
 
@@ -1302,6 +1300,15 @@ class OKeys(Keys):
         if W[0] not in labs:
             labs.append(W[0])
 
+    def record(self, o):
+        if o is None:
+            return
+        for d in range(DBS):
+            for cs in self.names[d].values():
+                for c in cs:
+                    if c.label[1] == o:
+                        self.ever_add(d, c.label)
+
     def vadd(self, d, W):
         if W[1] is None:
             self.ordered[d].add(W[0])
@@ -1309,17 +1316,12 @@ class OKeys(Keys):
             self.ever_add(d, W)
 
     def decl_element(self, d, W, target, ok):
-        if W[1] is None:
-            if ok:
-                self.ordered[d].add(target)
+        if not ok:
             return
-        self.ever_add(d, W)
-        if ok:
+        if W[1] is None:
+            self.ordered[d].add(target)
+        else:
             self.ever_add(d, (target, W[1]))
-
-    def copy_refused(self, d, W, dest):
-        if W[1] is not None:
-            self.ever_add(dest, W)
 
     def tidy(self):
         for d in range(DBS):
@@ -1457,8 +1459,6 @@ class OKeys(Keys):
     def orun(self, W, cmd, args, named):
         d = self.db
         if cmd in ('FLUSHDB', 'FLUSHALL'):
-            if W[1] is not None:
-                self.ever_add(d, W)
             out = getattr(self, 'c_' + cmd.lower())(d, W, *args, named=named)
             self.tidy()
             return out
@@ -1472,13 +1472,12 @@ class OKeys(Keys):
                     continue
                 self.note('inuse_shared' if o.label[1] is None else 'inuse_own')
                 return self.inuse_text(o.label)
-        if W[1] is not None and self.write_cmd(cmd):
-            self.ever_add(d, W)
         if cmd == 'COPY':
             src = self.find(d, W, args[0])
             if src is not None and src.label[1] is None and W[1] is not None:
                 self.note('copied_shared')
         out = getattr(self, 'c_' + cmd.lower())(d, W, *args)
+        self.record(W[1])
         self.tidy()
         return out
 
@@ -1573,7 +1572,6 @@ def oexpected(m, item):
         m.decl_element(m.db, scope, args[1], ok)
         return 'E|' + OK if ok else DECL_REFUSED
     if cmd == 'XCOPY':
-        m.copy_refused(m.db, scope, int(args[2]))
         return VSET_COPY_REFUSED
     if cmd in OWNER_RAW or cmd in ('SESSION', 'PSUBSCRIBE'):
         return None
@@ -2450,6 +2448,16 @@ def owner_mutants():
             return re.compile(r'E\|\*6\^.*')
         m.c_forget = c_forget
 
+    def no_op_write_records(m):
+        original = m.orun
+
+        def orun(W, cmd, args, named):
+            out = original(W, cmd, args, named)
+            if W[1] is not None and m.write_cmd(cmd) and not (isinstance(out, str) and out.startswith('-INUSE')):
+                m.ever_add(m.db, W)
+            return out
+        m.orun = orun
+
     def declassify_element_leaves_target(m):
         original = m.decl_element
 
@@ -2463,7 +2471,7 @@ def owner_mutants():
                                     inuse_names_other_owner, forget_leaves_copy, forget_touches_other_owner,
                                     scan_counts_other_owner, dbsize_counts_other_owner, randomkey_other_owner,
                                     label_quota_across_owners, flush_naming_ignored, list_dropped_with_last_partition,
-                                    declassify_element_leaves_target, forget_reply_without_sequence)}
+                                    no_op_write_records, declassify_element_leaves_target, forget_reply_without_sequence)}
 
 
 def osimulate_with(items, expect, mutant):

@@ -70,60 +70,13 @@ def oapplyW (W : Scope) : WOp N V → OState N V → OWRep × OState N V
         | some d => (.seen d.scope, s)
         | none => (.ok, osetOwn (odelOwn s W n) (t, W.2) n c.val)
 
-def orecord (W : Scope) (s : OState N V) : OState N V :=
-  if isUserO W.2 = true ∧ W ∉ s.parts then { s with parts := s.parts ++ [W] } else s
-
 def okstep (W : Scope) (op : WOp N V) (s : OState N V) : OWRep × OState N V :=
   match oconflict s W (checks op) with
   | some l => (.inuse l, s)
-  | none => oapplyW W op (orecord W s)
+  | none => oapplyW W op s
 
 def ofilter (P : Scope → Bool) (s : OState N V) : OState N V :=
   ⟨s.copies.filter (fun c => P c.scope), s.parts.filter P⟩
-
-theorem orecord_copies (W : Scope) (s : OState N V) : (orecord W s).copies = s.copies := by
-  unfold orecord
-  split <;> rfl
-
-theorem oexact_orecord (W w : Scope) (s : OState N V) (n : N) : oexact (orecord W s) w n = oexact s w n := by
-  unfold oexact
-  rw [orecord_copies]
-
-theorem oresolve_orecord (W w : Scope) (s : OState N V) (n : N) : oresolve (orecord W s) w n = oresolve s w n :=
-  oresolve_copies (orecord_copies W s) w n
-
-theorem orecord_records {W : Scope} (hu : isUserO W.2 = true) (s : OState N V) : W ∈ (orecord W s).parts := by
-  unfold orecord
-  by_cases hw : W ∈ s.parts <;> simp [hu, hw]
-
-theorem orecord_keeps {W p : Scope} {s : OState N V} (h : p ∈ s.parts) : p ∈ (orecord W s).parts := by
-  unfold orecord
-  split <;> simp [h]
-
-theorem orecord_shared {W : Scope} (hu : isUserO W.2 = false) (s : OState N V) : orecord W s = s := by
-  simp [orecord, hu]
-
-theorem orecord_present {W : Scope} {s : OState N V} (hw : W ∈ s.parts) : orecord W s = s := by
-  simp [orecord, hw]
-
-theorem orecord_filter {P : Scope → Bool} {W : Scope} (hp : P W = true) (s : OState N V) :
-    orecord W (ofilter P s) = ofilter P (orecord W s) := by
-  unfold orecord ofilter
-  have hm : (W ∈ s.parts.filter P) ↔ W ∈ s.parts := by simp [List.mem_filter, hp]
-  by_cases hu : isUserO W.2 = true
-  · by_cases hw : W ∈ s.parts
-    · have : W ∈ s.parts.filter P := hm.2 hw
-      simp [hu, hw, this]
-    · have : W ∉ s.parts.filter P := fun e => hw (hm.1 e)
-      simp [hu, hw, this, List.filter_append, hp]
-  · simp [hu]
-
-theorem orecord_filter_hidden {P : Scope → Bool} {W : Scope} (hp : P W = false) (s : OState N V) :
-    ofilter P (orecord W s) = ofilter P s := by
-  unfold orecord ofilter
-  split
-  · simp [List.filter_append, hp]
-  · rfl
 
 def oothers (W : Scope) (s : OState N V) : List (OCopy N V) := s.copies.filter (fun c => c.scope != W)
 
@@ -377,7 +330,7 @@ theorem okstep_filter {P : Scope → Bool} {W : Scope} (h : OKeeps P W) (op : WO
   rw [oconflict_filter h]
   split
   · rfl
-  · rw [orecord_filter h.1, oapplyW_filter h]
+  · rw [oapplyW_filter h]
 
 theorem okstep_filter_hidden {P : Scope → Bool} {W : Scope} (hp : P W = false) {op : WOp N V}
     (hd : ∀ n t, op = .declassify n t → P (t, W.2) = false) (s : OState N V) :
@@ -385,7 +338,7 @@ theorem okstep_filter_hidden {P : Scope → Bool} {W : Scope} (hp : P W = false)
   unfold okstep
   split
   · rfl
-  · rw [oapplyW_filter_hidden hp hd, orecord_filter_hidden hp]
+  · rw [oapplyW_filter_hidden hp hd]
 
 theorem okstep_others {W : Scope} {op : WOp N V} (hd : NotDecl op) (s : OState N V) :
     oothers W (okstep W op s).2 = oothers W s := by
@@ -454,7 +407,7 @@ theorem odel_lands {W : Scope} {n : N} {s : OState N V} (hs : (oexact s W n).isS
     | none => rw [hx] at hs; simp at hs
     | some _ => simp
   rw [this]
-  simp only [oapplyW, odelMany, oexact_orecord]
+  simp only [oapplyW, odelMany]
   cases hx : oexact s W n with
   | none => rw [hx] at hs; simp at hs
   | some _ => exact ⟨rfl, oexact_odelOwn _ W n⟩
@@ -548,12 +501,12 @@ theorem shared_reader_blind {s : OState N V} {r : TLabel} {n : N} {c : OCopy N V
   rcases oresolve_owner (by simp) h with e | e <;> exact e
 
 theorem ocreateOnly_exists {W : Scope} {n : N} {v : V} {s : OState N V} (h : (oresolve s W n).isSome = true) :
-    okstep W (.createOnly n v) s = (.exists, orecord W s) := by
-  simp [okstep, checks, oconflict, oapplyW, oresolve_orecord, h]
+    okstep W (.createOnly n v) s = (.exists, s) := by
+  simp [okstep, checks, oconflict, oapplyW, h]
 
 theorem ocreateOnly_creates {W : Scope} {n : N} {v : V} {s : OState N V} (h : oresolve s W n = none) :
-    okstep W (.createOnly n v) s = (.ok, osetOwn (orecord W s) W n v) := by
-  simp [okstep, checks, oconflict, oapplyW, oresolve_orecord, h]
+    okstep W (.createOnly n v) s = (.ok, osetOwn s W n v) := by
+  simp [okstep, checks, oconflict, oapplyW, h]
 
 theorem ocreateOnly_never_inuse (W : Scope) (n : N) (v : V) (s : OState N V) (l : Scope) :
     okstep W (.createOnly n v) s ≠ (.inuse l, s) := by
@@ -564,7 +517,7 @@ theorem ocreateOnly_never_inuse (W : Scope) (n : N) (v : V) (s : OState N V) (l 
 theorem odeclassify_keeps_owner {W : Scope} {n : N} {t : TLabel} {s s' : OState N V}
     (h : okstep W (.declassify n t) s = (.ok, s')) :
     ∃ c, oexact s W n = some c ∧ t ≠ W.1 ∧ domT W.1 t = true ∧ oresolve s (t, W.2) n = none ∧
-      s' = osetOwn (odelOwn (orecord W s) W n) (t, W.2) n c.val := by
+      s' = osetOwn (odelOwn s W n) (t, W.2) n c.val := by
   unfold okstep at h
   split at h
   · simp at h
@@ -580,8 +533,6 @@ theorem odeclassify_keeps_owner {W : Scope} {n : N} {t : TLabel} {s s' : OState 
         · simp at h
         · rename_i hr
           simp only [Prod.mk.injEq, true_and] at h
-          rw [oexact_orecord] at hc
-          rw [oresolve_orecord] at hr
           exact ⟨c, hc, hdir.1, hdir.2, hr, h.symm⟩
 
 theorem osetOwn_parts_keep {W p : Scope} {s : OState N V} (n : N) (v : V) (h : p ∈ s.parts) :
@@ -651,13 +602,189 @@ theorem okstep_parts_keep {W p : Scope} (op : WOp N V) {s : OState N V} (h : p �
   unfold okstep
   split
   · exact h
-  · exact oapplyW_parts_keep op (orecord_keeps h)
+  · exact oapplyW_parts_keep op h
 
-theorem okstep_records {W : Scope} {op : WOp N V} {s : OState N V} (hc : oconflict s W (checks op) = none)
-    (hu : isUserO W.2 = true) : W ∈ (okstep W op s).2.parts := by
+theorem osetOwn_held {W p : Scope} {s : OState N V} {n : N} {v : V} (h : p ∈ (osetOwn s W n v).parts) :
+    p ∈ s.parts ∨ ∃ c ∈ (osetOwn s W n v).copies, c.scope = p := by
+  cases hx : oexact s W n with
+  | some _ =>
+    simp only [osetOwn, hx] at h
+    exact Or.inl h
+  | none =>
+    simp only [osetOwn, hx] at h ⊢
+    by_cases hw : W ∈ s.parts
+    · simp only [hw, ↓reduceIte] at h
+      exact Or.inl h
+    · simp only [hw, ↓reduceIte, List.mem_append, List.mem_singleton] at h
+      rcases h with h | rfl
+      · exact Or.inl h
+      · exact Or.inr ⟨⟨n, p, v⟩, by simp, rfl⟩
+
+theorem osetOwn_scopes {W p : Scope} {s : OState N V} (n : N) (v : V) (h : ∃ c ∈ s.copies, c.scope = p) :
+    ∃ c ∈ (osetOwn s W n v).copies, c.scope = p := by
+  obtain ⟨c, hc, rfl⟩ := h
+  cases hx : oexact s W n with
+  | some _ =>
+    simp only [osetOwn, hx]
+    exact ⟨if oisAt n W c then { c with val := v } else c, List.mem_map.2 ⟨c, hc, rfl⟩, by split <;> rfl⟩
+  | none =>
+    simp only [osetOwn, hx]
+    exact ⟨c, List.mem_append_left _ hc, rfl⟩
+
+theorem osetMany_scopes {W p : Scope} : ∀ (kvs : List (N × V)) (s : OState N V), (∃ c ∈ s.copies, c.scope = p) →
+    ∃ c ∈ (osetMany s W kvs).copies, c.scope = p
+  | [], _, h => h
+  | q :: qs, s, h => by
+    simp only [osetMany]
+    exact osetMany_scopes qs _ (osetOwn_scopes _ _ h)
+
+theorem osetMany_held {W p : Scope} : ∀ (kvs : List (N × V)) (s : OState N V), p ∈ (osetMany s W kvs).parts →
+    p ∈ s.parts ∨ ∃ c ∈ (osetMany s W kvs).copies, c.scope = p
+  | [], _, h => Or.inl h
+  | q :: qs, s, h => by
+    simp only [osetMany] at h ⊢
+    rcases osetMany_held qs _ h with h1 | h1
+    · rcases osetOwn_held h1 with h2 | h2
+      · exact Or.inl h2
+      · exact Or.inr (osetMany_scopes qs _ h2)
+    · exact Or.inr h1
+
+theorem odelMany_parts {W : Scope} : ∀ (ns : List N) (s : OState N V), (odelMany s W ns).2.parts = s.parts
+  | [], _ => rfl
+  | n :: ns, s => by
+    simp only [odelMany]
+    split
+    · exact odelMany_parts ns _
+    · exact odelMany_parts ns s
+
+theorem oapplyW_held {W p : Scope} (op : WOp N V) {s : OState N V} :
+    p ∈ (oapplyW W op s).2.parts → p ∈ s.parts ∨ ∃ c ∈ (oapplyW W op s).2.copies, c.scope = p := by
+  cases op with
+  | put n v => exact osetOwn_held
+  | del ns =>
+    intro h
+    simp only [oapplyW, odelMany_parts] at h
+    exact Or.inl h
+  | createOnly n v =>
+    simp only [oapplyW]
+    split
+    · exact Or.inl
+    · exact osetOwn_held
+  | createMany kvs =>
+    simp only [oapplyW]
+    split
+    · exact Or.inl
+    · exact osetMany_held kvs s
+  | renameNx a b =>
+    simp only [oapplyW]
+    split
+    · exact Or.inl
+    · split
+      · exact Or.inl
+      · exact osetOwn_held
+  | copyNx a b =>
+    simp only [oapplyW]
+    split
+    · exact Or.inl
+    · split
+      · exact Or.inl
+      · exact osetOwn_held
+  | declassify n t =>
+    simp only [oapplyW]
+    split
+    · exact Or.inl
+    · split
+      · exact Or.inl
+      · split
+        · exact Or.inl
+        · exact osetOwn_held
+
+theorem okstep_parts_held {W p : Scope} (op : WOp N V) {s : OState N V} (h : p ∈ (okstep W op s).2.parts) :
+    p ∈ s.parts ∨ ∃ c ∈ (okstep W op s).2.copies, c.scope = p := by
+  revert h
   unfold okstep
-  rw [hc]
-  exact oapplyW_parts_keep op (orecord_records hu s)
+  split
+  · exact Or.inl
+  · exact oapplyW_held op
+
+theorem osetOwn_cover {W : Scope} {s : OState N V} (n : N) (v : V) (h : OCover s) : OCover (osetOwn s W n v) := by
+  intro c hc
+  cases hx : oexact s W n with
+  | some _ =>
+    simp only [osetOwn, hx] at hc ⊢
+    obtain ⟨e, he, rfl⟩ := List.mem_map.1 hc
+    split
+    · exact h e he
+    · exact h e he
+  | none =>
+    simp only [osetOwn, hx] at hc ⊢
+    rcases List.mem_append.1 hc with hc | hc
+    · have := h c hc
+      split <;> simp [this]
+    · simp only [List.mem_singleton] at hc
+      subst hc
+      split <;> simp_all
+
+theorem odelOwn_cover {W : Scope} {s : OState N V} (n : N) (h : OCover s) : OCover (odelOwn s W n) :=
+  fun c hc => h c (List.mem_filter.1 hc).1
+
+theorem odelMany_cover {W : Scope} : ∀ (ns : List N) {s : OState N V}, OCover s → OCover (odelMany s W ns).2
+  | [], _, h => h
+  | n :: ns, s, h => by
+    simp only [odelMany]
+    split
+    · exact odelMany_cover ns (odelOwn_cover n h)
+    · exact odelMany_cover ns h
+
+theorem osetMany_cover {W : Scope} : ∀ (kvs : List (N × V)) {s : OState N V}, OCover s → OCover (osetMany s W kvs)
+  | [], _, h => h
+  | q :: qs, s, h => by
+    simp only [osetMany]
+    exact osetMany_cover qs (osetOwn_cover _ _ h)
+
+theorem oapplyW_cover {W : Scope} (op : WOp N V) {s : OState N V} (h : OCover s) : OCover (oapplyW W op s).2 := by
+  cases op with
+  | put n v => exact osetOwn_cover n v h
+  | del ns => exact odelMany_cover ns h
+  | createOnly n v =>
+    simp only [oapplyW]
+    split
+    · exact h
+    · exact osetOwn_cover n v h
+  | createMany kvs =>
+    simp only [oapplyW]
+    split
+    · exact h
+    · exact osetMany_cover kvs h
+  | renameNx a b =>
+    simp only [oapplyW]
+    split
+    · exact h
+    · split
+      · exact h
+      · exact osetOwn_cover _ _ (odelOwn_cover _ h)
+  | copyNx a b =>
+    simp only [oapplyW]
+    split
+    · exact h
+    · split
+      · exact h
+      · exact osetOwn_cover _ _ h
+  | declassify n t =>
+    simp only [oapplyW]
+    split
+    · exact h
+    · split
+      · exact h
+      · split
+        · exact h
+        · exact osetOwn_cover _ _ (odelOwn_cover _ h)
+
+theorem okstep_cover {W : Scope} (op : WOp N V) {s : OState N V} (h : OCover s) : OCover (okstep W op s).2 := by
+  unfold okstep
+  split
+  · exact h
+  · exact oapplyW_cover op h
 
 structure FlushCtx where
   labelTop : Bool
