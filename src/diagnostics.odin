@@ -27,7 +27,7 @@ foreign diagnostic_native {
 	eski_diag_timer_arm :: proc(timer: i32, milliseconds: u64) -> i32 ---
 	eski_diag_timer_delete :: proc(timer: i32) ---
 	eski_diag_mask_alarm :: proc(block: i32) ---
-	eski_diag_thread_enter :: proc() -> i32 ---
+	eski_diag_thread_enter :: proc(counted: i32) -> i32 ---
 	eski_diag_thread_leave :: proc() ---
 	eski_diag_scratch_check :: proc() -> i32 ---
 	eski_diag_memory :: proc() -> c.size_t ---
@@ -194,8 +194,17 @@ diagnostics_assertion_failure :: proc(prefix, message: string, location: runtime
 }
 
 diagnostics_thread_enter :: proc() {
+	diagnostics_enter(1)
+}
+
+diagnostics_thread_enter_uncounted :: proc() {
+	diagnostics_enter(0)
+}
+
+@(private = "file")
+diagnostics_enter :: proc(counted: i32) {
 	if intrinsics.atomic_load_explicit(&diagnostic_initialized, .Acquire) == 0 { return }
-	if error := eski_diag_thread_enter(); error != 0 { plog(LOG_WARNING, "Unable to install diagnostic alternate stack: ", errno_text(linux.Errno(error))) }
+	if error := eski_diag_thread_enter(counted); error != 0 { plog(LOG_WARNING, "Unable to install diagnostic alternate stack: ", errno_text(linux.Errno(error))) }
 	eski_diag_mask_alarm(0 if i32(linux.gettid()) == intrinsics.atomic_load_explicit(&diagnostic_main_tid, .Acquire) else 1)
 }
 
@@ -230,7 +239,7 @@ diagnostics_init :: proc() -> bool {
 	if eski_diag_symbols_init() == 0 { plog(LOG_NOTICE, "Native symbol cache unavailable; diagnostics will report actual code addresses") }
 	fatal := i32(1)
 	when .Address in ODIN_SANITIZER_FLAGS || .Thread in ODIN_SANITIZER_FLAGS { fatal = 0 }
-	if eski_diag_thread_enter() != 0 || eski_diag_install(diagnostics_signal_handler, fatal) != 0 { return false }
+	if eski_diag_thread_enter(1) != 0 || eski_diag_install(diagnostics_signal_handler, fatal) != 0 { return false }
 	intrinsics.atomic_store_explicit(&diagnostic_initialized, 1, .Release)
 	if config_apply_diagnostics() != "" { diagnostics_shutdown(); return false }
 	diagnostics_thread_enter()
@@ -261,7 +270,7 @@ diagnostics_after_fork :: proc() {
 	intrinsics.atomic_store_explicit(&diagnostic_working, 0, .Release)
 	intrinsics.atomic_store_explicit(&diagnostic_deadline, 0, .Release)
 	if intrinsics.atomic_load_explicit(&diagnostic_initialized, .Acquire) == 0 { return }
-	if error := eski_diag_thread_enter(); error != 0 { plog(LOG_WARNING, "Unable to retain child diagnostic alternate stack: ", errno_text(linux.Errno(error))) }
+	if error := eski_diag_thread_enter(1); error != 0 { plog(LOG_WARNING, "Unable to retain child diagnostic alternate stack: ", errno_text(linux.Errno(error))) }
 	config_apply_diagnostics()
 }
 

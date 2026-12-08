@@ -27,6 +27,7 @@ static unsigned char *esdiag_scratch;
 static _Atomic size_t esdiag_alt_bytes;
 static _Thread_local void *esdiag_alt;
 static _Thread_local size_t esdiag_alt_size;
+static _Thread_local size_t esdiag_alt_counted;
 static struct sigaction esdiag_previous[NSIG];
 static unsigned char esdiag_installed[NSIG];
 
@@ -221,7 +222,7 @@ void eski_diag_mask_alarm(int block) {
     sigset_t mask; sigemptyset(&mask); sigaddset(&mask, SIGALRM);
     sigprocmask(block ? SIG_BLOCK : SIG_UNBLOCK, &mask, NULL);
 }
-int eski_diag_thread_enter(void) {
+int eski_diag_thread_enter(int counted) {
     if (esdiag_alt) return 0;
     stack_t prior;
     if (sigaltstack(NULL, &prior)) return errno;
@@ -232,17 +233,17 @@ int eski_diag_thread_enter(void) {
     if (mprotect((char *)mapping + page, 65536, PROT_READ | PROT_WRITE)) { int e = errno; munmap(mapping, size); return e; }
     stack_t stack = {.ss_sp = (char *)mapping + page, .ss_size = 65536};
     if (sigaltstack(&stack, NULL)) { int e = errno; munmap(mapping, size); return e; }
-    esdiag_alt = mapping; esdiag_alt_size = size;
-    atomic_fetch_add_explicit(&esdiag_alt_bytes, size, memory_order_relaxed);
+    esdiag_alt = mapping; esdiag_alt_size = size; esdiag_alt_counted = counted ? size : 0;
+    atomic_fetch_add_explicit(&esdiag_alt_bytes, esdiag_alt_counted, memory_order_relaxed);
     return 0;
 }
 void eski_diag_thread_leave(void) {
     if (!esdiag_alt) return;
     stack_t stack = {.ss_flags = SS_DISABLE};
     if (sigaltstack(&stack, NULL)) return;
-    void *mapping = esdiag_alt; size_t size = esdiag_alt_size;
-    esdiag_alt = NULL; esdiag_alt_size = 0;
-    atomic_fetch_sub_explicit(&esdiag_alt_bytes, size, memory_order_relaxed); munmap(mapping, size);
+    void *mapping = esdiag_alt; size_t size = esdiag_alt_size, counted = esdiag_alt_counted;
+    esdiag_alt = NULL; esdiag_alt_size = 0; esdiag_alt_counted = 0;
+    atomic_fetch_sub_explicit(&esdiag_alt_bytes, counted, memory_order_relaxed); munmap(mapping, size);
 }
 
 int eski_diag_scratch_check(void) {

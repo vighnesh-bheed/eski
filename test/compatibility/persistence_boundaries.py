@@ -66,7 +66,10 @@ class PersistenceBoundaries(unittest.TestCase):
         path = next((server.directory / 'appendonlydir').glob('*.incr.aof'))
         source = 'redis.call("SET",KEYS[1],"loaded");for i=1,250000 do redis.call("PING") end;return 1'
         path.write_bytes(encode(('SELECT', 9)) + encode(('EVAL', source, 1, 'legacy-slow')))
+        log = server.directory / 'server.log'
         c.send('DEBUG', 'LOADAOF')
+        wait_for(lambda: 'Slow script detected' in log.read_text(errors='replace'), timeout=10,
+                 label='the slow legacy script to serve other clients')
         def loading():
             try:
                 observer.call('PING')

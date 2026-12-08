@@ -47,8 +47,8 @@ class MemoryThreading(unittest.TestCase):
         missing = {key.encode() for key, value in zip(keys, remaining) if value is None}
         for target in targets:
             self.assertEqual(target.call('PING'), 'PONG')
-            received = {key for push in target.pushes for key in push[1]}
-            self.assertEqual(received, missing)
+            received = sorted(key for push in target.pushes for key in push[1])
+            self.assertEqual(received, sorted(missing))
 
     def test_slow_tracking_target_keeps_complete_pending_frames_with_resizing_disabled(self):
         server = self.server('--maxmemory-policy', 'allkeys-lru', '--maxmemory-eviction-tenacity', '100')
@@ -112,6 +112,19 @@ class MemoryThreading(unittest.TestCase):
         self.assertEqual(client.call('SET', 'recovered', 'value'), 'OK')
         self.assertEqual(client.call('GET', 'recovered'), b'value')
         self.assertEqual(self.submitted(client) - before, 2)
+
+    def test_worker_start_leaves_the_eviction_point_alone(self):
+        server = self.server('--maxmemory-policy', 'allkeys-lru')
+        client = server.client()
+        for index in range(100):
+            self.assertEqual(client.call('SET', 'kept-%d' % index, 'x' * 1000), 'OK')
+        self.assertEqual(info(client, 'server')['keyspace_threads_active'], '0')
+        used = int(info(client, 'memory')['used_memory'])
+        client.call('CONFIG', 'SET', 'maxmemory', used + 32768)
+        self.assertEqual(client.call('LPUSH', 'started', 'a'), 1)
+        self.assertEqual(info(client, 'server')['keyspace_threads_active'], '2')
+        self.assertEqual(info(client, 'stats')['evicted_keys'], '0')
+        self.assertEqual(client.call('DBSIZE'), 101)
 
     def test_actual_eviction_pressure_preserves_liveness_and_resumes_workers(self):
         server = self.server('--maxmemory', str(64 << 20), '--maxmemory-policy', 'allkeys-lfu')
