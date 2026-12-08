@@ -566,7 +566,7 @@ json_object_attach :: proc "contextless" (entry: ^Entry, object: ^Json_Object, p
 		context = runtime.default_context()
 		json_record_pack(object)
 	}
-	entry_object_attach(entry, object, .Json, .Raw, object.bytes)
+	entry_object_attach(entry, object, .Json, object.bytes)
 	if search_active_in(entry.db) {
 		search_document_changed(entry.db, key_bytes(entry.kp, &entry.db.slab), object, true)
 	}

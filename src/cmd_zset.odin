@@ -68,7 +68,6 @@ zset_sync :: proc "contextless" (db: ^Db, z: zt.Zset) {
 }
 
 zset_done :: proc "contextless" (e: ^Entry, z: zt.Zset) {
-	entry_set_encoding(e, zset_obj_encoding(z))
 	zset_sync(e.db, z)
 }
 
@@ -94,7 +93,7 @@ zset_lookup :: proc(key: []u8, read: bool) -> (e: ^Entry, z: zt.Zset, wrong: boo
 zset_attach_new :: proc(key: []u8, z: zt.Zset) -> ^Entry {
 	e, _ := db_upsert(key)
 	z.acct = zt.memory_usage(z)
-	entry_object_attach(e, z, .Zset, zset_obj_encoding(z), z.acct)
+	entry_object_attach(e, z, .Zset, z.acct)
 	zt.maintenance_bind(z, e.db.zctx)
 	return e
 }
@@ -102,7 +101,7 @@ zset_attach_new :: proc(key: []u8, z: zt.Zset) -> ^Entry {
 zset_store :: proc(db: ^Db, key: []u8, z: zt.Zset) {
 	e, _ := db_upsert_in(db, key)
 	z.acct = zt.memory_usage(z)
-	entry_object_attach(e, z, .Zset, zset_obj_encoding(z), z.acct)
+	entry_object_attach(e, z, .Zset, z.acct)
 	zt.maintenance_bind(z, db.zctx)
 	entry_set_expire(e, 0)
 }
@@ -939,7 +938,7 @@ zset_copy_dup :: proc(src: ^Entry) -> (obj: rawptr, extra: u64, ok: bool) {
 zset_copy_attach :: proc(dst: ^Entry, key: []u8, obj: rawptr, extra: u64) {
 	z := cast(zt.Zset)obj
 	z.acct = zt.memory_usage(z)
-	entry_object_attach(dst, z, .Zset, zset_obj_encoding(z), z.acct)
+	entry_object_attach(dst, z, .Zset, z.acct)
 	zt.maintenance_bind(z, dst.db.zctx)
 	block_signal_key(dst.db, key, .Zset)
 }

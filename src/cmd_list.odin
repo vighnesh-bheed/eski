@@ -77,7 +77,6 @@ list_sync :: proc "contextless" (db: ^Db, l: lt.List) {
 }
 
 list_done :: proc "contextless" (e: ^Entry, l: lt.List) {
-	entry_set_encoding(e, list_obj_encoding(l))
 	list_sync(e.db, l)
 }
 
@@ -102,7 +101,7 @@ list_create :: proc(key: []u8) -> (e: ^Entry, l: lt.List) {
 	e, _ = db_upsert(key)
 	l = lt.create()
 	l.acct = lt.memory_usage(l)
-	entry_object_attach(e, l, .List, list_obj_encoding(l), l.acct)
+	entry_object_attach(e, l, .List, l.acct)
 	block_signal_key(e.db, key, .List)
 	return
 }
@@ -598,7 +597,7 @@ list_copy_dup :: proc(src: ^Entry) -> (obj: rawptr, extra: u64, ok: bool) {
 list_copy_attach :: proc(dst: ^Entry, obj: rawptr) {
 	l := cast(lt.List)obj
 	l.acct = lt.memory_usage(l)
-	entry_object_attach(dst, l, .List, list_obj_encoding(l), l.acct)
+	entry_object_attach(dst, l, .List, l.acct)
 }
 
 list_sort_len :: proc(e: ^Entry) -> i64 {
@@ -655,7 +654,7 @@ list_sort_store :: proc(key: []u8, values: [][]u8) {
 	lt.settle_encoding(l)
 	e, _ := db_upsert(key)
 	l.acct = lt.memory_usage(l)
-	entry_object_attach(e, l, .List, list_obj_encoding(l), l.acct)
+	entry_object_attach(e, l, .List, l.acct)
 	entry_set_expire(e, 0)
 	block_signal_key(e.db, key, .List)
 }

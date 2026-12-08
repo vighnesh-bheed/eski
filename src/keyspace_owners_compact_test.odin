@@ -289,7 +289,7 @@ keyspace_owners_contexts_appear_with_the_first_object :: proc(t: ^testing.T) {
 	h := ht.create()
 	h.acct = ht.memory_usage(h)
 	he, _ := db_upsert_in(d, owner_test_bytes("hash"))
-	entry_object_attach(he, h, .Hash, .Listpack, h.acct)
+	entry_object_attach(he, h, .Hash, h.acct)
 	testing.expect(t, d.hreg != nil && d.sctx != nil && d.zctx != nil)
 	testing.expect(t, d.hreg.owner == rawptr(d) && d.sctx.owner == rawptr(d) && d.zctx.owner == rawptr(d))
 	testing.expect_value(t, e.keyspace.structs - before, size_of(Owner_Ctx))
@@ -297,7 +297,7 @@ keyspace_owners_contexts_appear_with_the_first_object :: proc(t: ^testing.T) {
 	h2 := ht.create()
 	h2.acct = ht.memory_usage(h2)
 	he2, _ := db_upsert_in(d, owner_test_bytes("hash2"))
-	entry_object_attach(he2, h2, .Hash, .Listpack, h2.acct)
+	entry_object_attach(he2, h2, .Hash, h2.acct)
 	testing.expect(t, d.hreg == first)
 	testing.expect_value(t, e.keyspace.structs - before, size_of(Owner_Ctx))
 	other := compact_test_part(t, e, 1)
@@ -363,7 +363,7 @@ keyspace_owners_table_walkers_stay_inside_short_tables :: proc(t: ^testing.T) {
 					h := ht.create()
 					h.acct = ht.memory_usage(h)
 					he, _ := db_upsert_in(db, owner_test_bytes(names[i]))
-					entry_object_attach(he, h, .Hash, .Listpack, h.acct)
+					entry_object_attach(he, h, .Hash, h.acct)
 				}
 			}
 			want := 1 if count == 1 else 2 if count == 2 else 4

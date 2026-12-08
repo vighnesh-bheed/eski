@@ -360,7 +360,7 @@ cmd_restore :: proc(c: ^Conn, argv: [][]u8) {
 	e, _ := db_upsert_timed(key, min(at, MAX_EXPIRE_MS))
 	if labels_on && v.type == .Vectorset {
 		s := cast(vt.Vset)v.obj
-		entry_object_attach(e, s, .Vectorset, .Raw, 0)
+		entry_object_attach(e, s, .Vectorset, 0)
 		label_vset_settle(db.id, label_vset_none(), s)
 	} else {
 		persist_attach(e, key, v)

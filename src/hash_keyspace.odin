@@ -54,19 +54,6 @@ hash_now :: #force_inline proc "contextless" () -> u64 {
 }
 
 @(private)
-hash_obj_encoding :: #force_inline proc "contextless" (h: ht.Hash) -> Obj_Encoding {
-	switch h.encoding {
-	case .Listpack:
-		return .Listpack
-	case .Listpack_Ex:
-		return .Listpack_Ex
-	case .Hashtable:
-		return .Hashtable
-	}
-	return .Listpack
-}
-
-@(private)
 hash_key_ref_free :: proc "contextless" (h: ht.Hash) {
 	k := ht.key_ref(h)
 	if k != nil {
@@ -168,7 +155,7 @@ hash_copy_dup :: proc(src: ^Entry) -> (obj: rawptr, min_expire: u64, ok: bool) {
 
 hash_copy_attach :: proc(dst: ^Entry, key: []u8, obj: rawptr, min_expire: u64) {
 	h := ht.Hash(obj)
-	entry_object_attach(dst, h, .Hash, hash_obj_encoding(h), h.acct)
+	entry_object_attach(dst, h, .Hash, h.acct)
 	ht.maintenance_bind(h, dst.db.hreg)
 	if min_expire != ht.DEADLINE_UNSET {
 		ht.set_key_ref(h, hash_key_ref_new(key, dst.db.hreg))
@@ -221,7 +208,6 @@ hash_sync :: #force_inline proc "contextless" (db: ^Db, h: ht.Hash) {
 
 @(private)
 hash_done :: #force_inline proc "contextless" (e: ^Entry, h: ht.Hash, index_change: bool = true) {
-	entry_set_encoding(e, hash_obj_encoding(h))
 	hash_sync(e.db, h)
 	if index_change && search_active_in(e.db) {
 		search_hash_changed(e.db, key_bytes(e.kp, &e.db.slab), h)
@@ -258,7 +244,7 @@ hash_lookup_create :: proc(key: []u8) -> (e: ^Entry, h: ht.Hash, wrong: bool) {
 	h = ht.create()
 	h.acct = ht.memory_usage(h)
 	e, _ = db_upsert(key)
-	entry_object_attach(e, h, .Hash, .Listpack, h.acct)
+	entry_object_attach(e, h, .Hash, h.acct)
 	return
 }
 

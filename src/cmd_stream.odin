@@ -82,7 +82,7 @@ stream_create :: proc(key: []u8) -> (e: ^Entry, s: st.Stream) {
 	e, _ = db_upsert(key)
 	s = st.create()
 	s.acct = st.memory_usage(s)
-	entry_object_attach(e, s, .Stream, .Stream, s.acct)
+	entry_object_attach(e, s, .Stream, s.acct)
 	return
 }
 
@@ -97,7 +97,7 @@ stream_copy_dup :: proc(src: ^Entry) -> (obj: rawptr, extra: u64, ok: bool) {
 stream_copy_attach :: proc(dst: ^Entry, obj: rawptr) {
 	s := st.Stream(obj)
 	s.acct = st.memory_usage(s)
-	entry_object_attach(dst, s, .Stream, .Stream, s.acct)
+	entry_object_attach(dst, s, .Stream, s.acct)
 }
 
 @(private)

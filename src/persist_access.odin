@@ -1163,7 +1163,7 @@ access_load_presence :: proc(part: ^Db, key: []u8, due: i64, s: vt.Vset) -> (e: 
 	if e, created = db_upsert_timed_in(part, key, due); !created {
 		return
 	}
-	entry_object_attach(e, s, .Vectorset, .Raw, 0)
+	entry_object_attach(e, s, .Vectorset, 0)
 	return
 }
 

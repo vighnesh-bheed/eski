@@ -26,9 +26,6 @@ Obj_Encoding :: enum u8 {
 	Listpack_Ex,
 }
 
-#assert(len(Obj_Type) <= 1 << 3)
-#assert(len(Obj_Encoding) <= 1 << 4)
-
 FORM_NONE :: 0
 FORM_INLINE :: 1
 FORM_SLAB :: 9
@@ -45,9 +42,9 @@ Slot_Tag :: bit_field u8 {
 	val_form: u8 | 4,
 }
 
-Val_Info :: bit_field u8 {
-	type: Obj_Type     | 3,
-	enc:  Obj_Encoding | 4,
+Val_Info :: struct #raw_union {
+	enc:  Obj_Encoding,
+	type: Obj_Type,
 }
 
 Key_Small :: struct #packed {
@@ -114,6 +111,8 @@ MAX_EXPIRE_MS :: i64(1 << 48) - 1
 #assert(size_of(Slot_Meta) == 2)
 #assert(size_of(Slot_Tag) == 1)
 #assert(size_of(Val_Info) == 1)
+#assert(size_of(Obj_Type) == size_of(Val_Info) && len(Obj_Type) <= 1 << (8 * size_of(Val_Info)))
+#assert(size_of(Obj_Encoding) == size_of(Val_Info) && len(Obj_Encoding) <= 1 << (8 * size_of(Val_Info)))
 #assert(size_of(Key_Handle) == 8)
 #assert(size_of(Val_Handle) == 8)
 #assert(size_of(Key_Small) == 8 && size_of(Key_Slab) == 8)
@@ -137,6 +136,10 @@ pack_small :: #force_inline proc "contextless" (b: []u8) -> u64 #no_bounds_check
 		return u64(p[0]) | (u64(p[n >> 1]) << (u64(n >> 1) * 8)) | (u64(p[n - 1]) << (u64(n - 1) * 8))
 	}
 	return 0
+}
+
+value_type :: #force_inline proc "contextless" (form: u8, v: Val_Handle) -> Obj_Type {
+	return v.slab.info.type if form == FORM_OBJECT else .String
 }
 
 string_encoding_of :: proc "contextless" (v: []u8) -> Obj_Encoding {

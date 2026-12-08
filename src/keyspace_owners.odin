@@ -1213,7 +1213,7 @@ owner_registry_purge :: proc(db: ^Db) {
 
 owner_object_unbind :: proc(vp: ^Val_Handle) {
 	obj := rawptr(vp.ref.addr)
-	#partial switch vp.slab.info.type {
+	#partial switch value_type(FORM_OBJECT, vp^) {
 	case .Set:
 		st.maintenance_cancel(st.Set(obj))
 	case .Zset:

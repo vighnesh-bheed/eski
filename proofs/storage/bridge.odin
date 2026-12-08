@@ -285,7 +285,7 @@ values :: proc(path: string) {
 			case "M":
 				assert(e.kp.small.tag.val_form == FORM_NONE)
 				moved: Val_Handle
-				moved.slab.info = Val_Info{type = .String, enc = .Raw}
+				moved.slab.info.enc = .Raw
 				e.vp^ = db_move_heap(&db, raw_data(fill[:]), n, moved)
 				e.kp.small.tag.val_form = FORM_HEAP
 			case: panic("invalid value trace")
