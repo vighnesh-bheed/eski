@@ -398,6 +398,10 @@ key_store :: proc "contextless" (db: ^Db, kp: ^Key_Handle, key: []u8) #no_bounds
 			return
 		}
 		off := slab_alloc(&db.slab, n)
+		if off == 0 {
+			key_store_heap(db, kp, key)
+			return
+		}
 		intrinsics.mem_copy_non_overlapping(slab_ptr(&db.slab, off), raw_data(key), n)
 		kp.bits = 0
 		kp.slab.offset = off
@@ -435,6 +439,10 @@ key_store_timed :: proc "contextless" (db: ^Db, kp: ^Key_Handle, key: []u8, at: 
 			return
 		}
 		off := slab_alloc(&db.slab, n + DEADLINE_BYTES)
+		if off == 0 {
+			key_store_timed_heap(db, kp, key, at)
+			return
+		}
 		p := slab_ptr(&db.slab, off)
 		(^u64)(p)^ = at
 		if n > 0 {
@@ -606,6 +614,10 @@ entry_store :: proc "contextless" (e: ^Entry, v: []u8, enc: Obj_Encoding, inline
 				val_release(db, kp, vp)
 			}
 			off := slab_alloc(&db.slab, n)
+			if off == 0 {
+				entry_store_heap(e, v, enc)
+				return
+			}
 			vp.bits = u64(tally) << TALLY_SHIFT
 			vp.slab.offset = off
 			kp.small.tag.val_form = FORM_SLAB
@@ -757,6 +769,10 @@ entry_append :: proc "contextless" (e: ^Entry, v: []u8) #no_bounds_check {
 				return
 			}
 			off := slab_alloc(&db.slab, newlen)
+			if off == 0 {
+				entry_append_heap(e, v)
+				return
+			}
 			p = slab_ptr(&db.slab, off)
 			if cur > 0 {
 				intrinsics.mem_copy_non_overlapping(p, raw_data(e.val), cur)
@@ -1807,11 +1823,11 @@ db_move :: proc(src: ^Db, dst: ^Db, key: []u8) -> bool #no_bounds_check {
 	switch form {
 	case FORM_SLAB:
 		n := int(vh.slab.len)
-		if dst.role & DB_ROLE_HEAP != 0 {
+		off := slab_alloc(&dst.slab, n) if dst.role & DB_ROLE_HEAP == 0 else 0
+		if off == 0 {
 			vh = db_move_heap(dst, slab_ptr(&src.slab, vh.slab.offset), n, vh)
 			form = FORM_HEAP
 		} else {
-			off := slab_alloc(&dst.slab, n)
 			intrinsics.mem_copy_non_overlapping(slab_ptr(&dst.slab, off), slab_ptr(&src.slab, vh.slab.offset), n)
 			vh.slab.offset = off
 		}

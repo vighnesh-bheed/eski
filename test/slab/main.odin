@@ -198,17 +198,48 @@ exhaust :: proc(c: int) {
 	s := final_slab()
 	size := int(slab_class_size[c])
 	capacity := SLAB_RUN / size
-	last: u32
-	for _ in 0 ..< capacity {
-		last = slab_alloc(&s, size)
-		check(last != 0, "exhaustion setup allocates valid offsets")
+	offsets := make([]u32, capacity)
+	defer delete(offsets)
+	for &off, i in offsets {
+		off = slab_alloc(&s, size)
+		check(off != 0, "exhaustion setup allocates valid offsets")
+		slab_ptr(&s, off)[0] = u8(i % 251 + 1)
 	}
+	last := offsets[capacity - 1]
 	slab_free(&s, last, size)
 	check(slab_alloc(&s, size) == last, "last block reusable before exhaustion")
+	slab_ptr(&s, last)[0] = u8((capacity - 1) % 251 + 1)
 	fmt.printf("READY %d %d\n", c, capacity)
-	slab_alloc(&s, size)
-	fmt.println("FAIL allocation succeeded beyond reservation")
-	os.exit(2)
+	full := s
+	used := db_used_memory
+	virtual_bytes, writable, metadata := storage_slab_virtual, storage_slab_writable, storage_metadata_owned
+	for size_class in slab_class_size {
+		check(slab_alloc(&s, int(size_class)) == 0, "a slab at its ceiling refuses every size class")
+		check(s == full && db_used_memory == used, "a refused allocation changes no slab field and no byte count")
+		check(storage_slab_virtual == virtual_bytes && storage_slab_writable == writable && storage_metadata_owned == metadata, "a refused allocation changes no mapping count")
+	}
+	for off, i in offsets {
+		check(slab_ptr(&s, off)[0] == u8(i % 251 + 1), "refusals leave every stored byte in place")
+	}
+	slab_free(&s, last, size)
+	check(slab_alloc(&s, size) == last, "a freed cell is handed out again after a refusal")
+	check(slab_alloc(&s, size) == 0 && s == full && db_used_memory == used, "the refilled slab refuses again")
+	for off in offsets {
+		slab_free(&s, off, size)
+	}
+	check(s.live == 0 && db_used_memory == 0 && s.top == SLAB_RESERVE, "freeing every cell returns the bytes below the ceiling")
+	other := (c + 1) % SLAB_CLASSES
+	other_size := int(slab_class_size[other])
+	for _ in 0 ..< SLAB_RUN / other_size {
+		off := slab_alloc(&s, other_size)
+		check(off != 0 && int(off) * SLAB_UNIT >= SLAB_RESERVE - SLAB_RUN, "the emptied final run serves another size class")
+	}
+	check(slab_alloc(&s, other_size) == 0 && slab_alloc(&s, size) == 0, "the reassigned final run is the only space left")
+	check(s.top == SLAB_RESERVE && s.committed == SLAB_RESERVE && s.live == SLAB_RUN / other_size * other_size && db_used_memory == s.live, "reassignment at the ceiling keeps exact accounting")
+	slab_detach(&s)
+	check(s.base == nil && db_used_memory == 0 && storage_slab_virtual == 0 && storage_slab_writable == 0, "the full slab releases its mapping exactly")
+	check(storage_metadata_owned == 0 && storage_metadata_virtual == 0 && storage_metadata_writable == 0 && slab_dirty_runs == 0 && slab_zero_slabs == 0, "the full slab releases its descriptors exactly")
+	fmt.printf("PASS exhaust %d checks=%d\n", c, checks)
 }
 
 main :: proc() {
@@ -224,6 +255,10 @@ main :: proc() {
 		c, ok := strconv.parse_int(os.args[2])
 		check(ok && c >= 0 && c < SLAB_CLASSES, "valid exhaustion class")
 		exhaust(c)
+		return
+	}
+	if len(os.args) == 3 && os.args[1] == "refuse" {
+		refuse(os.args[2])
 		return
 	}
 	for c in 0 ..< SLAB_CLASSES {

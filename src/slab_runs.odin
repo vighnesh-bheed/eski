@@ -74,18 +74,20 @@ slab_metadata_bytes :: #force_inline proc "contextless" (s: ^Slab) -> int {
 	return int(s.runs[0].control[1] >> SLAB_META_PAGES & 0xFFF) * SLAB_PAGE if s.runs != nil else 0
 }
 
-slab_metadata_commit :: proc "contextless" (s: ^Slab, id: u32) {
+slab_metadata_commit :: proc "contextless" (s: ^Slab, id: u32) -> bool {
 	if s.runs == nil {
 		data, err := virtual.reserve(SLAB_METADATA_RESERVE)
 		if err != nil {
-			store_fatal("cannot reserve slab metadata")
+			return false
 		}
-		s.runs = ([^]Slab_Record)(raw_data(data))
-		if linux.madvise(s.runs, SLAB_METADATA_RESERVE, .NOHUGEPAGE) != .NONE || virtual.commit(s.runs, SLAB_PAGE) != nil {
-			store_fatal("cannot commit slab metadata")
-		}
-		s.runs[0].control[1] = u64(1) << SLAB_META_PAGES
+		runs := ([^]Slab_Record)(raw_data(data))
 		intrinsics.atomic_add_explicit(&storage_metadata_virtual, SLAB_METADATA_RESERVE, .Relaxed)
+		if linux.madvise(runs, SLAB_METADATA_RESERVE, .NOHUGEPAGE) != .NONE || virtual.commit(runs, SLAB_PAGE) != nil {
+			storage_unmap(([^]u8)(runs), SLAB_METADATA_RESERVE, .Slab_Metadata, false)
+			return false
+		}
+		s.runs = runs
+		s.runs[0].control[1] = u64(1) << SLAB_META_PAGES
 		intrinsics.atomic_add_explicit(&storage_metadata_writable, SLAB_PAGE, .Relaxed)
 		intrinsics.atomic_add_explicit(&storage_metadata_owned, SLAB_PAGE, .Relaxed)
 	}
@@ -94,12 +96,13 @@ slab_metadata_commit :: proc "contextless" (s: ^Slab, id: u32) {
 	if want > current {
 		p := rawptr(uintptr(s.runs) + uintptr(current))
 		if virtual.commit(p, uint(want - current)) != nil {
-			store_fatal("cannot grow slab metadata")
+			return false
 		}
 		s.runs[0].control[1] = s.runs[0].control[1] &~ (u64(0xFFF) << SLAB_META_PAGES) | u64(want / SLAB_PAGE) << SLAB_META_PAGES
 		intrinsics.atomic_add_explicit(&storage_metadata_writable, want - current, .Relaxed)
 		intrinsics.atomic_add_explicit(&storage_metadata_owned, want - current, .Relaxed)
 	}
+	return true
 }
 
 slab_run_unlink :: #force_inline proc "contextless" (s: ^Slab, id, head: u32) -> u32 {

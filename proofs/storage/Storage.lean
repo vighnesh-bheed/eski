@@ -169,6 +169,7 @@ import Storage.Cells
 #print axioms Storage.timed_cell_bytes
 #print axioms Storage.key_bytes_by_form
 #print axioms Storage.heap_cell_premium
+#print axioms Storage.spilled_cell_bytes
 #print axioms Storage.deadline_in_cell
 #print axioms Storage.replicate_weight
 #print axioms Storage.reset_sound

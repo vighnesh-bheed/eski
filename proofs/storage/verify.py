@@ -858,8 +858,10 @@ def value_corpus():
     lines, expected = [], []
     stats = {'value_operations': 0, 'empty_value_results': 0, 'empty_value_writes': 0, 'value_stores': 0,
              'value_appends': 0, 'value_ranges': 0, 'value_erasures': 0, 'value_moves': 0,
-             'heap_value_reallocations': 0, 'empty_heap_values': 0, 'empty_blocks': 0, 'empty_block_reuses': 0}
-    state = {'form': 'n', 'data': b'', 'cap': 0, 'objs': 0, 'heap': 0, 'ops': 0, 'empty': False}
+             'heap_value_reallocations': 0, 'empty_heap_values': 0, 'empty_blocks': 0, 'empty_block_reuses': 0,
+             'spilled_rows': 0, 'spilled_value_stores': 0, 'spilled_value_ranges': 0, 'spilled_deadline_changes': 0}
+    state = {'form': 'n', 'data': b'', 'cap': 0, 'objs': 0, 'heap': 0, 'ops': 0, 'empty': False, 'refuse': False,
+             'timed': False}
 
     def release():
         if state['form'] == 'h':
@@ -883,11 +885,16 @@ def value_corpus():
     def step(code, *args):
         lines.append(' '.join(map(str, (code,) + args)))
         if code == 'X':
-            state.update(form='n', data=b'', cap=0, objs=0, heap=0, empty=False)
+            state.update(form='n', data=b'', cap=0, objs=0, heap=0, empty=False, refuse=len(args) > 1, timed=False)
             return
-        if code == 'E':
+        if code == 'D':
+            assert state['refuse']
+            state['timed'] = args[0] != 0
+            stats['spilled_deadline_changes'] += 1
+        elif code == 'E':
             release()
             state['data'] = b''
+            state['timed'] = False
             stats['value_erasures'] += 1
         else:
             n = args[-1]
@@ -900,6 +907,10 @@ def value_corpus():
                 if n <= 7 and args[0] != 'r':
                     release()
                     state['form'] = 'i'
+                elif state['refuse'] and n <= 4096:
+                    release()
+                    block(max(n, 1))
+                    stats['spilled_value_stores'] += 1
                 elif state['form'] == 'h':
                     if state['empty'] and n <= 4096:
                         stats['empty_block_reuses'] += 1
@@ -940,7 +951,11 @@ def value_corpus():
                 patched = bytearray(final)
                 patched[:len(held)] = held
                 patched[off:off + n] = data
-                if state['form'] == 'h':
+                if state['refuse'] and final <= 4096:
+                    release()
+                    block(max(final, 1))
+                    stats['spilled_value_ranges'] += 1
+                elif state['form'] == 'h':
                     state['heap'] += max(room, final) - state['cap']
                     state['cap'] = max(room, final)
                     if resized:
@@ -955,12 +970,21 @@ def value_corpus():
             if state['form'] == 'h':
                 stats['empty_heap_values'] += 1
         stats['empty_blocks'] += empty_block
-        expected.append(f"V|{state['form']}|{len(state['data'])}|{loaded_cap()}|{state['objs']}|{state['heap']}|0|"
-                        f"{empty_block}|{fnv(state['data']):x}")
+        key_objs = int(state['refuse'])
+        key_heap = (12 + 8 + (8 if state['timed'] else 0)) * key_objs
+        expected.append(f"V|{state['form']}|{len(state['data'])}|{loaded_cap()}|{state['objs'] + key_objs}|"
+                        f"{state['heap'] + key_heap}|0|{empty_block}|{fnv(state['data']):x}")
         stats['value_operations'] += 1
+        stats['spilled_rows'] += key_objs
 
-    for role in (12, 4):
-        step('X', role)
+    for role in (12, 4, 0):
+        if role == 0:
+            step('X', role, 1)
+            for code, *args in (('D', 5000), ('S', 'r', 100), ('D', 6000), ('A', 50), ('D', 0), ('S', 'e', 3),
+                                ('D', 77), ('E',), ('S', 'r', 4097), ('D', 9), ('E',)):
+                step(code, *args)
+        else:
+            step('X', role)
         for n in VALUE_LENGTHS:
             step('S', 'r', n)
             step('S', 'e', n)
@@ -999,7 +1023,8 @@ def value_corpus():
                 step('G', off, n)
         step('E')
     assert min(stats['empty_value_writes'], stats['empty_value_results'], stats['heap_value_reallocations'],
-               stats['empty_heap_values'], stats['empty_blocks'], stats['empty_block_reuses'], stats['value_moves']) > 0
+               stats['empty_heap_values'], stats['empty_blocks'], stats['empty_block_reuses'], stats['value_moves'],
+               stats['spilled_value_stores'], stats['spilled_value_ranges'], stats['spilled_deadline_changes']) > 0
     return '\n'.join(lines) + '\n', expected, stats
 
 
@@ -1289,6 +1314,13 @@ def run():
         mutated[at] = mutated[at].replace(before, after, 1)
         assert mutated[at] != value_expected[at]
         value_cases[name] = '\n'.join(mutated) + '\n'
+    spilled_row = len(value_expected) - value_stats['spilled_rows']
+    mutated = list(value_expected)
+    cells = mutated[spilled_row].split('|')
+    assert int(cells[4]) >= 1 and int(cells[5]) >= 20
+    cells[4], cells[5] = str(int(cells[4]) - 1), str(int(cells[5]) - 20)
+    mutated[spilled_row] = '|'.join(cells)
+    value_cases['spilled_key_charge'] = '\n'.join(mutated) + '\n'
     for name, mutant in value_cases.items():
         try:
             compare(name, mutant, value_expected)
