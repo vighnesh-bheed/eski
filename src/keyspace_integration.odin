@@ -400,7 +400,7 @@ keyspace_start :: proc() -> bool {
 		return false
 	}
 	if !keyspace_initialized {
-		if !ks.init(&keyspace_pool, int(keyspace_threads), int(keyspace_max_memory), diagnostics_thread_enter, diagnostics_thread_leave, diagnostics_worker_failure()) {
+		if !ks.init(&keyspace_pool, int(keyspace_threads), int(keyspace_max_memory), diagnostics_thread_enter_uncounted, diagnostics_thread_leave, diagnostics_worker_failure()) {
 			return false
 		}
 		keyspace_initialized = true

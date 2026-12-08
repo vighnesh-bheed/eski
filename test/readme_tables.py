@@ -771,7 +771,14 @@ def local_section(floor):
              'figures. A workload with fewer than three clean pairs is insufficient and the session is repeated later instead of being topped up with extra rounds.', '',
              'The workloads are GET and SET of 64 B at pipeline 1 and 96,000 operations per second per lane, GET and SET at pipeline 16 and 640,000 operations per second, '
              'PING at pipeline 16 and 640,000 operations per second, GET at pipeline 1 and 32,000 operations per second, and unthrottled GET at pipeline 16. The fixed rates '
-             'make both builds process the same offered load. Unthrottled GET at pipeline 1 and unthrottled SET at pipelines 1 and 16 can be selected with `--workloads` '
+             'make both builds process the same offered load. Given `--paced` with a built `bench/paced_client.c`, the fixed-rate workloads come from that evenly paced '
+             'open-loop client instead of memtier\'s `--rate-limiting`, which releases each connection\'s quota in bursts at the start of every tick: the same two threads '
+             'of 16 connections, keys, value size, ratio or command, pipeline depth and rate per connection, the round number mixed into its seed, and its CPU read from '
+             'its process times; a run whose client fell behind its schedule is excluded as `paced_client_invalid`. The preload and the unthrottled workloads stay on '
+             'memtier. `bench/ab_floor_run.py`, which the noise floor and the match calibration of the baseline run, builds the client with the host\'s clang and the '
+             'exam\'s flags and passes it, so the floor and the exam\'s fixed-rate rows are measured alike; without clang it says so and keeps memtier. The floor\'s '
+             'result names the client either way (`fixed_rate_client`), and the match calibration does not weigh a reference floor measured with the other client '
+             'against this host\'s. Unthrottled GET at pipeline 1 and unthrottled SET at pipelines 1 and 16 can be selected with `--workloads` '
              'when one build cannot reach a fixed rate and its runs would be excluded under the rules below. The lanes share the last level cache and memory bandwidth, '
              'so ratios are slightly compressed toward 1, and throughput on this machine is limited by the load generator, so it is not claimed.', '',
              '### Noise rules', '',
