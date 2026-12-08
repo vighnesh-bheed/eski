@@ -213,6 +213,11 @@ theorem heap_cell_premium (c : KeyCell) :
   cases ht : c.timed <;> simp only [keyBytesR, keyForm, ht] <;> repeat' split
   all_goals simp_all <;> omega
 
+theorem spilled_cell_bytes (c : KeyCell) (h : keyForm .slab c = .slab) :
+    formBytes .heap c = keyBytesR .heap c ∧ formBytes .heap c = keyBytesR .slab c + 8 := by
+  cases ht : c.timed <;> simp only [keyBytesR, keyForm, formBytes, ht] at h ⊢ <;> repeat' split
+  all_goals simp_all <;> omega
+
 theorem deadline_in_cell (c : KeyCell) (deadline : Nat) :
     (setDeadline c deadline).len = c.len ∧ ((setDeadline c deadline).timed = true ↔ deadline ≠ 0) ∧
       (setDeadline c deadline).deadline = deadline := by

@@ -62,7 +62,7 @@ settle :: proc() {
 	check(false, "pending ownership settles")
 }
 
-audit :: proc() {
+audit :: proc(slack := 0) {
 	settle()
 	m := mem_storage()
 	tables, virtual, writable, live, heap, metadata := 0, 0, 0, 0, 0, 0
@@ -87,7 +87,7 @@ audit :: proc() {
 	check(m.dead_payload == 0 && m.lazy_payload == 0 && m.lazy_slab_live == 0, "pending payload ownership drained")
 	check(m.table_retired == 0 && m.slab_retired == 0, "retired mappings drained")
 	error_owned := storage_test_error_memory()
-	expected_owned := mem_startup + db_used_memory + tables + metadata + client_metadata_total + client_registry_memory() + conn_mem + tx_mem_total + mem_aof_buffer() + error_owned
+	expected_owned := mem_startup + db_used_memory + slack + tables + metadata + client_metadata_total + client_registry_memory() + conn_mem + tx_mem_total + mem_aof_buffer() + error_owned
 	if mem_used() != expected_owned {
 		fmt.printf("memory recount actual=%d expected=%d hash/set/zset retired=%d/%d/%d dead=%d lazy=%d compute=%d keyspace=%d lua=%d errors=%d\n", mem_used(), expected_owned, ht.maintenance_metadata(), st.maintenance_metadata(), zt.maintenance_metadata(), storage_dead_payload, lazyfree_pending_bytes(), compute_reserved, keyspace_memory_used(), lua_memory_used(), stat_error_memory())
 	}
@@ -1664,6 +1664,7 @@ main :: proc() {
 	slab_worker_metadata()
 	slab_swap_move()
 	slab_fork_reclaim()
+	spill_values()
 	pressure_policy_compaction()
 	pressure_compaction_bounds()
 	deferred()

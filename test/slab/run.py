@@ -104,6 +104,7 @@ def main():
         shutil.copyfile(root / "src/memory_storage.odin", work / "memory_storage.odin")
         shutil.copyfile(root / "src/slab_runs.odin", work / "slab_runs.odin")
         shutil.copyfile(root / "test/slab/reclaim.odin", work / "reclaim.odin")
+        shutil.copyfile(root / "test/slab/refuse.odin", work / "refuse.odin")
         source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
         if hashlib.sha256((work / "slab.odin").read_bytes()).hexdigest() != source_hash:
             raise SystemExit("allocator source copy differs")
@@ -117,9 +118,13 @@ def main():
             resident_check(binary)
             for c in range(36):
                 result = subprocess.run([str(binary), "exhaust", str(c)], capture_output=True, text=True, timeout=10)
-                if result.returncode != 1 or not result.stdout.startswith("READY %d " % c) or result.stderr != "eski: value slab exhausted\n":
+                if result.returncode != 0 or not result.stdout.startswith("READY %d " % c) or "\nPASS exhaust %d " % c not in result.stdout or result.stderr != "":
                     raise SystemExit("unexpected exhaustion for %s class %d: status=%d stdout=%r stderr=%r" % (mode, c, result.returncode, result.stdout, result.stderr))
-            print("PASS %s actual allocator; 36 final-run exhaustion checks; source_sha256=%s run_metadata_sha256=%s" % (mode, source_hash, hashlib.sha256((work / "slab_runs.odin").read_bytes()).hexdigest()), flush=True)
+            for name in ("reserve", "commit", "metadata", "growth", "warm"):
+                result = subprocess.run([str(binary), "refuse", name], capture_output=True, text=True, timeout=10)
+                if result.returncode != 0 or not result.stdout.startswith("PASS refuse %s " % name) or result.stderr != "":
+                    raise SystemExit("unexpected refusal for %s %s: status=%d stdout=%r stderr=%r" % (mode, name, result.returncode, result.stdout, result.stderr))
+            print("PASS %s actual allocator; 36 final-run refusal checks; 5 failed reserve and commit checks; source_sha256=%s run_metadata_sha256=%s" % (mode, source_hash, hashlib.sha256((work / "slab_runs.odin").read_bytes()).hexdigest()), flush=True)
 
 
 if __name__ == "__main__":

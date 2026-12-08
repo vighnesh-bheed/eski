@@ -439,6 +439,8 @@ driver_items() {
 	script_item "labelled-rejects" "test/compatibility/labelled_rejects.py" --server "$driver_binary" --keyspace-threads 0
 	script_item "labelled-twins" "test/compatibility/labelled_twins.py" --server "$driver_binary" --keyspace-threads 0
 	script_item "labelled-twins-sealed" "test/compatibility/labelled_twins.py" --server "$driver_binary" --keyspace-threads 0 --sealed
+	script_item "slab-spill-coordinator" "test/slab/spill.py" --server "$driver_binary" --sanitizer "$driver_sanitizer" --keyspace-threads 0
+	script_item "slab-spill-workers" "test/slab/spill.py" --server "$driver_binary" --sanitizer "$driver_sanitizer" --keyspace-threads 2
 }
 
 items

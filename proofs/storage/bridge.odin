@@ -20,6 +20,7 @@ Lazy_Mode :: enum { Off, Async, Server }
 Value_Config :: struct { lazyfree_lazy_server_del: bool }
 labels_on: bool
 owner_compact: bool
+slab_refusing: bool
 lazy_mode: Lazy_Mode
 cfg: Value_Config
 entry_ring: [ENTRY_RING]Entry
@@ -57,6 +58,7 @@ Scan_Pass :: struct {
 store_fatal :: proc "contextless" (message: string) -> ! { context = runtime.default_context(); panic(message) }
 slab_ptr :: proc "contextless" (s: ^Slab, off: u32) -> [^]u8 { return s.base[int(off) * SLAB_UNIT:] }
 slab_alloc :: proc "contextless" (s: ^Slab, n: int) -> u32 {
+	if slab_refusing { return 0 }
 	if s.base == nil {
 		s.base = raw_data(slab_backing[:])
 		s.top = SLAB_UNIT
@@ -202,7 +204,7 @@ release_keys :: proc(db: ^Db) {
 Charge :: struct { id: int, bytes: int, region: []u8 }
 
 value_key :: proc(db: ^Db) -> int {
-	key := "0000042"
+	key := "000000000042" if slab_refusing else "0000042"
 	l := lookup_make(transmute([]u8)key)
 	t := &db.t[0]
 	i, exists := table_find_slot(t, &db.slab, &l, true)
@@ -255,9 +257,16 @@ values :: proc(path: string) {
 			release_keys(&db)
 			db = {}
 			db.role = u8(number(fields[1]))
+			slab_refusing = len(fields) > 2 && fields[2] == "1"
 			db.t[0] = table_alloc_for(&db, TABLE_MIN_CAP)
 			db.rehash_idx = -1
 			slot = value_key(&db)
+			continue
+		}
+		if code == "D" {
+			key_set_deadline(&db, &db.t[0].slots[slot].key, &db.t[0].slots[slot].val, i64(number(fields[1])))
+			assert(key_deadline(db.t[0].slots[slot].key, &db.slab) == i64(number(fields[1])) && db.expires == (1 if number(fields[1]) != 0 else 0))
+			show_value(&db, slot)
 			continue
 		}
 		if code == "E" {
@@ -286,6 +295,7 @@ values :: proc(path: string) {
 	}
 	if slot >= 0 { db_erase(&db, &db.t[0], slot) }
 	release_keys(&db)
+	slab_refusing = false
 }
 
 main :: proc() {

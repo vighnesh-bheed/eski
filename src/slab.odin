@@ -6,6 +6,7 @@ import "core:sys/linux"
 
 SLAB_UNIT :: 8
 SLAB_RESERVE :: 32 << 30
+SLAB_LIMIT :: #config(ESKI_SLAB_LIMIT, SLAB_RESERVE)
 SLAB_COMMIT_STEP :: 4 << 20
 SLAB_MAX :: 4096
 SLAB_CLASSES :: 36
@@ -46,6 +47,7 @@ SLAB_LINE :: 64
 #assert(SLAB_RUN % SLAB_LINE == 0 && SLAB_RUN >= SLAB_MAX * 16)
 #assert(SLAB_RESERVE % SLAB_RUN == 0 && SLAB_RUN % SLAB_UNIT == 0)
 #assert(SLAB_RESERVE / SLAB_UNIT <= 1 << 32)
+#assert(SLAB_LIMIT <= SLAB_RESERVE && SLAB_LIMIT % SLAB_RUN == 0 && SLAB_LIMIT >= 2 * SLAB_RUN)
 #assert(SLAB_MAX <= max(u16))
 
 slab_class :: #force_inline proc "contextless" (n: int) -> int {
@@ -89,6 +91,11 @@ slab_alloc :: proc "contextless" (s: ^Slab, n: int) -> u32 #no_bounds_check {
 	pos := s.run_pos[c]
 	if pos == 0 {
 		pos = slab_new_run(s, c, size)
+		if pos == 0 {
+			s.live -= size
+			db_used_memory -= size
+			return 0
+		}
 	}
 	s.run_pos[c] = 0 if pos == s.run_last[c] else pos + units
 	s.runs[pos >> SLAB_RUN_SHIFT].node.live += 1
@@ -106,13 +113,18 @@ slab_new_run :: #force_no_inline proc "contextless" (s: ^Slab, c: int, size: int
 		slab_empty_remove(s, id)
 		start = int(id) * SLAB_RUN
 	} else {
-		if s.base == nil || s.top + SLAB_RUN > s.committed {
-			slab_grow(s, SLAB_RUN)
+		if (s.base == nil || s.top + SLAB_RUN > s.committed) && !slab_grow(s, SLAB_RUN) {
+			return 0
 		}
 		start = s.top
-		s.top = start + SLAB_RUN
 		id = u32(start / SLAB_RUN)
-		slab_metadata_commit(s, id)
+		if !slab_metadata_commit(s, id) {
+			if s.runs == nil {
+				slab_unreserve(s)
+			}
+			return 0
+		}
+		s.top = start + SLAB_RUN
 	}
 	s.runs[id].node = Slab_Run{class = u8(c), state = .Assigned}
 	s.payload_capacity += SLAB_RUN / size * size
@@ -172,12 +184,12 @@ slab_warm :: proc "contextless" (s: ^Slab, deadline: i64) -> bool {
 	if s.base == nil || s.live == 0 {
 		return false
 	}
-	target := min(s.top + slab_warm_ahead(s), SLAB_RESERVE)
+	target := min(s.top + slab_warm_ahead(s), SLAB_LIMIT)
 	if s.warm >= target {
 		return false
 	}
-	if target > s.committed {
-		slab_grow(s, target - s.top)
+	if target > s.committed && !slab_grow(s, target - s.top) {
+		return false
 	}
 	p := max(s.warm, (s.top + SLAB_PAGE - 1) &~ (SLAB_PAGE - 1))
 	for p < target {
@@ -192,30 +204,44 @@ slab_warm :: proc "contextless" (s: ^Slab, deadline: i64) -> bool {
 }
 
 @(cold)
-slab_grow :: #force_no_inline proc "contextless" (s: ^Slab, size: int) {
+slab_grow :: #force_no_inline proc "contextless" (s: ^Slab, size: int) -> bool {
 	if s.base == nil {
 		data, err := virtual.reserve(SLAB_RESERVE)
 		if err != nil {
-			store_fatal("cannot reserve address space for the value slab")
+			return false
 		}
 		s.base = raw_data(data)
-		if linux.madvise(s.base, SLAB_RESERVE, .NOHUGEPAGE) != .NONE {
-			store_fatal("cannot disable huge pages for the value slab")
-		}
 		intrinsics.atomic_add_explicit(&storage_slab_virtual, SLAB_RESERVE, .Relaxed)
 		s.top = SLAB_RUN
 		s.committed = 0
+		if linux.madvise(s.base, SLAB_RESERVE, .NOHUGEPAGE) != .NONE {
+			slab_unreserve(s)
+			return false
+		}
 	}
 	need := s.top + size
-	if need > SLAB_RESERVE {
-		store_fatal("value slab exhausted")
+	if need > SLAB_LIMIT {
+		return false
 	}
-	target := min((need + SLAB_COMMIT_STEP - 1) / SLAB_COMMIT_STEP * SLAB_COMMIT_STEP, SLAB_RESERVE)
+	target := min((need + SLAB_COMMIT_STEP - 1) / SLAB_COMMIT_STEP * SLAB_COMMIT_STEP, SLAB_LIMIT)
 	if virtual.commit(&s.base[s.committed], uint(target - s.committed)) != nil {
-		store_fatal("cannot commit memory for the value slab")
+		if s.runs == nil {
+			slab_unreserve(s)
+		}
+		return false
 	}
 	intrinsics.atomic_add_explicit(&storage_slab_writable, target - s.committed, .Relaxed)
 	s.committed = target
+	return true
+}
+
+@(private = "file")
+slab_unreserve :: proc "contextless" (s: ^Slab) {
+	storage_unmap(&s.base[s.committed], SLAB_RESERVE - s.committed, .Slab, false)
+	storage_unmap(s.base, s.committed, .Slab)
+	s.base = nil
+	s.committed = 0
+	s.top = 0
 }
 
 slab_take :: proc "contextless" (s: ^Slab) -> (base: [^]u8, size: int) {
