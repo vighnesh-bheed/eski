@@ -79,7 +79,7 @@ vset_object_card :: proc "contextless" (obj: rawptr) -> int {
 }
 
 vset_attach :: proc "contextless" (e: ^Entry, s: vt.Vset) {
-	entry_object_attach(e, s, .Vectorset, .Raw, vt.memory_usage(s))
+	entry_object_attach(e, s, .Vectorset, vt.memory_usage(s))
 }
 
 vset_sync :: proc "contextless" (db: ^Db, s: vt.Vset, before: int) {
@@ -879,7 +879,7 @@ vset_view :: proc(s: vt.Vset, a: ^vt.Access) -> (v: vt.View, ok: bool) {
 
 vset_presence_add :: proc(key: []u8, s: vt.Vset) {
 	fresh, _ := db_upsert(key)
-	entry_object_attach(fresh, s, .Vectorset, .Raw, 0)
+	entry_object_attach(fresh, s, .Vectorset, 0)
 }
 
 vset_presence_drop :: proc(db: ^Db, key: []u8) {

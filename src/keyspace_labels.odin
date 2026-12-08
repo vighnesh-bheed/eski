@@ -875,7 +875,7 @@ label_flush_prepare :: proc(db: ^Db) {
 				full &= full - 1
 				kp := &t.slots[i].key
 				vp := &t.slots[i].val
-				if kp.small.tag.val_form == FORM_OBJECT && vp.slab.info.type == .Vectorset {
+				if value_type(kp.small.tag.val_form, vp^) == .Vectorset {
 					label_vset_flush_one(db, vp)
 					continue
 				}
@@ -1044,7 +1044,7 @@ label_vset_detach_key :: proc(db: ^Db, key: []u8) {
 	}
 	kp := &t.slots[i].key
 	vp := &t.slots[i].val
-	if kp.small.tag.val_form == FORM_OBJECT && vp.slab.info.type == .Vectorset {
+	if value_type(kp.small.tag.val_form, vp^) == .Vectorset {
 		label_vset_detach(db, vp)
 	}
 }

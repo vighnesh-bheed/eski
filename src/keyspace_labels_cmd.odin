@@ -328,7 +328,7 @@ label_declassify_element :: proc(c: ^Conn, argv: [][]u8, key: []u8, target: Labe
 	}
 	if to_new {
 		fresh, _ := db_upsert_in(made, key)
-		entry_object_attach(fresh, s, .Vectorset, .Raw, 0)
+		entry_object_attach(fresh, s, .Vectorset, 0)
 	}
 	if from_gone {
 		vset_presence_drop(own, key)

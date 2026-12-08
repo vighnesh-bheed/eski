@@ -127,7 +127,7 @@ stream_chg_store :: proc "contextless" (s: sm.Stream, real: int) -> int {
 }
 
 label_flush_charged :: proc "contextless" (db: ^Db, vp: ^Val_Handle) {
-	type := vp.slab.info.type
+	type := value_type(FORM_OBJECT, vp^)
 	obj := rawptr(vp.ref.addr)
 	db.heap_bytes += object_acct_of(type, obj) - object_chg_of(type, obj)
 }
@@ -283,7 +283,7 @@ charge_check_db :: proc(c: ^Conn, d: ^Db, checked: ^int) -> bool {
 				case FORM_HEAP:
 					heap += int((^Big_Str)(vp.ref.addr).cap) + BIG_STR_BYTES
 				case FORM_OBJECT:
-					type := vp.slab.info.type
+					type := value_type(FORM_OBJECT, vp^)
 					obj := rawptr(vp.ref.addr)
 					if type == .Vectorset {
 						heap += charge_check_vset(d, vt.Vset(obj))

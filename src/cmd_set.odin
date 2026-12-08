@@ -85,13 +85,12 @@ set_sync :: proc "contextless" (db: ^Db, s: st.Set) {
 }
 
 set_done :: proc "contextless" (e: ^Entry, s: st.Set) {
-	entry_set_encoding(e, set_obj_encoding(s))
 	set_sync(e.db, s)
 }
 
 set_attach :: proc "contextless" (e: ^Entry, s: st.Set) {
 	s.acct = st.memory_usage(s)
-	entry_object_attach(e, s, .Set, set_obj_encoding(s), s.acct)
+	entry_object_attach(e, s, .Set, s.acct)
 	st.maintenance_bind(s, e.db.sctx)
 }
 

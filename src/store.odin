@@ -340,11 +340,11 @@ val_release :: proc "contextless" (db: ^Db, kp: ^Key_Handle, vp: ^Val_Handle) {
 		mem_free(bs.data)
 		mem_free(bs)
 	case FORM_OBJECT:
-		kind := vp.slab.info.type
+		kind := value_type(FORM_OBJECT, vp^)
 		if (kind == .Hash || kind == .Json) && search_active_in(db) {
 			search_document_changed(db, key_bytes(kp, &db.slab), nil, kind == .Json)
 		}
-		if labels_on && vp.slab.info.type == .Vectorset {
+		if labels_on && kind == .Vectorset {
 			label_vset_release(db, rawptr(vp.ref.addr))
 			db.heap_objs -= 1
 			kp.small.tag.val_form = FORM_NONE
@@ -354,14 +354,14 @@ val_release :: proc "contextless" (db: ^Db, kp: ^Key_Handle, vp: ^Val_Handle) {
 		n: int
 		held := 0
 		if labels_on {
-			held = object_chg_of(vp.slab.info.type, rawptr(vp.ref.addr))
+			held = object_chg_of(kind, rawptr(vp.ref.addr))
 		}
 		queued := false
 		if lazy_mode == .Async || (lazy_mode == .Server && cfg.lazyfree_lazy_server_del) {
-			n, queued = lazyfree_object(vp.slab.info.type, rawptr(vp.ref.addr))
+			n, queued = lazyfree_object(kind, rawptr(vp.ref.addr))
 		}
 		if !queued {
-			#partial switch vp.slab.info.type {
+			#partial switch kind {
 			case .Set:
 				n = set_object_release(rawptr(vp.ref.addr))
 			case .List:
@@ -371,10 +371,10 @@ val_release :: proc "contextless" (db: ^Db, kp: ^Key_Handle, vp: ^Val_Handle) {
 			case .Stream:
 				n = stream_object_release(rawptr(vp.ref.addr))
 			case:
-				n = object_release(vp.slab.info.type, rawptr(vp.ref.addr))
+				n = object_release(kind, rawptr(vp.ref.addr))
 			}
 		}
-		if vp.slab.info.type == .Stream {
+		if kind == .Stream {
 			block_note_removed()
 		}
 		db.heap_objs -= 1
@@ -519,7 +519,7 @@ key_restore :: proc "contextless" (db: ^Db, kp: ^Key_Handle, at: u64) {
 
 key_set_deadline :: proc "contextless" (db: ^Db, kp: ^Key_Handle, vp: ^Val_Handle, at: i64) {
 	if at != 0 && kp.small.tag.val_form == FORM_OBJECT && search_active_in(db) {
-		if type := vp.slab.info.type; type == .Hash || type == .Json {
+		if type := value_type(kp.small.tag.val_form, vp^); type == .Hash || type == .Json {
 			search_deadline_written(db, key_bytes(kp, &db.slab), type == .Json, at)
 		}
 	}
@@ -623,10 +623,7 @@ entry_store :: proc "contextless" (e: ^Entry, v: []u8, enc: Obj_Encoding, inline
 			kp.small.tag.val_form = FORM_SLAB
 		}
 		vp.slab.len = u16(n)
-		vp.slab.info = Val_Info {
-			type = .String,
-			enc  = enc,
-		}
+		vp.slab.info.enc = enc
 		p := slab_ptr(&db.slab, vp.slab.offset)
 		if n > 0 {
 			intrinsics.mem_copy_non_overlapping(p, raw_data(v), n)
@@ -658,10 +655,7 @@ entry_store :: proc "contextless" (e: ^Entry, v: []u8, enc: Obj_Encoding, inline
 	if bs.data == nil {
 		store_fatal("out of memory")
 	}
-	vp.slab.info = Val_Info {
-		type = .String,
-		enc  = enc,
-	}
+	vp.slab.info.enc = enc
 	intrinsics.mem_copy_non_overlapping(bs.data, raw_data(v), n)
 	bs.len = u32(n)
 	e.val = bs.data[:n]
@@ -700,10 +694,7 @@ entry_store_heap :: #force_no_inline proc "contextless" (e: ^Entry, v: []u8, enc
 	if bs.data == nil {
 		store_fatal("out of memory")
 	}
-	vp.slab.info = Val_Info {
-		type = .String,
-		enc  = enc,
-	}
+	vp.slab.info.enc = enc
 	if n > 0 {
 		intrinsics.mem_copy_non_overlapping(bs.data, raw_data(v), n)
 	}
@@ -735,7 +726,6 @@ entry_set_encoding :: proc "contextless" (e: ^Entry, enc: Obj_Encoding) #no_boun
 		return
 	}
 	if form == FORM_OBJECT {
-		e.vp.slab.info.enc = enc
 		return
 	}
 	if enc != .Raw && small_encoding(e.val) == enc {
@@ -788,10 +778,7 @@ entry_append :: proc "contextless" (e: ^Entry, v: []u8) #no_bounds_check {
 			intrinsics.mem_copy_non_overlapping(&p[cur], raw_data(v), add)
 		}
 		vp.slab.len = u16(newlen)
-		vp.slab.info = Val_Info {
-			type = .String,
-			enc  = .Raw,
-		}
+		vp.slab.info.enc = .Raw
 		e.val = p[:newlen]
 		e.cap = u32(slab_size_of(newlen))
 		e.raw_enc = true
@@ -830,10 +817,7 @@ entry_append :: proc "contextless" (e: ^Entry, v: []u8) #no_bounds_check {
 	}
 	intrinsics.mem_copy_non_overlapping(&bs.data[cur], raw_data(v), add)
 	bs.len = u32(newlen)
-	vp.slab.info = Val_Info {
-		type = .String,
-		enc  = .Raw,
-	}
+	vp.slab.info.enc = .Raw
 	e.val = bs.data[:newlen]
 	e.cap = bs.cap
 	e.raw_enc = true
@@ -884,10 +868,7 @@ entry_append_heap :: #force_no_inline proc "contextless" (e: ^Entry, v: []u8) #n
 		intrinsics.mem_copy_non_overlapping(&bs.data[cur], raw_data(v), add)
 	}
 	bs.len = u32(newlen)
-	vp.slab.info = Val_Info {
-		type = .String,
-		enc  = .Raw,
-	}
+	vp.slab.info.enc = .Raw
 	e.val = bs.data[:newlen]
 	e.cap = bs.cap
 	e.raw_enc = true
@@ -971,10 +952,7 @@ entry_heap_close :: proc "contextless" (e: ^Entry) {
 		}
 		bs := big_new(db, buf, n, cap)
 		big_attach(kp, vp, bs, tally)
-		vp.slab.info = Val_Info {
-			type = .String,
-			enc  = .Raw,
-		}
+		vp.slab.info.enc = .Raw
 		e.cap = u32(cap)
 		e.raw_enc = true
 		return
@@ -1024,7 +1002,7 @@ entry_heap_adopt :: proc "contextless" (e: ^Entry, buf: []u8, cap: int) {
 	entry_heap_close(e)
 }
 
-entry_object_attach :: proc "contextless" (e: ^Entry, obj: rawptr, type: Obj_Type, enc: Obj_Encoding, bytes: int) {
+entry_object_attach :: proc "contextless" (e: ^Entry, obj: rawptr, type: Obj_Type, bytes: int) {
 	db := e.db
 	kp := e.kp
 	vp := e.vp
@@ -1038,10 +1016,7 @@ entry_object_attach :: proc "contextless" (e: ^Entry, obj: rawptr, type: Obj_Typ
 	}
 	vp.bits = u64(tally) << TALLY_SHIFT
 	vp.ref.addr = uintptr(obj)
-	vp.slab.info = Val_Info {
-		type = type,
-		enc  = enc,
-	}
+	vp.slab.info.type = type
 	kp.small.tag.val_form = FORM_OBJECT
 	db.heap_objs += 1
 	db.heap_bytes += bytes
@@ -1055,7 +1030,8 @@ entry_object_attach :: proc "contextless" (e: ^Entry, obj: rawptr, type: Obj_Typ
 }
 
 entry_object :: #force_inline proc "contextless" (e: ^Entry, type: Obj_Type) -> rawptr {
-	if e.kp.small.tag.val_form != FORM_OBJECT || e.vp.slab.info.type != type {
+	form := e.kp.small.tag.val_form
+	if form != FORM_OBJECT || value_type(form, e.vp^) != type {
 		return nil
 	}
 	return rawptr(e.vp.ref.addr)
@@ -1081,17 +1057,11 @@ entry_expired :: #force_inline proc "contextless" (e: ^Entry) -> bool {
 }
 
 entry_type :: proc "contextless" (e: ^Entry) -> Obj_Type {
-	if e.kp.small.tag.val_form == FORM_OBJECT {
-		return e.vp.slab.info.type
-	}
-	return .String
+	return value_type(e.kp.small.tag.val_form, e.vp^)
 }
 
 entry_encoding :: proc "contextless" (e: ^Entry) -> string {
-	if e.kp.small.tag.val_form <= FORM_INLINE + INLINE_BYTES {
-		return encoding_name(small_encoding(e.val))
-	}
-	return encoding_name(e.vp.slab.info.enc)
+	return encoding_name(entry_obj_encoding(e))
 }
 
 @(private = "file")
@@ -1794,8 +1764,8 @@ db_rename :: proc(src: []u8, dst: []u8) -> bool #no_bounds_check {
 	e.kp.small.tag.val_form = vform
 	e.mp.stamp = stamp
 	entry_set_expire(e, due)
-	if vform == FORM_OBJECT && (vh.slab.info.type == .Hash || vh.slab.info.type == .Json) {
-		search_document_renamed(db, src, dst, rawptr(vh.ref.addr), vh.slab.info.type == .Json)
+	if type := value_type(vform, vh); type == .Hash || type == .Json {
+		search_document_renamed(db, src, dst, rawptr(vh.ref.addr), type == .Json)
 	}
 	return true
 }
@@ -1841,10 +1811,11 @@ db_move :: proc(src: ^Db, dst: ^Db, key: []u8) -> bool #no_bounds_check {
 		kp.small.tag.val_form = FORM_NONE
 	case FORM_OBJECT:
 		n: int
+		kind := value_type(form, vh)
 		if dst.role & DB_ROLE_OWNER != 0 {
-			owner_ctx_need(dst, vh.slab.info.type)
+			owner_ctx_need(dst, kind)
 		}
-		#partial switch vh.slab.info.type {
+		#partial switch kind {
 		case .Set:
 			n = set_object_move(rawptr(vh.ref.addr), src, dst)
 		case .List:
@@ -1854,7 +1825,7 @@ db_move :: proc(src: ^Db, dst: ^Db, key: []u8) -> bool #no_bounds_check {
 		case .Stream:
 			n = object_held_of(.Stream, rawptr(vh.ref.addr))
 		case:
-			n = object_move(vh.slab.info.type, rawptr(vh.ref.addr), src, dst)
+			n = object_move(kind, rawptr(vh.ref.addr), src, dst)
 		}
 		src.heap_objs -= 1
 		src.heap_bytes -= n
@@ -1866,8 +1837,8 @@ db_move :: proc(src: ^Db, dst: ^Db, key: []u8) -> bool #no_bounds_check {
 	e.kp.small.tag.val_form = form
 	e.mp.stamp = stamp
 	entry_set_expire(e, due)
-	if form == FORM_OBJECT && (vh.slab.info.type == .Hash || vh.slab.info.type == .Json) {
-		on_json := vh.slab.info.type == .Json
+	if type := value_type(form, vh); type == .Hash || type == .Json {
+		on_json := type == .Json
 		search_document_changed(src, key, nil, on_json)
 		search_document_changed(dst, key, rawptr(vh.ref.addr), on_json)
 	}
@@ -2050,7 +2021,8 @@ dead_free_range :: proc "contextless" (t: ^Table, from: int, to: int) -> (releas
 			mem_free(bs.data)
 			mem_free(bs)
 		} else if kp.small.tag.val_form == FORM_OBJECT {
-			#partial switch t.slots[i].val.slab.info.type {
+			kind := value_type(FORM_OBJECT, t.slots[i].val)
+			#partial switch kind {
 			case .Set:
 				released += set_object_release(rawptr(t.slots[i].val.ref.addr))
 			case .List:
@@ -2060,7 +2032,7 @@ dead_free_range :: proc "contextless" (t: ^Table, from: int, to: int) -> (releas
 			case .Stream:
 				released += stream_object_release(rawptr(t.slots[i].val.ref.addr))
 			case:
-				released += object_release(t.slots[i].val.slab.info.type, rawptr(t.slots[i].val.ref.addr))
+				released += object_release(kind, rawptr(t.slots[i].val.ref.addr))
 			}
 		}
 	}
@@ -2701,8 +2673,12 @@ db_find_read_notouch :: proc(key: []u8) -> ^Entry {
 }
 
 entry_obj_encoding :: proc "contextless" (e: ^Entry) -> Obj_Encoding {
-	if e.kp.small.tag.val_form <= FORM_INLINE + INLINE_BYTES {
+	form := e.kp.small.tag.val_form
+	if form <= FORM_INLINE + INLINE_BYTES {
 		return small_encoding(e.val)
+	}
+	if form == FORM_OBJECT {
+		return Obj_Encoding(keyspace_object_encoding(value_type(form, e.vp^), rawptr(e.vp.ref.addr)))
 	}
 	return e.vp.slab.info.enc
 }

@@ -335,7 +335,7 @@ vset_probe :: proc(key: []u8) -> vt.Vset {
 	}
 	kp := &t.slots[i].key
 	vp := &t.slots[i].val
-	if kp.small.tag.val_form != FORM_OBJECT || vp.slab.info.type != .Vectorset {
+	if value_type(kp.small.tag.val_form, vp^) != .Vectorset {
 		return nil
 	}
 	return cast(vt.Vset)rawptr(vp.ref.addr)

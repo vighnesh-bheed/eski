@@ -29,7 +29,7 @@ owner_presences :: proc(d: ^Db, out: ^[dynamic]vt.Vset) {
 			for full != 0 {
 				i := int(g << GROUP_SHIFT) + int(intrinsics.count_trailing_zeros(full))
 				full &= full - 1
-				if t.slots[i].key.small.tag.val_form == FORM_OBJECT && t.slots[i].val.slab.info.type == .Vectorset {
+				if value_type(t.slots[i].key.small.tag.val_form, t.slots[i].val) == .Vectorset {
 					s := vt.Vset(rawptr(t.slots[i].val.ref.addr))
 					known := false
 					for x in out {
@@ -123,7 +123,7 @@ owner_forget_walk :: proc(d: ^Db, o: ow.Owner, events: bool) {
 				full &= full - 1
 				kp := &t.slots[i].key
 				vp := &t.slots[i].val
-				if kp.small.tag.val_form == FORM_OBJECT && vp.slab.info.type == .Vectorset {
+				if value_type(kp.small.tag.val_form, vp^) == .Vectorset {
 					kp.small.tag.val_form = FORM_NONE
 					vp.bits &= u64(0xFF) << TALLY_SHIFT
 					d.heap_objs -= 1

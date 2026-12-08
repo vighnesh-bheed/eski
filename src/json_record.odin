@@ -408,7 +408,7 @@ json_pack_cron :: proc() {
 			if t.ctrl[i] & 0x80 == 0 {
 				continue
 			}
-			if t.slots[i].key.small.tag.val_form != FORM_OBJECT || t.slots[i].val.slab.info.type != .Json {
+			if value_type(t.slots[i].key.small.tag.val_form, t.slots[i].val) != .Json {
 				continue
 			}
 			object := cast(^Json_Object)rawptr(t.slots[i].val.ref.addr)

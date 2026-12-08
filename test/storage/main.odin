@@ -219,7 +219,7 @@ deferred :: proc() {
 	}
 	s.acct = st.memory_usage(s)
 	e, _ := db_upsert(transmute([]u8)string("large-set"))
-	entry_object_attach(e, s, .Set, .Hashtable, s.acct)
+	entry_object_attach(e, s, .Set, s.acct)
 	saved := lazy_set(true)
 	db_remove(transmute([]u8)string("large-set"))
 	lazy_mode = saved
@@ -724,7 +724,7 @@ zset_fixture :: proc(key: string) -> zt.Zset {
 	zt.dict_resize(h.sl, h.sl.cap * 2)
 	h.acct = zt.memory_usage(h)
 	e, _ := db_upsert(transmute([]u8)key)
-	entry_object_attach(e, h, .Zset, .Skiplist, h.acct)
+	entry_object_attach(e, h, .Zset, h.acct)
 	zt.maintenance_bind(h, e.db.zctx)
 	return h
 }
@@ -738,7 +738,7 @@ set_fixture :: proc(key: string) -> st.Set {
 	st.table_resize(h.table, h.table.cap * 2)
 	h.acct = st.memory_usage(h)
 	e, _ := db_upsert(transmute([]u8)key)
-	entry_object_attach(e, h, .Set, .Hashtable, h.acct)
+	entry_object_attach(e, h, .Set, h.acct)
 	st.maintenance_bind(h, e.db.sctx)
 	return h
 }
@@ -753,7 +753,7 @@ hash_fixture :: proc(key: string) -> ht.Hash {
 	ht.table_resize(h.table, h.table.cap * 2)
 	h.acct = ht.memory_usage(h)
 	e, _ := db_upsert(transmute([]u8)key)
-	entry_object_attach(e, h, .Hash, .Hashtable, h.acct)
+	entry_object_attach(e, h, .Hash, h.acct)
 	ht.maintenance_bind(h, e.db.hreg)
 	return h
 }

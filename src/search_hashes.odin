@@ -588,7 +588,7 @@ search_scan_db :: proc(index: ^Search_Index, db: ^Db) {
 				i := int(g << GROUP_SHIFT) + int(intrinsics.count_trailing_zeros(full))
 				full &= full - 1
 				slot := &t.slots[i]
-				if slot.key.small.tag.val_form != FORM_OBJECT || slot.val.slab.info.type != (.Json if index.spec.on_json else Obj_Type.Hash) {
+				if value_type(slot.key.small.tag.val_form, slot.val) != (.Json if index.spec.on_json else Obj_Type.Hash) {
 					continue
 				}
 				key := string(key_bytes(&slot.key, &db.slab))

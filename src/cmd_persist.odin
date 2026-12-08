@@ -371,7 +371,7 @@ persist_table_ok :: #force_inline proc "contextless" (t: ^Table) -> bool {
 
 persist_write_slot :: proc(w: ^rdb.Writer, db: ^Db, t: ^Table, i: int, lru: bool, lfu: bool, processed: ^i64, labelled: bool) -> bool {
 	kp := &t.slots[i].key
-	vset := kp.small.tag.val_form == FORM_OBJECT && t.slots[i].val.slab.info.type == .Vectorset
+	vset := value_type(kp.small.tag.val_form, t.slots[i].val) == .Vectorset
 	if vset && labelled && !access_vset_savable(db, cast(vt.Vset)persist_slot_value(db, kp, &t.slots[i].val).obj) {
 		return false
 	}

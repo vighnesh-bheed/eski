@@ -179,7 +179,7 @@ when HOST {
 		assert(n == h.table.cap / 4 * 3 && h.table.resize == nil)
 		h.acct = ht.memory_usage(h)
 		e, _ := db_upsert(bytes("hash-bench"))
-		entry_object_attach(e, h, .Hash, .Hashtable, h.acct)
+		entry_object_attach(e, h, .Hash, h.acct)
 		result := Result{bounded = true, initial_fields = n, initial_cap = h.table.cap}
 		small_retired := os.args[2] == "host-small-retired"
 		trigger := Phase{name = "core-trigger-and-host-accounting"}

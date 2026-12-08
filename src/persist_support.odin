@@ -280,7 +280,7 @@ persist_slot_value :: #force_inline proc "contextless" (db: ^Db, kp: ^Key_Handle
 	switch {
 	case form == FORM_OBJECT:
 		v.obj = rawptr(vp.ref.addr)
-		v.type = vp.slab.info.type
+		v.type = value_type(form, vp^)
 	case form == FORM_SLAB:
 		v.str = slab_ptr(&db.slab, vp.slab.offset)[:vp.slab.len]
 	case form == FORM_HEAP:

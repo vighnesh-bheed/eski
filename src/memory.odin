@@ -608,7 +608,7 @@ entry_string_memory :: proc "contextless" (e: ^Entry, real: bool) -> int {
 
 entry_memory_seen :: proc(e: ^Entry) -> int {
 	if e.kp.small.tag.val_form == FORM_OBJECT {
-		#partial switch type := e.vp.slab.info.type; type {
+		#partial switch type := value_type(FORM_OBJECT, e.vp^); type {
 		case .Hash, .Set, .List, .Zset, .Stream:
 			return object_chg_of(type, rawptr(e.vp.ref.addr))
 		}

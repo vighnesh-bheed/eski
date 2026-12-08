@@ -327,7 +327,7 @@ when HOST {
 		h := make_initial(n)
 		h.acct = zt.memory_usage(h)
 		e, _ := db_upsert(bytes("zset-bench"))
-		entry_object_attach(e, h, .Zset, .Skiplist, h.acct)
+		entry_object_attach(e, h, .Zset, h.acct)
 		result := Result{bounded = true, initial_members = n, initial_cap = h.sl.cap}
 		clock_baseline(&result)
 		small_retired := os.args[2] == "host-small-retired"
@@ -351,7 +351,7 @@ when HOST {
 				assert(s.sl.cap == 2048 && s.sl.length == 512 && s.sl.count == 512)
 				s.acct = zt.memory_usage(s)
 				small_entry, _ := db_upsert(bytes(fmt.bprintf(buf[:], "r:%02d", i)))
-				entry_object_attach(small_entry, s, .Zset, .Skiplist, s.acct)
+				entry_object_attach(small_entry, s, .Zset, s.acct)
 				zset_bench_sync(s)
 				small[i] = s
 			}
