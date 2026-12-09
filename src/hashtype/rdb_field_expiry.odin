@@ -31,14 +31,14 @@ read_table_ex_header :: proc(r: ^rdb.Reader) -> (base: u64, ok: bool) {
 	return u64(header), true
 }
 
-rdb_load_meta :: proc(r: ^rdb.Reader, rdbtype: int, deep: bool) -> Hash {
+rdb_load_meta :: proc(r: ^rdb.Reader, rdbtype: int, deep: bool, h: Hash) -> bool {
 	layout := Row_Layout{stride = 3, headroom = 48, kind = rdbtype, pack_limit = u64(max(hash_max_listpack_entries, 0))}
 	if rdbtype == rdb.TYPE_HASH_TABLE_EX {
 		base, got := read_table_ex_header(r)
 		if !got {
-			return nil
+			return false
 		}
 		layout.base = base
 	}
-	return load_rows(r, rdb.get_len(r), layout, deep)
+	return load_rows(r, rdb.get_len(r), layout, deep, h)
 }

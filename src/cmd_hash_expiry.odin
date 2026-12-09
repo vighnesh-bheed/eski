@@ -10,7 +10,8 @@ hash_registry_flush :: proc "contextless" (db: ^Db) {
 }
 
 hash_rename :: proc(key: []u8) {
-	e, h, wrong := hash_lookup(key, false)
+	view: Object_View
+	e, h, wrong := hash_lookup(key, false, &view)
 	if wrong || h == nil || ht.key_ref(h) == nil {
 		return
 	}
@@ -101,7 +102,9 @@ reply_ints_repeat :: proc(c: ^Conn, v: i64, n: int) {
 hexpire_generic :: proc(c: ^Conn, argv: [][]u8, name: string, unit_seconds: bool, relative: bool) {
 	pst.dirty_explicit = true
 	key := argv[1]
-	e, h, wrong := hash_lookup(key, false)
+	w: Hash_Write
+	defer hash_write_close(&w)
+	e, h, wrong := hash_lookup_write(key, &w)
 	if wrong {
 		reply_wrongtype(c)
 		return
@@ -130,6 +133,7 @@ hexpire_generic :: proc(c: ^Conn, argv: [][]u8, name: string, unit_seconds: bool
 		reply_ints_repeat(c, ht.EXPIRE_NO_FIELD, len(args.fields))
 		return
 	}
+	h = hash_write_promote(&w)
 	ref := ht.key_ref(h)
 	if ref == nil {
 		ref = hash_key_ref_new(key, e.db.hreg)
@@ -146,7 +150,7 @@ hexpire_generic :: proc(c: ^Conn, argv: [][]u8, name: string, unit_seconds: bool
 	}
 	pst.dirty += i64(deleted + updated)
 	stat_expired_subkeys += i64(deleted)
-	hash_done(e, h, deleted > 0)
+	hash_write_done(&w, key, e, deleted > 0)
 	owned: []u8
 	defer delete(owned)
 	if empty {
@@ -187,7 +191,8 @@ cmd_hpexpireat :: proc(c: ^Conn, argv: [][]u8) {
 }
 
 httl_generic :: proc(c: ^Conn, argv: [][]u8, kind: ht.Ttl_Kind) {
-	_, h, wrong := hash_lookup(argv[1], true)
+	view: Object_View
+	_, h, wrong := hash_lookup(argv[1], true, &view)
 	if wrong {
 		reply_wrongtype(c)
 		return
@@ -224,7 +229,9 @@ cmd_hpexpiretime :: proc(c: ^Conn, argv: [][]u8) {
 
 cmd_hpersist :: proc(c: ^Conn, argv: [][]u8) {
 	pst.dirty_explicit = true
-	e, h, wrong := hash_lookup(argv[1], false)
+	w: Hash_Write
+	defer hash_write_close(&w)
+	e, h, wrong := hash_lookup_write(argv[1], &w)
 	if wrong {
 		reply_wrongtype(c)
 		return
@@ -241,7 +248,7 @@ cmd_hpersist :: proc(c: ^Conn, argv: [][]u8) {
 	clear(&hash_ints)
 	if ht.persist_fields(h, fields, hash_now(), &hash_ints) {
 		pst.dirty += 1
-		hash_done(e, h, false)
+		hash_write_done(&w, argv[1], e, false)
 		signal_key(argv[1])
 		notify(.Hash, "hpersist", argv[1])
 	}

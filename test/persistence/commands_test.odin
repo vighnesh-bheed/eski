@@ -571,7 +571,11 @@ large_dataset_save_and_reload :: proc(t: ^testing.T) {
 expect_loaded_accounting :: proc(t: ^testing.T, loc := #caller_location) {
 	db := &j.dbs[0]
 	he := j.db_find_in(db, transmute([]u8)string("h"))
-	if he != nil {
+	if he != nil && j.entry_is_direct(he) {
+		view: j.Object_View
+		h := j.hash_of(he, &view)
+		testing.expectf(t, j.direct_value_bytes(rawptr(h.lp)) == ht.storage_memory(h) && ht.length(h) > 0, "direct hash bytes %d", ht.storage_memory(h), loc = loc)
+	} else if he != nil {
 		h := cast(ht.Hash)j.entry_object(he, .Hash)
 		testing.expectf(t, h.acct == ht.memory_usage(h) && h.acct > 0, "hash acct %d usage %d", h.acct, ht.memory_usage(h), loc = loc)
 	}

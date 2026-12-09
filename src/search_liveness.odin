@@ -255,7 +255,8 @@ search_fields_lapsed :: proc(part: ^Search_Partition, db: ^Db, now: u64) -> (kno
 search_liveness_scan :: proc(part: ^Search_Partition, now: u64) -> bool {
 	search_live_note(.Scanned)
 	for name in part.data.docs.keys {
-		value, _ := search_document_with_deadline(part.scope, name, part.on_json)
+		view: Object_View
+		value, _ := search_document_with_deadline(part.scope, name, part.on_json, &view)
 		if value == nil || (!part.on_json && ht.registered_expire(ht.Hash(value)) < now) {
 			return true
 		}
@@ -293,12 +294,13 @@ search_liveness_view :: proc(parts: []^Search_Partition) -> bool {
 }
 
 search_candidate_live :: proc(state: ^Search_Query_State, scope: ow.Scope, key: string) -> bool {
+	view: Object_View
 	if !state.judged {
-		return search_document_live(search_document_exact(scope, key, state.on_json), state.on_json, state.now)
+		return search_document_live(search_document_exact(scope, key, state.on_json, &view), state.on_json, state.now)
 	}
 	search_live_note(.Settled)
 	when SEARCH_LIVENESS_AUDIT {
-		if !search_document_live(search_document_exact(scope, key, state.on_json), state.on_json, state.now) {
+		if !search_document_live(search_document_exact(scope, key, state.on_json, &view), state.on_json, state.now) {
 			store_fatal("search liveness audit: a judged partition offered a document that is not live")
 		}
 	}

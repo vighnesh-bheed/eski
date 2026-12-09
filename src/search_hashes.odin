@@ -75,31 +75,31 @@ search_scope_db :: proc (scope: ow.Scope) -> ^Db {
 	return nil
 }
 
-search_hash_exact :: proc(scope: ow.Scope, name: string) -> ht.Hash {
-	return ht.Hash(search_document_exact(scope, name, false))
+search_hash_exact :: proc(scope: ow.Scope, name: string, view: ^Object_View) -> ht.Hash {
+	return ht.Hash(search_document_exact(scope, name, false, view))
 }
 
-search_document_exact :: proc(scope: ow.Scope, name: string, on_json: bool) -> rawptr {
-	value, _ := search_document_with_deadline(scope, name, on_json)
+search_document_exact :: proc(scope: ow.Scope, name: string, on_json: bool, view: ^Object_View) -> rawptr {
+	value, _ := search_document_with_deadline(scope, name, on_json, view)
 	return value
 }
 
-search_document_with_deadline :: proc(scope: ow.Scope, name: string, on_json: bool) -> (rawptr, u64) {
+search_document_with_deadline :: proc(scope: ow.Scope, name: string, on_json: bool, view: ^Object_View) -> (rawptr, u64) {
 	db := search_scope_db(scope)
 	if db == nil {
 		return nil, 0
 	}
-	return search_document_in(db, name, on_json)
+	return search_document_in(db, name, on_json, view)
 }
 
 @(private = "file")
-search_document_in :: proc(db: ^Db, name: string, on_json: bool) -> (rawptr, u64) {
+search_document_in :: proc(db: ^Db, name: string, on_json: bool, view: ^Object_View) -> (rawptr, u64) {
 	saved := store_no_touch
 	store_no_touch = true
 	defer store_no_touch = saved
 	search_live_note(.Lookups)
 	if entry := db_find_raw_in(db, transmute([]u8)name); entry != nil && !entry_expired(entry) {
-		return entry_object(entry, .Json if on_json else .Hash), u64(entry.expire_at)
+		return entry_object_read(entry, .Json if on_json else .Hash, view), u64(entry.expire_at)
 	}
 	return nil, 0
 }
@@ -595,7 +595,8 @@ search_scan_db :: proc(index: ^Search_Index, db: ^Db) {
 				if due := slot_deadline(db, t, i); (due != 0 && due <= i64(now)) || !search_prefix_matches(index, key) {
 					continue
 				}
-				value := rawptr(slot.val.ref.addr)
+				view: Object_View
+				value := value_object_read(slot.key.small.tag.val_form, slot.val, &view)
 				if search_document_live(value, index.spec.on_json, now) {
 					search_index_document(index, scope, key, value, now)
 				}
@@ -709,7 +710,8 @@ search_delete_documents :: proc(index: ^Search_Index) {
 		owner_touch(db)
 	}
 	for name in part.data.docs.keys {
-		value, _ := search_document_in(db, name, index.spec.on_json)
+		view: Object_View
+		value, _ := search_document_in(db, name, index.spec.on_json, &view)
 		if !search_document_live(value, index.spec.on_json, hash_now()) {
 			continue
 		}
@@ -737,7 +739,8 @@ search_part_snapshot :: proc(index: ^Search_Index, part, snapshot: ^Search_Parti
 		return lapsed
 	}
 	for name in part.data.docs.keys {
-		value, _ := search_document_in(db, name, index.spec.on_json)
+		view: Object_View
+		value, _ := search_document_in(db, name, index.spec.on_json, &view)
 		if value == nil || (!index.spec.on_json && ht.registered_expire(ht.Hash(value)) < now) {
 			search_part_init(snapshot, part.scope, index)
 			search_part_copy_live(part, snapshot, db, now)
@@ -756,7 +759,8 @@ search_part_copy_live :: proc(part, copy: ^Search_Partition, db: ^Db, now: u64, 
 	roaring.iterator_init(&it, &part.data.docs.live)
 	for id, ok := roaring.next(&it); ok; id, ok = roaring.next(&it) {
 		doc := dt.get(&part.data.docs, id)
-		value, _ := search_document_in(db, doc.key, part.on_json)
+		view: Object_View
+		value, _ := search_document_in(db, doc.key, part.on_json, &view)
 		if search_document_live(value, part.on_json, now) {
 			limit, has_limit := part.field_limits[id]
 			search_part_add(copy, doc.key, value, now, false, min(field_limit, limit) if has_limit else field_limit)

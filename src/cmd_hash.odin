@@ -10,14 +10,19 @@ hset_generic :: proc(c: ^Conn, argv: [][]u8, name: string) {
 		return
 	}
 	key := argv[1]
-	e, h, wrong := hash_lookup_create(key)
+	w: Hash_Write
+	defer hash_write_close(&w)
+	e, h, wrong := hash_lookup_write(key, &w)
 	if wrong {
 		reply_wrongtype(c)
 		return
 	}
+	if e == nil {
+		h = hash_write_create(&w)
+	}
 	created := ht.hset(h, argv[2:])
 	pst.dirty += i64((len(argv) - 2) / 2)
-	hash_done(e, h)
+	hash_write_done(&w, key, e)
 	signal_key(key)
 	notify(.Hash, "hset", key)
 	if name == "hmset" {
@@ -38,29 +43,15 @@ cmd_hmset :: proc(c: ^Conn, argv: [][]u8) {
 cmd_hsetnx :: proc(c: ^Conn, argv: [][]u8) {
 	pst.dirty_explicit = true
 	key := argv[1]
-	e, h, wrong := hash_lookup_create(key)
-	if wrong {
-		reply_wrongtype(c)
+	w: Hash_Write
+	defer hash_write_close(&w)
+	e, h, ok := hash_write_prepare(c, key, argv[2], &w, true)
+	if !ok {
 		return
-	}
-	_, read := ht.get(h, argv[2], hash_now())
-	if .Live in read {
-		reply_int(c, 0)
-		return
-	}
-	if .Reaped in read {
-		stat_expired_subkeys += 1
-		if .Emptied in read {
-			hash_reset(e, h)
-		}
-		hash_notify_lazy(key, read)
-		if .Emptied in read {
-			notify(.New, "new", key)
-		}
 	}
 	ht.set(h, argv[2], argv[3])
 	pst.dirty += 1
-	hash_done(e, h)
+	hash_write_done(&w, key, e)
 	signal_key(key)
 	notify(.Hash, "hset", key)
 	reply_int(c, 1)
@@ -68,7 +59,8 @@ cmd_hsetnx :: proc(c: ^Conn, argv: [][]u8) {
 
 cmd_hget :: proc(c: ^Conn, argv: [][]u8) {
 	key := argv[1]
-	e, h, wrong := hash_lookup(key, true)
+	view: Object_View
+	e, h, wrong := hash_lookup(key, true, &view)
 	if wrong {
 		reply_wrongtype(c)
 		return
@@ -88,7 +80,8 @@ cmd_hget :: proc(c: ^Conn, argv: [][]u8) {
 
 cmd_hmget :: proc(c: ^Conn, argv: [][]u8) {
 	key := argv[1]
-	e, h, wrong := hash_lookup(key, true)
+	view: Object_View
+	e, h, wrong := hash_lookup(key, true, &view)
 	if wrong {
 		reply_wrongtype(c)
 		return
@@ -140,7 +133,8 @@ cmd_hmget :: proc(c: ^Conn, argv: [][]u8) {
 }
 
 hgetall_generic :: proc(c: ^Conn, argv: [][]u8, keys, vals: bool) {
-	_, h, wrong := hash_lookup(argv[1], true)
+	view: Object_View
+	_, h, wrong := hash_lookup(argv[1], true, &view)
 	if wrong {
 		reply_wrongtype(c)
 		return
@@ -182,7 +176,8 @@ cmd_hvals :: proc(c: ^Conn, argv: [][]u8) {
 }
 
 cmd_hlen :: proc(c: ^Conn, argv: [][]u8) {
-	_, h, wrong := hash_lookup(argv[1], true)
+	view: Object_View
+	_, h, wrong := hash_lookup(argv[1], true, &view)
 	if wrong {
 		reply_wrongtype(c)
 		return
@@ -192,7 +187,8 @@ cmd_hlen :: proc(c: ^Conn, argv: [][]u8) {
 
 cmd_hexists :: proc(c: ^Conn, argv: [][]u8) {
 	key := argv[1]
-	e, h, wrong := hash_lookup(key, true)
+	view: Object_View
+	e, h, wrong := hash_lookup(key, true, &view)
 	if wrong {
 		reply_wrongtype(c)
 		return
@@ -208,7 +204,8 @@ cmd_hexists :: proc(c: ^Conn, argv: [][]u8) {
 
 cmd_hstrlen :: proc(c: ^Conn, argv: [][]u8) {
 	key := argv[1]
-	e, h, wrong := hash_lookup(key, true)
+	view: Object_View
+	e, h, wrong := hash_lookup(key, true, &view)
 	if wrong {
 		reply_wrongtype(c)
 		return
@@ -225,7 +222,9 @@ cmd_hstrlen :: proc(c: ^Conn, argv: [][]u8) {
 cmd_hdel :: proc(c: ^Conn, argv: [][]u8) {
 	pst.dirty_explicit = true
 	key := argv[1]
-	e, h, wrong := hash_lookup(key, false)
+	w: Hash_Write
+	defer hash_write_close(&w)
+	e, h, wrong := hash_lookup_write(key, &w)
 	if wrong {
 		reply_wrongtype(c)
 		return
@@ -237,9 +236,9 @@ cmd_hdel :: proc(c: ^Conn, argv: [][]u8) {
 	n, empty := ht.hdel(h, argv[2:])
 	pst.dirty += i64(n)
 	if n > 0 {
-		hash_done(e, h, !empty)
+		hash_write_done(&w, key, e, !empty)
 		if empty {
-			search_hash_changed(e.db, key, nil, true)
+			search_hash_changed(w.db, key, nil, true)
 			db_remove(key)
 		}
 		signal_key(key)
@@ -251,18 +250,25 @@ cmd_hdel :: proc(c: ^Conn, argv: [][]u8) {
 	reply_int(c, i64(n))
 }
 
-hash_incr_prepare :: proc(c: ^Conn, key: []u8, field: []u8) -> (e: ^Entry, h: ht.Hash, ok: bool) {
+hash_write_prepare :: proc(c: ^Conn, key: []u8, field: []u8, w: ^Hash_Write, absent: bool) -> (e: ^Entry, h: ht.Hash, ok: bool) {
 	wrong: bool
-	e, h, wrong = hash_lookup_create(key)
+	e, h, wrong = hash_lookup_write(key, w)
 	if wrong {
 		reply_wrongtype(c)
 		return nil, nil, false
 	}
+	if e == nil {
+		return nil, hash_write_create(w), true
+	}
 	_, read := ht.get(h, field, hash_now())
+	if absent && .Live in read {
+		reply_int(c, 0)
+		return nil, nil, false
+	}
 	if .Reaped in read {
 		stat_expired_subkeys += 1
 		if .Emptied in read {
-			hash_reset(e, h)
+			hash_write_reset(w, e, key)
 		}
 		hash_notify_lazy(key, read)
 		if .Emptied in read {
@@ -279,16 +285,19 @@ cmd_hincrby :: proc(c: ^Conn, argv: [][]u8) {
 		return
 	}
 	key := argv[1]
-	e, h, ok := hash_incr_prepare(c, key, argv[2])
+	w: Hash_Write
+	defer hash_write_close(&w)
+	e, h, ok := hash_write_prepare(c, key, argv[2], &w, false)
 	if !ok {
 		return
 	}
 	result, incr_err := ht.incrby(h, argv[2], incr, hash_now())
 	if incr_err != .None {
+		hash_write_abandon(&w, e)
 		reply_hash_error(c, incr_err)
 		return
 	}
-	hash_done(e, h)
+	hash_write_done(&w, key, e)
 	signal_key(key)
 	notify(.Hash, "hincrby", key)
 	reply_int(c, result)
@@ -301,16 +310,19 @@ cmd_hincrbyfloat :: proc(c: ^Conn, argv: [][]u8) {
 		return
 	}
 	key := argv[1]
-	e, h, ok := hash_incr_prepare(c, key, argv[2])
+	w: Hash_Write
+	defer hash_write_close(&w)
+	e, h, ok := hash_write_prepare(c, key, argv[2], &w, false)
 	if !ok {
 		return
 	}
 	result, incr_err := ht.incrbyfloat(h, argv[2], incr, hash_ldbuf[:], hash_now())
 	if incr_err != .None {
+		hash_write_abandon(&w, e)
 		reply_hash_error(c, incr_err)
 		return
 	}
-	hash_done(e, h)
+	hash_write_done(&w, key, e)
 	signal_key(key)
 	notify(.Hash, "hincrbyfloat", key)
 	reply_bulk(c, result)
@@ -350,7 +362,8 @@ hrandfield_page :: proc(c: ^Conn, h: ht.Hash, size: int, with_values: bool) {
 
 @(private = "file")
 hrandfield_counted :: proc(c: ^Conn, key: []u8, count: i64, with_values: bool) {
-	e, h, wrong := hash_lookup(key, true)
+	view: Object_View
+	e, h, wrong := hash_lookup(key, true, &view)
 	switch {
 	case wrong:
 		reply_wrongtype(c)
@@ -403,7 +416,8 @@ cmd_hrandfield :: proc(c: ^Conn, argv: [][]u8) {
 		hrandfield_counted(c, key, args.count, args.with_values)
 		return
 	}
-	e, h, wrong := hash_lookup(key, true)
+	view: Object_View
+	e, h, wrong := hash_lookup(key, true, &view)
 	if wrong {
 		reply_wrongtype(c)
 		return
@@ -426,7 +440,8 @@ cmd_hscan :: proc(c: ^Conn, argv: [][]u8) {
 		reply_hash_error(c, .Invalid_Cursor)
 		return
 	}
-	_, h, wrong := hash_lookup(argv[1], true)
+	view: Object_View
+	_, h, wrong := hash_lookup(argv[1], true, &view)
 	if wrong {
 		reply_wrongtype(c)
 		return

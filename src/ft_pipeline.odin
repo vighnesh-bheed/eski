@@ -151,7 +151,8 @@ ft_load_value :: proc(row: ^FT_Row, col: FT_Column, now: u64, memo: ^FT_Fold_Mem
 	if col.source == "__key" {
 		return row.doc.key
 	}
-	h := search_row_hash(&row.doc)
+	view: Object_View
+	h := search_row_hash(&row.doc, &view)
 	if h == nil {
 		return nil
 	}
@@ -257,7 +258,8 @@ ft_pipeline_load :: proc(rows: []FT_Row, step: ^FT_Pipeline_Step, schema: map[st
 		if ahead {
 			ft_document_ahead(rows, at)
 		}
-		if h := search_row_hash(&row.doc) if step.all else nil; h != nil {
+		view: Object_View
+		if h := search_row_hash(&row.doc, &view) if step.all else nil; h != nil {
 			it := ht.iterator_live(h, now)
 			for ht.next(&it) {
 				name := ft_hash_value(ht.current_field(&it))

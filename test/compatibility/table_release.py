@@ -100,8 +100,8 @@ class TableRelease(unittest.TestCase):
             freed = self.released()
             if freed >= want:
                 return freed
-            commands = [('SET', 'k:%d' % i, value_of(i)) for i in range(ordinal, ordinal + 20000) if i % 101 and i % 13]
-            ordinal += 20000
+            commands = [('SET', 'k:%d' % i, value_of(i)) for i in range(ordinal, ordinal + 2000) if i % 101 and i % 13]
+            ordinal += 2000
             self.assertLess(ordinal, KEYS, 'the migration released too little')
             self.assertEqual(set(self.run_all(commands)), {'OK'})
 

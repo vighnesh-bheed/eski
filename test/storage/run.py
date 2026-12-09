@@ -72,7 +72,7 @@ def main():
             if result.returncode != 1 or result.stderr != "eski: invalid key table capacity\n":
                 raise SystemExit("invalid capacity %d: status=%d stdout=%r stderr=%r" % (capacity, result.returncode, result.stdout, result.stderr))
         print("PASS %s storage capacity guards: 5" % args.mode, flush=True)
-        for mode, name in (("uncommitted-set", "set"), ("uncommitted-zset", "sorted set")):
+        for mode, name in (("uncommitted-set", "set"), ("uncommitted-zset", "sorted set"), ("uncommitted-hash", "hash")):
             result = subprocess.run([str(binary), mode], capture_output=True, text=True, timeout=10, cwd=temporary)
             if args.mode == "debug":
                 if result.returncode != 1 or result.stderr != "eski: a %s changed without a commit\n" % name:

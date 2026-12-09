@@ -48,12 +48,12 @@ rdb_save :: proc "contextless" (w: ^rdb.Writer, h: Hash) {
 	}
 }
 
-rdb_fail :: proc(r: ^rdb.Reader, h: Hash, msg: string) -> Hash {
-	destroy(h)
+rdb_fail :: proc(r: ^rdb.Reader, h: Hash, msg: string) -> bool {
+	discard(h)
 	if len(msg) > 0 {
 		rdb.corrupt(r, msg)
 	}
-	return nil
+	return false
 }
 
 Row_Layout :: struct {
@@ -120,16 +120,16 @@ admit_row :: proc(r: ^rdb.Reader, h: Hash, field, value: []u8, deadline: u64, la
 	return true
 }
 
-load_rows :: proc(r: ^rdb.Reader, count: u64, layout: Row_Layout, deep: bool) -> Hash {
+load_rows :: proc(r: ^rdb.Reader, count: u64, layout: Row_Layout, deep: bool, h: Hash) -> bool {
 	if !rdb.ok(r) {
-		return nil
+		return false
 	}
 	if count == 0 {
 		r.status = .Empty_Key
-		return nil
+		return false
 	}
 	reserve := int(min(count, u64(RDB_HASH_INITIAL_RESERVE_MAX)))
-	h := create()
+	init(h)
 	if layout.stride == 3 {
 		convert_to_ex(h)
 	}
@@ -157,16 +157,16 @@ load_rows :: proc(r: ^rdb.Reader, count: u64, layout: Row_Layout, deep: bool) ->
 		}
 	}
 	if !rdb.ok(r) {
-		destroy(h)
-		return nil
+		discard(h)
+		return false
 	}
 	settle(h)
-	return h
+	return true
 }
 
-rdb_load_plain :: proc(r: ^rdb.Reader, deep: bool) -> Hash {
+rdb_load_plain :: proc(r: ^rdb.Reader, deep: bool, h: Hash) -> bool {
 	layout := Row_Layout{stride = 2, headroom = 32, kind = rdb.TYPE_HASH, pack_limit = u64(hash_max_listpack_entries)}
-	return load_rows(r, rdb.get_len(r), layout, deep)
+	return load_rows(r, rdb.get_len(r), layout, deep, h)
 }
 
 rdb_repack_loaded :: proc(h: Hash) -> bool {
@@ -179,17 +179,17 @@ rdb_repack_loaded :: proc(h: Hash) -> bool {
 	return true
 }
 
-rdb_load_blob :: proc(r: ^rdb.Reader, rdbtype: int, deep: bool) -> Hash {
+rdb_load_blob :: proc(r: ^rdb.Reader, rdbtype: int, deep: bool, h: Hash) -> bool {
 	ex := rdbtype == rdb.TYPE_HASH_LISTPACK_EX || rdbtype == rdb.TYPE_HASH_LISTPACK_EX_RC
 	if rdbtype == rdb.TYPE_HASH_LISTPACK_EX {
 		_, ok := rdb.get_ms(r)
 		if !ok {
-			return nil
+			return false
 		}
 	}
 	blob, ok := rdb.get_string(r, 0)
 	if !ok {
-		return nil
+		return false
 	}
 	width := 2
 	if ex {
@@ -201,19 +201,18 @@ rdb_load_blob :: proc(r: ^rdb.Reader, rdbtype: int, deep: bool) -> Hash {
 			msg = "Hash field-expiry listpack integrity check failed."
 		}
 		rdb.corrupt(r, msg)
-		return nil
+		return false
 	}
-	h := create()
-	lp.lp_free(h.lp)
+	h^ = {}
 	h.lp = rdb.lp_copy(blob)
 	if ex {
 		h.encoding = .Listpack_Ex
 		ensure_meta(h)
 	}
 	if length(h) == 0 {
-		destroy(h)
+		discard(h)
 		r.status = .Empty_Key
-		return nil
+		return false
 	}
 	if !rdb_repack_loaded(h) {
 		msg := "Hash listpack integrity check failed."
@@ -222,48 +221,47 @@ rdb_load_blob :: proc(r: ^rdb.Reader, rdbtype: int, deep: bool) -> Hash {
 		}
 		return rdb_fail(r, h, msg)
 	}
-	return h
+	return true
 }
 
-rdb_load_ziplist :: proc(r: ^rdb.Reader) -> Hash {
+rdb_load_ziplist :: proc(r: ^rdb.Reader, h: Hash) -> bool {
 	blob, ok := rdb.get_string(r, 0)
 	if !ok {
-		return nil
+		return false
 	}
 	packed, valid := rdb.ziplist_to_listpack(blob, true)
 	if !valid {
 		rdb.corrupt(r, "Hash ziplist integrity check failed.")
-		return nil
+		return false
 	}
 	if !rdb.lp_validate_dups(lp.lp_view(packed), true, 2) {
 		lp.lp_free(packed)
 		rdb.corrupt(r, "Hash ziplist integrity check failed.")
-		return nil
+		return false
 	}
-	h := create()
-	lp.lp_free(h.lp)
+	h^ = {}
 	h.lp = packed
 	if length(h) == 0 {
-		destroy(h)
+		discard(h)
 		r.status = .Empty_Key
-		return nil
+		return false
 	}
 	if !rdb_repack_loaded(h) {
 		return rdb_fail(r, h, "Hash ziplist integrity check failed.")
 	}
-	return h
+	return true
 }
 
-rdb_load_zipmap :: proc(r: ^rdb.Reader) -> Hash {
+rdb_load_zipmap :: proc(r: ^rdb.Reader, h: Hash) -> bool {
 	blob, ok := rdb.get_string(r, 0)
 	if !ok {
-		return nil
+		return false
 	}
 	if !rdb.zipmap_validate(blob) {
 		rdb.corrupt(r, "Hash zipmap integrity check failed.")
-		return nil
+		return false
 	}
-	h := create()
+	init(h)
 	it := rdb.Zipmap_Iter{zm = blob, p = 1}
 	f, v: []u8
 	for rdb.zipmap_next(&it, &f, &v) {
@@ -272,27 +270,38 @@ rdb_load_zipmap :: proc(r: ^rdb.Reader) -> Hash {
 		}
 	}
 	if length(h) == 0 {
-		destroy(h)
+		discard(h)
 		r.status = .Empty_Key
-		return nil
+		return false
 	}
-	return h
+	return true
+}
+
+rdb_load_into :: proc(r: ^rdb.Reader, rdbtype: int, deep: bool, h: Hash) -> bool {
+	h^ = {}
+	switch rdbtype {
+	case rdb.TYPE_HASH:
+		return rdb_load_plain(r, deep, h)
+	case rdb.TYPE_HASH_TABLE_EX, rdb.TYPE_HASH_TABLE_EX_RC:
+		return rdb_load_meta(r, rdbtype, deep, h)
+	case rdb.TYPE_HASH_LISTPACK, rdb.TYPE_HASH_LISTPACK_EX, rdb.TYPE_HASH_LISTPACK_EX_RC:
+		return rdb_load_blob(r, rdbtype, deep, h)
+	case rdb.TYPE_HASH_ZIPLIST:
+		return rdb_load_ziplist(r, h)
+	case rdb.TYPE_HASH_ZIPMAP:
+		return rdb_load_zipmap(r, h)
+	case:
+		rdb.corrupt(r, "Unsupported hash type")
+		return false
+	}
 }
 
 rdb_load :: proc(r: ^rdb.Reader, rdbtype: int, deep: bool) -> Hash {
-	switch rdbtype {
-	case rdb.TYPE_HASH:
-		return rdb_load_plain(r, deep)
-	case rdb.TYPE_HASH_TABLE_EX, rdb.TYPE_HASH_TABLE_EX_RC:
-		return rdb_load_meta(r, rdbtype, deep)
-	case rdb.TYPE_HASH_LISTPACK, rdb.TYPE_HASH_LISTPACK_EX, rdb.TYPE_HASH_LISTPACK_EX_RC:
-		return rdb_load_blob(r, rdbtype, deep)
-	case rdb.TYPE_HASH_ZIPLIST:
-		return rdb_load_ziplist(r)
-	case rdb.TYPE_HASH_ZIPMAP:
-		return rdb_load_zipmap(r)
-	case:
-		rdb.corrupt(r, "Unsupported hash type")
+	loaded: Hash_Object
+	if !rdb_load_into(r, rdbtype, deep, &loaded) {
 		return nil
 	}
+	h := object_new()
+	h^ = loaded
+	return h
 }

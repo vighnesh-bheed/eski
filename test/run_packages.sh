@@ -449,6 +449,8 @@ driver_items() {
 	script_item "direct-sets-workers" "test/compatibility/direct_sets.py" --server "$driver_binary" --keyspace-threads 2
 	script_item "direct-zsets-coordinator" "test/compatibility/direct_zsets.py" --server "$driver_binary" --keyspace-threads 0
 	script_item "direct-zsets-workers" "test/compatibility/direct_zsets.py" --server "$driver_binary" --keyspace-threads 2
+	script_item "direct-hashes-coordinator" "test/compatibility/direct_hashes.py" --server "$driver_binary" --keyspace-threads 0
+	script_item "direct-hashes-workers" "test/compatibility/direct_hashes.py" --server "$driver_binary" --keyspace-threads 2
 }
 
 items

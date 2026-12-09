@@ -61,6 +61,7 @@ Search_Row :: struct {
 	explanation: retrieve.Explanation,
 	document:  rawptr,
 	resolved:  bool,
+	packed:    bool,
 }
 
 Search_Sort_Kind :: enum {
@@ -423,8 +424,9 @@ search_view_payload :: proc(ctx: rawptr, data: ^fi.Index, id: u32, key: string) 
 
 search_document_payload :: proc(scope: ow.Scope, key, name: string, now: u64, on_json: bool = false) -> (string, bool) {
 	if name != "" {
+		held: Object_View
 		if on_json {
-			object := cast(^Json_Object)search_document_exact(scope, key, true)
+			object := cast(^Json_Object)search_document_exact(scope, key, true, &held)
 			if object != nil {
 				view: Json_Record_View = ---
 				if value := search_json_first(json_read_root(object, &view), name); value != nil {
@@ -433,7 +435,7 @@ search_document_payload :: proc(scope: ow.Scope, key, name: string, now: u64, on
 			}
 			return "", false
 		}
-		if h := search_hash_exact(scope, key); h != nil {
+		if h := search_hash_exact(scope, key, &held); h != nil {
 			return search_hash_payload(h, name, now)
 		}
 	}

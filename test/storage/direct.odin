@@ -2,6 +2,7 @@ package main
 
 import "core:fmt"
 import "core:sys/linux"
+import ht "hashtype"
 import st "settype"
 import zt "zsettype"
 
@@ -255,4 +256,129 @@ direct_zset_uncommitted :: proc() {
 	zt.add(z, 2, transmute([]u8)string("b"), {})
 	zset_write_close(&w)
 	fmt.println("an uncommitted sorted set guard closed unchecked")
+}
+
+direct_hash_key :: proc(buf: []u8, i: int) -> string {
+	return fmt.bprintf(buf, "direct-hash-%d", i)
+}
+
+direct_hash_fill :: proc() {
+	for i in 0 ..< 200 {
+		buf: [32]u8
+		key := direct_hash_key(buf[:], i)
+		if i % 2 == 0 {
+			storage_command(cmd_hset, "HSET", key, "a", "1", "b", "2", "c", "3")
+		} else {
+			storage_command(cmd_hincrby, "HINCRBY", key, "n", "7")
+			storage_command(cmd_hsetnx, "HSETNX", key, "s", "text")
+		}
+	}
+}
+
+direct_hash_exact :: proc(key: string) -> bool {
+	e := db_find(transmute([]u8)key)
+	if e == nil || entry_type(e) != .Hash {
+		return false
+	}
+	view: Object_View
+	h := hash_of(e, &view)
+	if entry_is_direct(e) {
+		return e.kp.small.tag.val_form == FORM_PACKED && h.encoding == .Listpack && entry_object(e, .Hash) == nil && direct_value_bytes(rawptr(h.lp)) == ht.storage_memory(h)
+	}
+	return h.acct == ht.memory_usage(h) && (h.table == nil || h.table.resize == nil || h.table.resize.reg == db_cur.hreg)
+}
+
+direct_hash_census :: proc(label: string) -> (charged: int) {
+	for i in 0 ..< 200 {
+		buf: [32]u8
+		key := direct_hash_key(buf[:], i)
+		e := db_find(transmute([]u8)key)
+		check(e != nil && entry_is_direct(e) && direct_hash_exact(key), label)
+		charged += direct_value_bytes(rawptr(e.vp.ref.addr))
+	}
+	check(db_cur.heap_bytes == charged && db_cur.heap_objs == 200, label)
+	return
+}
+
+direct_hash_length :: proc(key: string) -> int {
+	view: Object_View
+	e := db_find(transmute([]u8)key)
+	return 0 if e == nil else ht.length(hash_of(e, &view))
+}
+
+direct_hashes :: proc() {
+	direct_hash_fill()
+	direct_hash_census("direct hashes charge exactly their buffers")
+	audit()
+	cfg.dbfilename = "direct-hashes.rdb"
+	parent := linux.getpid()
+	pid, err := linux.fork()
+	check(err == .NONE, "fork with direct hashes")
+	if pid == 0 {
+		persist_child_setup(parent)
+		check(persist_rdb_save(), "child persists direct hashes")
+		linux.exit_group(0)
+	}
+	storage_command(cmd_hset, "HSET", "direct-hash-0", "d", "4")
+	storage_command(cmd_hdel, "HDEL", "direct-hash-2", "a")
+	storage_command(cmd_hincrbyfloat, "HINCRBYFLOAT", "direct-hash-1", "n", "0.5")
+	check(db_cur.heap_bytes == direct_hash_census("parent hash writes after the fork stay exact"), "parent hash writes after the fork stay exact")
+	deadline := now_ns() + 5_000_000_000
+	status: u32
+	done := false
+	for now_ns() < deadline {
+		got, waiterr := linux.waitpid(pid, &status, {.WNOHANG}, nil)
+		uncounted_check(waiterr == .NONE, "poll direct hash child")
+		if got == pid {
+			done = true
+			break
+		}
+		ts := linux.Time_Spec{time_nsec = 100_000}
+		linux.nanosleep(&ts, nil)
+	}
+	if !done {
+		linux.kill(pid, .SIGKILL)
+		linux.waitpid(pid, &status, {}, nil)
+	}
+	check(done && status == 0, "direct hash child completes")
+	audit()
+	payload := db_cur.heap_bytes
+	db_flush_in(db_cur, false)
+	check(storage_dead_payload == payload, "a flush hands every direct hash buffer to the dead queue")
+	settle()
+	audit()
+	check(persist_rdb_load(false, false) == .Ok, "reload the direct hash snapshot")
+	direct_hash_census("loaded hashes are direct with exact charges")
+	check(direct_hash_length("direct-hash-0") == 3 && direct_hash_length("direct-hash-2") == 3 && direct_hash_length("direct-hash-1") == 2, "the snapshot holds the pre-fork hashes")
+	audit()
+	storage_clear()
+	direct_hash_deadlines()
+}
+
+direct_hash_deadlines :: proc() {
+	storage_command(cmd_hset, "HSET", "volatile", "a", "1", "b", "2")
+	check(direct_hash_exact("volatile") && entry_is_direct(db_find(transmute([]u8)string("volatile"))), "a small hash starts direct")
+	storage_command(cmd_hpexpire, "HPEXPIRE", "volatile", "100000", "FIELDS", "1", "a")
+	h := ht.Hash(entry_object(db_find(transmute([]u8)string("volatile")), .Hash))
+	check(h != nil && ht.is_registered(h) && h.hfe.reg == db_cur.hreg && ht.key_ref(h) != nil && direct_hash_exact("volatile"), "a field deadline commits a heap object before the registry sees it")
+	storage_command(cmd_hpersist, "HPERSIST", "volatile", "FIELDS", "1", "a")
+	check(entry_object(db_find(transmute([]u8)string("volatile")), .Hash) == rawptr(h) && direct_hash_exact("volatile"), "a hash whose last deadline goes away stays an object")
+	storage_command(cmd_hset, "HSET", "small", "f", "v")
+	storage_command(cmd_copy, "COPY", "small", "copied")
+	check(direct_hash_exact("copied") && entry_is_direct(db_find(transmute([]u8)string("copied"))), "COPY duplicates a direct hash buffer")
+	long := "0123456789012345678901234567890123456789012345678901234567890123456789"
+	storage_command(cmd_hset, "HSET", "copied", "g", long)
+	check(direct_hash_exact("copied") && !entry_is_direct(db_find(transmute([]u8)string("copied"))) && direct_hash_length("copied") == 2, "a long value commits a new heap object")
+	storage_command(cmd_hdel, "HDEL", "small", "f")
+	check(db_find(transmute([]u8)string("small")) == nil, "an emptied direct hash is removed after its commit")
+	storage_clear()
+}
+
+direct_hash_uncommitted :: proc() {
+	storage_command(cmd_hset, "HSET", "guard", "a", "1")
+	w: Hash_Write
+	h := hash_write_open(&w, db_find(transmute([]u8)string("guard")))
+	ht.set(h, transmute([]u8)string("b"), transmute([]u8)string("2"))
+	hash_write_close(&w)
+	fmt.println("an uncommitted hash guard closed unchecked")
 }

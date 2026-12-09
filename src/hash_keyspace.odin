@@ -125,7 +125,8 @@ object_move :: proc "contextless" (type: Obj_Type, obj: rawptr, from: ^Db, to: ^
 hash_sort_buf: [lp.DECIMAL_BUFFER_BYTES]u8
 
 hash_sort_field :: proc(key: []u8, e: ^Entry, field: []u8) -> (val: []u8, ok: bool) {
-	h := ht.Hash(entry_object(e, .Hash))
+	view: Object_View
+	h := hash_of(e, &view)
 	if h == nil {
 		return nil, false
 	}
@@ -144,9 +145,13 @@ hash_sort_field :: proc(key: []u8, e: ^Entry, field: []u8) -> (val: []u8, ok: bo
 }
 
 hash_copy_dup :: proc(src: ^Entry) -> (obj: rawptr, min_expire: u64, ok: bool) {
-	h := ht.Hash(entry_object(src, .Hash))
+	view: Object_View
+	h := hash_of(src, &view)
 	if h == nil {
 		return nil, ht.DEADLINE_UNSET, false
+	}
+	if entry_is_direct(src) {
+		return lp.lp_dup(h.lp), HASH_COPY_PACKED, true
 	}
 	d, at := ht.duplicate(h)
 	d.acct = ht.memory_usage(d)
@@ -154,7 +159,20 @@ hash_copy_dup :: proc(src: ^Entry) -> (obj: rawptr, min_expire: u64, ok: bool) {
 }
 
 hash_copy_attach :: proc(dst: ^Entry, key: []u8, obj: rawptr, min_expire: u64) {
+	if min_expire == HASH_COPY_PACKED {
+		entry_direct_attach(dst, obj, FORM_PACKED, .Hash, direct_value_bytes(obj))
+		view := ht.Hash_Object{lp = ([^]u8)(obj)}
+		search_hash_changed(dst.db, key, &view)
+		return
+	}
 	h := ht.Hash(obj)
+	if min_expire == ht.DEADLINE_UNSET && hash_direct_eligible(h) {
+		v := h^
+		ht.object_free(h)
+		entry_direct_attach(dst, rawptr(v.lp), FORM_PACKED, .Hash, ht.storage_memory(&v))
+		search_hash_changed(dst.db, key, &v)
+		return
+	}
 	entry_object_attach(dst, h, .Hash, h.acct)
 	ht.maintenance_bind(h, dst.db.hreg)
 	if min_expire != ht.DEADLINE_UNSET {
@@ -162,6 +180,15 @@ hash_copy_attach :: proc(dst: ^Entry, key: []u8, obj: rawptr, min_expire: u64) {
 		ht.registry_add(dst.db.hreg, h, min_expire)
 	}
 	search_hash_changed(dst.db, key, h)
+}
+
+hash_loaded_value :: proc "contextless" (h: ht.Hash) -> (obj: rawptr, form: u8) {
+	if hash_direct_eligible(h) {
+		return rawptr(h.lp), FORM_PACKED
+	}
+	o := ht.object_new()
+	o^ = h^
+	return o, 0
 }
 
 c_atoi :: proc "contextless" (s: []u8) -> i64 {
@@ -214,38 +241,200 @@ hash_done :: #force_inline proc "contextless" (e: ^Entry, h: ht.Hash, index_chan
 	}
 }
 
-@(private)
-hash_reset :: proc(e: ^Entry, h: ht.Hash) {
-	hash_key_ref_free(h)
-	ht.reset(h)
-	entry_set_expire(e, 0)
-	hash_done(e, h)
+HASH_COPY_PACKED :: ht.DEADLINE_UNSET - 1
+
+Hash_Write :: struct {
+	obj:    ht.Hash_Object,
+	h:      ht.Hash,
+	db:     ^Db,
+	kp:     ^Key_Handle,
+	vp:     ^Val_Handle,
+	seen:   u64,
+	direct: bool,
+	done:   bool,
+	open:   bool,
+}
+
+hash_direct_eligible :: #force_inline proc "contextless" (h: ht.Hash) -> bool {
+	return !labels_on && h.encoding == .Listpack && h.hfe == nil
+}
+
+hash_of :: #force_inline proc "contextless" (e: ^Entry, view: ^Object_View) -> ht.Hash {
+	return ht.Hash(entry_object_read(e, .Hash, view))
+}
+
+hash_write_open :: proc "contextless" (w: ^Hash_Write, e: ^Entry) -> ht.Hash {
+	w.db, w.kp, w.vp = e.db, e.kp, e.vp
+	w.done = false
+	if e.kp.small.tag.val_form == FORM_OBJECT {
+		w.h = ht.Hash(rawptr(e.vp.ref.addr))
+		w.direct = false
+	} else {
+		w.obj = {lp = ([^]u8)(rawptr(e.vp.ref.addr)), encoding = .Listpack}
+		w.obj.acct = ht.storage_memory(&w.obj)
+		w.h = &w.obj
+		w.direct = true
+	}
+	hash_write_mark(w)
+	return w.h
+}
+
+hash_write_create :: proc "contextless" (w: ^Hash_Write) -> ht.Hash {
+	ht.init(&w.obj)
+	w.h = &w.obj
+	w.db, w.kp, w.vp = nil, nil, nil
+	w.direct = true
+	w.done = false
+	hash_write_mark(w)
+	return w.h
+}
+
+@(private = "file")
+hash_write_mark :: #force_inline proc "contextless" (w: ^Hash_Write) {
+	when ODIN_DEBUG {
+		w.open = true
+		w.seen = hash_write_digest(w.h)
+	}
+}
+
+hash_write_digest :: proc "contextless" (h: ht.Hash) -> u64 {
+	d := u64(uintptr(rawptr(h.lp))) ~ u64(uintptr(h.table)) << 1 ~ u64(uintptr(h.hfe)) << 2 ~ u64(h.encoding) << 59
+	if h.encoding != .Hashtable {
+		return d ~ hash_bytes(ht.listpack_bytes(h))
+	}
+	if h.table == nil {
+		return d ~ hash_bytes(h.lp[:int(ht.compact_of(h).used)])
+	}
+	t := h.table
+	return d ~ u64(t.count) * 0x9E3779B97F4A7C15 ~ u64(t.blob_bytes) << 13 ~ u64(t.blob_content) << 29 ~ u64(t.vol_len) << 41 ~ u64(t.cap) << 7
+}
+
+hash_write_intact :: proc "contextless" (w: ^Hash_Write) -> bool {
+	return !w.open || w.done || hash_write_digest(w.h) == w.seen
+}
+
+hash_write_close :: #force_inline proc "contextless" (w: ^Hash_Write) {
+	when ODIN_DEBUG {
+		if !hash_write_intact(w) {
+			store_fatal("a hash changed without a commit")
+		}
+	}
+}
+
+hash_write_commit :: proc "contextless" (w: ^Hash_Write) {
+	if w.done {
+		return
+	}
+	w.done = true
+	when ODIN_DEBUG {
+		if w.kp == nil || (w.direct && labels_on) {
+			store_fatal("invalid hash commit")
+		}
+	}
+	h := w.h
+	if !w.direct {
+		hash_sync(w.db, h)
+		if hash_direct_eligible(h) {
+			slot_value_rewrite(w.db, w.kp, w.vp, rawptr(h.lp), FORM_PACKED, ht.storage_memory(h) - h.acct)
+			w.obj = h^
+			ht.object_free(h)
+			w.h = &w.obj
+		}
+		return
+	}
+	if hash_direct_eligible(h) {
+		n := ht.storage_memory(h)
+		slot_value_rewrite(w.db, w.kp, w.vp, rawptr(h.lp), FORM_PACKED, n - h.acct)
+		h.acct = n
+		return
+	}
+	o := ht.object_new()
+	o^ = h^
+	n := ht.memory_usage(o)
+	slot_value_rewrite(w.db, w.kp, w.vp, o, FORM_OBJECT, n - h.acct)
+	o.acct = n
+	ht.maintenance_bind(o, w.db.hreg)
+	w.h = o
+}
+
+hash_write_commit_new :: proc "contextless" (w: ^Hash_Write, e: ^Entry) {
+	w.done = true
+	w.db = e.db
+	if hash_direct_eligible(w.h) {
+		entry_direct_attach(e, rawptr(w.h.lp), FORM_PACKED, .Hash, ht.storage_memory(w.h))
+		return
+	}
+	o := ht.object_new()
+	o^ = w.h^
+	o.acct = ht.memory_usage(o)
+	entry_object_attach(e, o, .Hash, o.acct)
+	ht.maintenance_bind(o, e.db.hreg)
+	w.h = o
+}
+
+hash_write_promote :: proc "contextless" (w: ^Hash_Write) -> ht.Hash {
+	if !w.direct {
+		return w.h
+	}
+	o := ht.object_new()
+	o^ = w.obj
+	n := ht.memory_usage(o)
+	slot_value_rewrite(w.db, w.kp, w.vp, o, FORM_OBJECT, n - w.obj.acct)
+	o.acct = n
+	w.h = o
+	w.direct = false
+	hash_write_mark(w)
+	return o
+}
+
+hash_write_done :: proc(w: ^Hash_Write, key: []u8, e: ^Entry, index_change := true) {
+	if e == nil {
+		created, _ := db_upsert(key)
+		hash_write_commit_new(w, created)
+	} else {
+		hash_write_commit(w)
+	}
+	if index_change {
+		search_hash_changed(w.db, key, w.h)
+	}
+}
+
+hash_write_abandon :: proc(w: ^Hash_Write, e: ^Entry) {
+	if e == nil {
+		ht.discard(w.h)
+		w.done = true
+		return
+	}
+	hash_write_commit(w)
 }
 
 @(private)
-hash_lookup :: #force_inline proc(key: []u8, read: bool) -> (e: ^Entry, h: ht.Hash, wrong: bool) {
+hash_write_reset :: proc(w: ^Hash_Write, e: ^Entry, key: []u8) {
+	hash_key_ref_free(w.h)
+	ht.reset(w.h)
+	entry_set_expire(e, 0)
+	search_hash_changed(w.db, key, nil)
+}
+
+hash_lookup :: proc(key: []u8, read: bool, view: ^Object_View) -> (e: ^Entry, h: ht.Hash, wrong: bool) {
 	e = db_find_read(key) if read else db_find(key)
 	if e == nil {
 		return
 	}
-	h = ht.Hash(entry_object(e, .Hash))
+	h = hash_of(e, view)
 	wrong = h == nil
 	return
 }
 
-@(private)
-hash_lookup_create :: proc(key: []u8) -> (e: ^Entry, h: ht.Hash, wrong: bool) {
+hash_lookup_write :: proc(key: []u8, w: ^Hash_Write) -> (e: ^Entry, h: ht.Hash, wrong: bool) {
 	e = db_find(key)
-	if e != nil {
-		h = ht.Hash(entry_object(e, .Hash))
-		wrong = h == nil
+	if e == nil {
 		return
 	}
-	h = ht.create()
-	h.acct = ht.memory_usage(h)
-	e, _ = db_upsert(key)
-	entry_object_attach(e, h, .Hash, h.acct)
-	return
+	if entry_type(e) != .Hash {
+		return e, nil, true
+	}
+	return e, hash_write_open(w, e), false
 }
 
 @(private)

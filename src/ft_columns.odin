@@ -2,7 +2,6 @@ package main
 
 import "base:intrinsics"
 import fi "ftindex"
-import ht "hashtype"
 import "numindex"
 
 FT_NUMBER_COLUMN_SHARE :: 32
@@ -215,10 +214,10 @@ ft_document_ahead :: #force_inline proc(rows: []FT_Row, at: int) {
 		}
 	}
 	if mid := at + 2 * FT_READ_AHEAD; mid < len(rows) {
-		intrinsics.prefetch_read_data(search_row_document(&rows[mid].doc, false), 3)
+		intrinsics.prefetch_read_data(search_row_resolve(&rows[mid].doc, false), 3)
 	}
 	if near := at + FT_READ_AHEAD; near < len(rows) {
-		ht.prefetch_fields(ht.Hash(rows[near].doc.document))
+		search_row_prefetch(&rows[near].doc)
 	}
 }
 
@@ -232,9 +231,9 @@ search_document_ahead :: #force_inline proc(rows: []Search_Row, at: int) {
 		}
 	}
 	if mid := at + 2 * FT_READ_AHEAD; mid < len(rows) {
-		intrinsics.prefetch_read_data(search_row_document(&rows[mid], false), 3)
+		intrinsics.prefetch_read_data(search_row_resolve(&rows[mid], false), 3)
 	}
 	if near := at + FT_READ_AHEAD; near < len(rows) {
-		ht.prefetch_fields(ht.Hash(rows[near].document))
+		search_row_prefetch(&rows[near])
 	}
 }

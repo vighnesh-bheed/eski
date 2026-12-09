@@ -302,7 +302,7 @@ debug_listpack :: proc(c: ^Conn, key: []u8) {
 	view: Object_View
 	if l := lt.List(entry_object(e, .List)); l != nil {
 		p = l.lp
-	} else if h := ht.Hash(entry_object(e, .Hash)); h != nil {
+	} else if h := ht.Hash(entry_object_read(e, .Hash, &view)); h != nil {
 		p = h.lp
 	} else if s := st.Set(entry_object_read(e, .Set, &view)); s != nil {
 		p = s.data

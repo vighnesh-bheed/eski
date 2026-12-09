@@ -47,21 +47,41 @@ search_text_number :: proc(bytes: []u8) -> (f64, bool) {
 	return fi.number_parse(string(bytes))
 }
 
-search_row_document :: proc(row: ^Search_Row, on_json: bool) -> rawptr {
+search_row_document :: proc(row: ^Search_Row, on_json: bool, view: ^Object_View) -> rawptr {
 	if !row.resolved || search_order_whole() {
-		row.document = search_document_exact(row.scope, row.key, on_json)
+		row.document = search_document_exact(row.scope, row.key, on_json, view)
+		row.packed = row.document != nil && row.document == rawptr(&view.hash)
+		if row.packed {
+			row.document = rawptr(view.hash.lp)
+		}
 		row.resolved = true
 		search_work_note(.Documents)
+	}
+	if row.packed {
+		view.hash = {lp = ([^]u8)(row.document)}
+		return &view.hash
 	}
 	return row.document
 }
 
-search_row_hash :: proc(row: ^Search_Row) -> ht.Hash {
-	return ht.Hash(search_row_document(row, false))
+search_row_resolve :: proc(row: ^Search_Row, on_json: bool) -> rawptr {
+	view: Object_View
+	search_row_document(row, on_json, &view)
+	return row.document
+}
+
+search_row_prefetch :: #force_inline proc(row: ^Search_Row) {
+	view := ht.Hash_Object{lp = ([^]u8)(row.document)}
+	ht.prefetch_fields(&view if row.packed else ht.Hash(row.document))
+}
+
+search_row_hash :: proc(row: ^Search_Row, view: ^Object_View) -> ht.Hash {
+	return ht.Hash(search_row_document(row, false, view))
 }
 
 search_row_json :: proc(row: ^Search_Row) -> ^Json_Object {
-	return cast(^Json_Object)search_row_document(row, true)
+	view: Object_View
+	return cast(^Json_Object)search_row_document(row, true, &view)
 }
 
 Search_Json_Source :: struct {
@@ -287,7 +307,8 @@ search_row_payload :: proc(row: ^Search_Row, name: string, now: u64, on_json: bo
 		}
 		return "", false
 	}
-	if h := search_row_hash(row); h != nil {
+	view: Object_View
+	if h := search_row_hash(row, &view); h != nil {
 		return search_hash_payload(h, name, now)
 	}
 	return "", false

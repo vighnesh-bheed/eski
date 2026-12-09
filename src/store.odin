@@ -386,6 +386,9 @@ val_release :: proc "contextless" (db: ^Db, kp: ^Key_Handle, vp: ^Val_Handle) {
 		db.heap_bytes -= held if labels_on else n
 		db_used_memory -= n
 	case FORM_PACKED, FORM_INTSET:
+		if vp.slab.info.type == .Hash && search_active_in(db) {
+			search_document_changed(db, key_bytes(kp, &db.slab), nil, false)
+		}
 		n := direct_value_release(rawptr(vp.ref.addr))
 		db.heap_objs -= 1
 		db.heap_bytes -= n
@@ -1050,6 +1053,7 @@ entry_object :: #force_inline proc "contextless" (e: ^Entry, type: Obj_Type) -> 
 Object_View :: struct #raw_union {
 	set:  st.Set_Object,
 	zset: zt.Zset_Object,
+	hash: ht.Hash_Object,
 }
 
 #assert(size_of(Object_View) == 40)
@@ -1073,8 +1077,18 @@ handle_view :: proc "contextless" (form: u8, vh: Val_Handle, view: ^Object_View)
 	case .Zset:
 		view.zset = {lp = ([^]u8)(rawptr(vh.ref.addr)), encoding = .Listpack}
 		return &view.zset
+	case .Hash:
+		view.hash = {lp = ([^]u8)(rawptr(vh.ref.addr)), encoding = .Listpack}
+		return &view.hash
 	}
 	return nil
+}
+
+value_object_read :: #force_inline proc "contextless" (form: u8, vh: Val_Handle, view: ^Object_View) -> rawptr {
+	if form > FORM_OBJECT {
+		return handle_view(form, vh, view)
+	}
+	return rawptr(vh.ref.addr)
 }
 
 entry_is_direct :: #force_inline proc "contextless" (e: ^Entry) -> bool {
@@ -1887,7 +1901,8 @@ db_rename :: proc(src: []u8, dst: []u8) -> bool #no_bounds_check {
 	e.mp.stamp = stamp
 	entry_set_expire(e, due)
 	if type := value_type(vform, vh); type == .Hash || type == .Json {
-		search_document_renamed(db, src, dst, rawptr(vh.ref.addr), type == .Json)
+		view: Object_View
+		search_document_renamed(db, src, dst, value_object_read(vform, vh, &view), type == .Json)
 	}
 	return true
 }
@@ -1968,8 +1983,9 @@ db_move :: proc(src: ^Db, dst: ^Db, key: []u8) -> bool #no_bounds_check {
 	entry_set_expire(e, due)
 	if type := value_type(form, vh); type == .Hash || type == .Json {
 		on_json := type == .Json
+		view: Object_View
 		search_document_changed(src, key, nil, on_json)
-		search_document_changed(dst, key, rawptr(vh.ref.addr), on_json)
+		search_document_changed(dst, key, value_object_read(form, vh, &view), on_json)
 	}
 	if labels_on {
 		label_note_erased(src, key)
