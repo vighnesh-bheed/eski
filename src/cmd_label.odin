@@ -333,7 +333,7 @@ label_token_field :: proc(line: []u8, key: string) -> ([]u8, bool) {
 
 @(private = "file")
 label_token_check :: proc(c: ^Conn, token: []u8) -> (entry: Label_Token_Entry, ok: bool) {
-	if c.user == nil || len(c.user.labels.keys) == 0 || len(label_token_audience) == 0 || len(token) > LABEL_TOKEN_MAX {
+	if c.user == nil || len(acl_label_rules_of(c.user).keys) == 0 || len(label_token_audience) == 0 || len(token) > LABEL_TOKEN_MAX {
 		return {}, false
 	}
 	dot := -1
@@ -355,7 +355,7 @@ label_token_check :: proc(c: ^Conn, token: []u8) -> (entry: Label_Token_Entry, o
 		return {}, false
 	}
 	verified := false
-	for &key in c.user.labels.keys {
+	for &key in acl_label_rules_of(c.user).keys {
 		pub: ed25519.Public_Key
 		if !ed25519.public_key_set_bytes(&pub, key[:]) {
 			continue
@@ -505,7 +505,7 @@ label_token_verify :: proc(c: ^Conn, token: []u8) -> (l: lb.Label, ctx: ^Label_C
 }
 
 label_as_parse :: proc(c: ^Conn, args: [][]u8, out: ^lb.Label, ctx: ^^Label_Context, probe := false) -> (used: int, msg: string) {
-	rules := &c.user.labels if c.user != nil else nil
+	rules := access_rules(c)
 	i := 2
 	if i >= len(args) {
 		return 0, "ERR wrong number of arguments for 'label|as' command"
@@ -607,7 +607,7 @@ label_as_inner :: proc(c: ^Conn, args: [][]u8) -> ([][]u8, bool) {
 label_as_owner_only :: proc(c: ^Conn, args: [][]u8, at: int, out: ^lb.Label, ctx: ^^Label_Context, probe := false) -> (used: int, msg: string) {
 	i := at
 	if i + 2 < len(args) && eq_nocase(args[i], "context") && label_handle_shaped(args[i + 1]) {
-		if c.user != nil && c.user.labels.require_token {
+		if c.user != nil && acl_label_rules_of(c.user).require_token {
 			return 0, ERR_LABEL_TOKEN_ONLY
 		}
 		if probe {
@@ -645,7 +645,7 @@ label_reply_text :: proc(c: ^Conn, l: lb.Label, marking_only: bool) {
 @(private = "file")
 label_whoami :: proc(c: ^Conn) {
 	ceiling := access_ceiling(c.user)
-	rules := &c.user.labels if c.user != nil else nil
+	rules := access_rules(c)
 	reply_map(c, 15 if owners_on else 10)
 	reply_bulk_str(c, "login")
 	if c.user != nil {
@@ -700,7 +700,7 @@ label_whoami :: proc(c: ^Conn) {
 
 @(private = "file")
 label_session :: proc(c: ^Conn, argv: [][]u8) {
-	rules := &c.user.labels if c.user != nil else nil
+	rules := access_rules(c)
 	if rules != nil && (rules.per_command || rules.require_token) {
 		reply_error(c, ERR_LABEL_SESSION_DENIED)
 		return
@@ -858,13 +858,13 @@ context_create :: proc(c: ^Conn, argv: [][]u8) {
 	owner := access.owner
 	switch owner_pick {
 	case .Shared:
-		if !access_may_act(&c.user.labels, ow.SHARED) {
+		if !access_may_act(acl_label_rules_of(c.user), ow.SHARED) {
 			reply_error(c, ERR_OWNER_INVALID)
 			return
 		}
 		owner = ow.SHARED
 	case .Text:
-		if !ow.text_valid(owner_text) || !access_may_act_text(&c.user.labels, owner_text) {
+		if !ow.text_valid(owner_text) || !access_may_act_text(acl_label_rules_of(c.user), owner_text) {
 			reply_error(c, ERR_OWNER_INVALID)
 			return
 		}
@@ -988,7 +988,7 @@ acl_label_text :: proc(rule: []u8) -> []u8 {
 }
 
 @(private = "file")
-acl_owner_rule :: proc(r: ^Acl_Label_Rules, rule: []u8) -> (e: Acl_Rule_Error, handled: bool) {
+acl_owner_rule :: proc(slot: ^^Acl_Label_Rules, rule: []u8) -> (e: Acl_Rule_Error, handled: bool) {
 	any_rule := len(rule) >= 7 && eq_nocase(rule[:7], "owners:")
 	fixed_rule := !any_rule && len(rule) >= 6 && eq_nocase(rule[:6], "owner:")
 	flag_rule := eq_nocase(rule, "owner-shared") || eq_nocase(rule, "owner-operator")
@@ -1001,6 +1001,8 @@ acl_owner_rule :: proc(r: ^Acl_Label_Rules, rule: []u8) -> (e: Acl_Rule_Error, h
 	if !owners_on {
 		return .Owners_Off, true
 	}
+	r := acl_label_rules_open(slot)
+	defer acl_label_rules_settle(slot)
 	switch {
 	case any_rule:
 		if string(rule[7:]) != "*" {
@@ -1023,8 +1025,8 @@ acl_owner_rule :: proc(r: ^Acl_Label_Rules, rule: []u8) -> (e: Acl_Rule_Error, h
 	return .None, true
 }
 
-acl_label_rule :: proc(r: ^Acl_Label_Rules, rule: []u8) -> (e: Acl_Rule_Error, handled: bool) {
-	if owner_e, owner_handled := acl_owner_rule(r, rule); owner_handled {
+acl_label_rule :: proc(slot: ^^Acl_Label_Rules, rule: []u8) -> (e: Acl_Rule_Error, handled: bool) {
+	if owner_e, owner_handled := acl_owner_rule(slot, rule); owner_handled {
 		return owner_e, true
 	}
 	words := [?]string{"label-per-command", "label-per-session", "require-token", "token-optional", "reset-token-keys"}
@@ -1046,6 +1048,8 @@ acl_label_rule :: proc(r: ^Acl_Label_Rules, rule: []u8) -> (e: Acl_Rule_Error, h
 	if !labels_on {
 		return .Labels_Off, true
 	}
+	r := acl_label_rules_open(slot)
+	defer acl_label_rules_settle(slot)
 	switch {
 	case eq_nocase(rule, "label-per-command"):
 		r.per_command = true
@@ -1114,23 +1118,48 @@ acl_label_rule :: proc(r: ^Acl_Label_Rules, rule: []u8) -> (e: Acl_Rule_Error, h
 	return .None, true
 }
 
-acl_label_rules_reset :: proc(r: ^Acl_Label_Rules) {
+@(rodata)
+acl_label_rules_none: Acl_Label_Rules
+
+acl_label_rules_of :: #force_inline proc "contextless" (u: ^Acl_User) -> ^Acl_Label_Rules {
+	return u.labels if u.labels != nil else &acl_label_rules_none
+}
+
+acl_label_rules_open :: proc(slot: ^^Acl_Label_Rules) -> ^Acl_Label_Rules {
+	if slot^ == nil {
+		slot^ = new(Acl_Label_Rules)
+	}
+	return slot^
+}
+
+@(private = "file")
+acl_label_rules_settle :: proc(slot: ^^Acl_Label_Rules) {
+	r := slot^
+	if r == nil || r.clearance_set || r.clearance_top || r.trust_set || r.trust_top || r.per_command || r.require_token || len(r.keys) > 0 || r.owners != .None || r.owner_shared || r.owner_operator {
+		return
+	}
+	acl_label_rules_free(slot)
+}
+
+acl_label_rules_copy :: proc(dst: ^^Acl_Label_Rules, src: ^Acl_Label_Rules) {
+	if src == nil {
+		acl_label_rules_free(dst)
+		return
+	}
+	r := acl_label_rules_open(dst)
 	keys := r.keys
 	clear(&keys)
-	r^ = Acl_Label_Rules{keys = keys}
-}
-
-acl_label_rules_copy :: proc(dst, src: ^Acl_Label_Rules) {
-	keys := dst.keys
-	clear(&keys)
 	append(&keys, ..src.keys[:])
-	dst^ = src^
-	dst.keys = keys
+	r^ = src^
+	r.keys = keys
 }
 
-acl_label_rules_free :: proc(r: ^Acl_Label_Rules) {
-	delete(r.keys)
-	r.keys = nil
+acl_label_rules_free :: proc(slot: ^^Acl_Label_Rules) {
+	if r := slot^; r != nil {
+		delete(r.keys)
+		free(r)
+		slot^ = nil
+	}
 }
 
 @(private = "file")

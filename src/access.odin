@@ -99,6 +99,8 @@ Acl_Label_Rules :: struct {
 	owner_id:       [ow.TEXT_MAX]u8,
 }
 
+#assert(size_of(Acl_Label_Rules) == 224)
+
 Owner_Pick :: enum u8 {
 	None,
 	Text,
@@ -359,7 +361,7 @@ access_holds_push :: proc(c: ^Conn) -> bool {
 }
 
 access_rules :: #force_inline proc(c: ^Conn) -> ^Acl_Label_Rules {
-	return &c.user.labels if c.user != nil else nil
+	return acl_label_rules_of(c.user) if c.user != nil else nil
 }
 
 access_fixed_id :: #force_inline proc(r: ^Acl_Label_Rules) -> []u8 {
@@ -515,7 +517,7 @@ access_ceiling :: proc(u: ^Acl_User) -> lb.Label {
 		top.trust = u8(lb.config_trust_count(&label_scheme) - 1)
 		return top
 	}
-	r := &u.labels
+	r := acl_label_rules_of(u)
 	l: lb.Label
 	if r.clearance_top {
 		l = access_scheme_top()
@@ -532,12 +534,13 @@ access_ceiling :: proc(u: ^Acl_User) -> lb.Label {
 }
 
 access_session_of :: #force_inline proc "contextless" (u: ^Acl_User) -> (l: lb.Label) {
-	if u == nil || u.labels.clearance_top {
+	r := acl_label_rules_of(u) if u != nil else nil
+	if r == nil || r.clearance_top {
 		l.compartments = access_top_label.compartments
 		l.level = access_top_label.level
-	} else if u.labels.clearance_set {
-		l.compartments = u.labels.clearance.compartments
-		l.level = u.labels.clearance.level
+	} else if r.clearance_set {
+		l.compartments = r.clearance.compartments
+		l.level = r.clearance.level
 	}
 	return
 }

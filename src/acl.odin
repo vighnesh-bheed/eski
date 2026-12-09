@@ -1,11 +1,14 @@
 package main
 
 import "core:crypto/sha2"
+import "core:slice"
 import "core:sys/linux"
 
 ACL_CMD_COUNT :: len(cmd_docs)
 ACL_WORDS :: (ACL_CMD_COUNT + 63) / 64
 ACL_HASH_LEN :: 64
+ACL_DIGEST_LEN :: 32
+ACL_INDEX_MIN :: 8
 ACL_LOG_MERGE_WINDOW_MS :: 60000
 ACL_LOG_MERGE_LOOKBACK :: 10
 ACL_UNAUTH_MBULK :: 10
@@ -81,34 +84,60 @@ Acl_Pattern :: struct {
 }
 
 Acl_First_Args :: struct {
+	args: [][]u8,
 	id:   int,
-	args: [dynamic][]u8,
 }
 
 Acl_Command_Rule :: struct {
-	granted: bool,
 	subject: []u8,
+	granted: bool,
+	owned:   bool,
 }
 
 Acl_Selector :: struct {
+	command_bits:     [ACL_WORDS]u64,
+	command_rules:    []Acl_Command_Rule,
+	first_args:       []Acl_First_Args,
+	key_patterns:     []Acl_Pattern,
+	channel_patterns: [][]u8,
 	wildcards:        Acl_Scopes,
 	future_commands:  bool,
-	command_bits:     [ACL_WORDS]u64,
-	command_rules:    [dynamic]Acl_Command_Rule,
-	first_args:       [dynamic]Acl_First_Args,
-	key_patterns:     [dynamic]Acl_Pattern,
-	channel_patterns: [dynamic][]u8,
 }
+
+Acl_Digest :: [ACL_DIGEST_LEN]u8
 
 Acl_User :: struct {
 	username:        []u8,
-	attributes:      Acl_User_Flags,
-	password_hashes: [dynamic][ACL_HASH_LEN]u8,
+	added_selectors: []^Acl_Selector,
+	more_passwords:  []Acl_Digest,
 	root:            ^Acl_Selector,
-	added_selectors: [dynamic]^Acl_Selector,
+	labels:          ^Acl_Label_Rules,
+	password:        Acl_Digest,
+	password_count:  u32,
+	attributes:      Acl_User_Flags,
 	unrestricted:    bool,
-	labels:          Acl_Label_Rules,
 }
+
+Acl_Index_Slot :: struct {
+	hash: u64,
+	user: ^Acl_User,
+}
+
+Acl_Index :: struct {
+	slots: []Acl_Index_Slot,
+	count: int,
+	seed:  u64,
+}
+
+#assert(size_of(Acl_Digest) == ACL_HASH_LEN / 2)
+#assert(size_of(Acl_Pattern) == 24)
+#assert(size_of(Acl_First_Args) == 24)
+#assert(size_of(Acl_Command_Rule) == 24)
+#assert(size_of(Acl_Selector) == ACL_WORDS * 8 + 72)
+#assert(offset_of(Acl_User, password) == 64)
+#assert(size_of(Acl_User) == 104)
+#assert(size_of(Acl_Index_Slot) == 16)
+#assert(ACL_INDEX_MIN & (ACL_INDEX_MIN - 1) == 0)
 
 Acl_Channel_Kind :: enum u8 {
 	None,
@@ -165,7 +194,7 @@ Acl_User_Keyword :: enum u8 {
 	Reset,
 }
 
-acl_users: [dynamic]^Acl_User
+acl_users: Acl_Index
 acl_default: ^Acl_User
 acl_auth_needed: bool
 acl_denied: [Acl_Verdict]i64
@@ -308,6 +337,48 @@ acl_clone :: proc(b: []u8) -> []u8 {
 	out := make([]u8, len(b))
 	copy(out, b)
 	return out
+}
+
+@(private = "file")
+acl_clone_all :: proc(list: [][]u8) -> [][]u8 {
+	if len(list) == 0 {
+		return nil
+	}
+	out := make([][]u8, len(list))
+	for b, i in list {
+		out[i] = acl_clone(b)
+	}
+	return out
+}
+
+@(private = "file")
+acl_push :: proc(list: ^[]$T, item: T) {
+	n := len(list^)
+	grown := make([]T, n + 1)
+	copy(grown, list^)
+	grown[n] = item
+	delete(list^)
+	list^ = grown
+}
+
+@(private = "file")
+acl_cut :: proc(list: ^[]$T, keep: int) {
+	if keep >= len(list^) {
+		return
+	}
+	kept: []T
+	if keep > 0 {
+		kept = make([]T, keep)
+		copy(kept, list^[:keep])
+	}
+	delete(list^)
+	list^ = kept
+}
+
+@(private = "file")
+acl_drop :: proc(list: ^[]$T, at: int) {
+	copy(list^[at:], list^[at + 1:])
+	acl_cut(list, len(list^) - 1)
 }
 
 @(private = "file")
@@ -467,7 +538,7 @@ acl_init :: proc() {
 		}
 	}
 	acl_default = acl_default_user_new()
-	append(&acl_users, acl_default)
+	acl_users_insert(&acl_users, acl_default)
 	acl_auth_needed = false
 }
 
@@ -510,34 +581,38 @@ acl_firstargs_find :: proc(s: ^Acl_Selector, id: int) -> int {
 }
 
 @(private = "file")
+acl_free_all :: proc(list: ^[][]u8) {
+	for b in list^ {
+		delete(b)
+	}
+	delete(list^)
+	list^ = nil
+}
+
+@(private = "file")
 acl_firstargs_reset_for :: proc(s: ^Acl_Selector, id: int) {
 	i := acl_firstargs_find(s, id)
 	if i < 0 {
 		return
 	}
-	for a in s.first_args[i].args {
-		delete(a)
-	}
-	delete(s.first_args[i].args)
-	ordered_remove(&s.first_args, i)
+	acl_free_all(&s.first_args[i].args)
+	acl_drop(&s.first_args, i)
 }
 
 @(private = "file")
 acl_firstargs_reset :: proc(s: ^Acl_Selector) {
-	for fa in s.first_args {
-		for a in fa.args {
-			delete(a)
-		}
-		delete(fa.args)
+	for &fa in s.first_args {
+		acl_free_all(&fa.args)
 	}
-	clear(&s.first_args)
+	delete(s.first_args)
+	s.first_args = nil
 }
 
 @(private = "file")
 acl_firstargs_add :: proc(s: ^Acl_Selector, id: int, sub: []u8) {
 	i := acl_firstargs_find(s, id)
 	if i < 0 {
-		append(&s.first_args, Acl_First_Args{id = id})
+		acl_push(&s.first_args, Acl_First_Args{id = id})
 		i = len(s.first_args) - 1
 	}
 	fa := &s.first_args[i]
@@ -546,7 +621,7 @@ acl_firstargs_add :: proc(s: ^Acl_Selector, id: int, sub: []u8) {
 			return
 		}
 	}
-	append(&fa.args, acl_clone(sub))
+	acl_push(&fa.args, acl_clone(sub))
 }
 
 @(private = "file")
@@ -554,23 +629,24 @@ acl_clear_patterns :: proc(s: ^Acl_Selector) {
 	for p in s.key_patterns {
 		delete(p.pattern)
 	}
-	clear(&s.key_patterns)
+	delete(s.key_patterns)
+	s.key_patterns = nil
 }
 
 @(private = "file")
 acl_clear_channels :: proc(s: ^Acl_Selector) {
-	for ch in s.channel_patterns {
-		delete(ch)
-	}
-	clear(&s.channel_patterns)
+	acl_free_all(&s.channel_patterns)
 }
 
 @(private = "file")
 acl_clear_command_rules :: proc(s: ^Acl_Selector) {
 	for r in s.command_rules {
-		delete(r.subject)
+		if r.owned {
+			delete(r.subject)
+		}
 	}
-	clear(&s.command_rules)
+	delete(s.command_rules)
+	s.command_rules = nil
 }
 
 @(private = "file")
@@ -588,10 +664,6 @@ acl_selector_free :: proc(s: ^Acl_Selector) {
 	acl_firstargs_reset(s)
 	acl_clear_patterns(s)
 	acl_clear_channels(s)
-	delete(s.command_rules)
-	delete(s.first_args)
-	delete(s.key_patterns)
-	delete(s.channel_patterns)
 	free(s)
 }
 
@@ -601,20 +673,28 @@ acl_selector_copy :: proc(src: ^Acl_Selector) -> ^Acl_Selector {
 	dst.wildcards = src.wildcards
 	dst.future_commands = src.future_commands
 	dst.command_bits = src.command_bits
-	for r in src.command_rules {
-		append(&dst.command_rules, Acl_Command_Rule{granted = r.granted, subject = acl_clone(r.subject)})
-	}
-	for fa in src.first_args {
-		for a in fa.args {
-			acl_firstargs_add(dst, fa.id, a)
+	if len(src.command_rules) > 0 {
+		dst.command_rules = make([]Acl_Command_Rule, len(src.command_rules))
+		for r, i in src.command_rules {
+			dst.command_rules[i] = r
+			if r.owned {
+				dst.command_rules[i].subject = acl_clone(r.subject)
+			}
 		}
 	}
-	for p in src.key_patterns {
-		append(&dst.key_patterns, Acl_Pattern{acl_clone(p.pattern), p.perms})
+	if len(src.first_args) > 0 {
+		dst.first_args = make([]Acl_First_Args, len(src.first_args))
+		for fa, i in src.first_args {
+			dst.first_args[i] = Acl_First_Args{args = acl_clone_all(fa.args), id = fa.id}
+		}
 	}
-	for ch in src.channel_patterns {
-		append(&dst.channel_patterns, acl_clone(ch))
+	if len(src.key_patterns) > 0 {
+		dst.key_patterns = make([]Acl_Pattern, len(src.key_patterns))
+		for p, i in src.key_patterns {
+			dst.key_patterns[i] = Acl_Pattern{acl_clone(p.pattern), p.perms}
+		}
 	}
+	dst.channel_patterns = acl_clone_all(src.channel_patterns)
 	return dst
 }
 
@@ -663,23 +743,39 @@ acl_forget_command_rules :: proc(s: ^Acl_Selector, subject: []u8) {
 	kept := 0
 	for r in s.command_rules {
 		if acl_rule_covers(r.subject, subject) {
-			delete(r.subject)
+			if r.owned {
+				delete(r.subject)
+			}
 			continue
 		}
 		s.command_rules[kept] = r
 		kept += 1
 	}
-	resize(&s.command_rules, kept)
+	acl_cut(&s.command_rules, kept)
 }
 
 @(private = "file")
-acl_record_command_rule :: proc(s: ^Acl_Selector, subject: []u8, granted: bool) {
-	folded := make([]u8, len(subject))
-	for b, i in subject {
-		folded[i] = lower(b)
+acl_is_folded :: proc(name: []u8) -> bool {
+	for b in name {
+		if lower(b) != b {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+acl_record_command_rule :: proc(s: ^Acl_Selector, subject: []u8, granted: bool, fixed: bool) {
+	folded := subject
+	owned := !fixed || !acl_is_folded(subject)
+	if owned {
+		folded = make([]u8, len(subject))
+		for b, i in subject {
+			folded[i] = lower(b)
+		}
 	}
 	acl_forget_command_rules(s, folded)
-	append(&s.command_rules, Acl_Command_Rule{granted = granted, subject = folded})
+	acl_push(&s.command_rules, Acl_Command_Rule{subject = folded, granted = granted, owned = owned})
 }
 
 @(private = "file")
@@ -756,7 +852,7 @@ acl_grant_key_pattern :: proc(s: ^Acl_Selector, rule: []u8) -> Acl_Rule_Error {
 			return .None
 		}
 	}
-	append(&s.key_patterns, Acl_Pattern{pattern = acl_clone(pattern), perms = perms})
+	acl_push(&s.key_patterns, Acl_Pattern{pattern = acl_clone(pattern), perms = perms})
 	return .None
 }
 
@@ -768,8 +864,8 @@ acl_grant_channel_pattern :: proc(s: ^Acl_Selector, pattern: []u8) -> Acl_Rule_E
 	if acl_has_spaces(pattern) {
 		return .Bad_Syntax
 	}
-	if !acl_channel_allowed(s.channel_patterns[:], pattern, true) {
-		append(&s.channel_patterns, acl_clone(pattern))
+	if !acl_channel_allowed(s.channel_patterns, pattern, true) {
+		acl_push(&s.channel_patterns, acl_clone(pattern))
 	}
 	return .None
 }
@@ -782,7 +878,7 @@ acl_apply_category_rule :: proc(s: ^Acl_Selector, rule: []u8) -> Acl_Rule_Error 
 	}
 	granted := rule[0] == '+'
 	acl_set_category_bits(s, cat, granted)
-	acl_record_command_rule(s, rule[1:], granted)
+	acl_record_command_rule(s, transmute([]u8)acl_names[cat], granted, true)
 	return .None
 }
 
@@ -793,7 +889,7 @@ acl_set_whole_command :: proc(s: ^Acl_Selector, name: []u8, granted: bool) -> Ac
 		return .Unknown_Name
 	}
 	acl_change_perm(s, id, granted)
-	acl_record_command_rule(s, transmute([]u8)cmd_docs[id].name, granted)
+	acl_record_command_rule(s, transmute([]u8)cmd_docs[id].name, granted, true)
 	return .None
 }
 
@@ -819,7 +915,7 @@ acl_grant_command :: proc(s: ^Acl_Selector, name: []u8) -> Acl_Rule_Error {
 	}
 	plog(LOG_WARNING, "Deprecation warning: Allowing a first arg of an otherwise blocked command is a misuse of ACL and may get disabled in the future (offender: +", string(name), ")")
 	acl_firstargs_add(s, owner, name[cut + 1:])
-	acl_record_command_rule(s, name, true)
+	acl_record_command_rule(s, name, true, false)
 	return .None
 }
 
@@ -865,12 +961,21 @@ acl_drop_added_selectors :: proc(u: ^Acl_User) {
 	for s in u.added_selectors {
 		acl_selector_free(s)
 	}
-	clear(&u.added_selectors)
+	delete(u.added_selectors)
+	u.added_selectors = nil
+}
+
+@(private = "file")
+acl_passwords_clear :: proc(u: ^Acl_User) {
+	delete(u.more_passwords)
+	u.more_passwords = nil
+	u.password = {}
+	u.password_count = 0
 }
 
 @(private = "file")
 acl_user_clear :: proc(u: ^Acl_User) {
-	clear(&u.password_hashes)
+	acl_passwords_clear(u)
 	acl_drop_added_selectors(u)
 	if u.root != nil {
 		acl_selector_free(u.root)
@@ -883,8 +988,6 @@ acl_user_free :: proc(u: ^Acl_User) {
 	ft_cursor_remove_user(u)
 	acl_user_clear(u)
 	acl_label_rules_free(&u.labels)
-	delete(u.password_hashes)
-	delete(u.added_selectors)
 	delete(u.username)
 	free(u)
 }
@@ -893,11 +996,18 @@ acl_user_free :: proc(u: ^Acl_User) {
 acl_user_copy_into :: proc(dst: ^Acl_User, src: ^Acl_User) {
 	acl_user_clear(dst)
 	dst.attributes = src.attributes
-	acl_label_rules_copy(&dst.labels, &src.labels)
-	append(&dst.password_hashes, ..src.password_hashes[:])
+	acl_label_rules_copy(&dst.labels, src.labels)
+	dst.password = src.password
+	dst.password_count = src.password_count
+	if len(src.more_passwords) > 0 {
+		dst.more_passwords = slice.clone(src.more_passwords)
+	}
 	dst.root = acl_selector_copy(src.root)
-	for s in src.added_selectors {
-		append(&dst.added_selectors, acl_selector_copy(s))
+	if len(src.added_selectors) > 0 {
+		dst.added_selectors = make([]^Acl_Selector, len(src.added_selectors))
+		for s, i in src.added_selectors {
+			dst.added_selectors[i] = acl_selector_copy(s)
+		}
 	}
 	acl_user_update_open(dst)
 }
@@ -917,14 +1027,18 @@ acl_selector_at :: #force_inline proc "contextless" (u: ^Acl_User, i: int) -> ^A
 	return u.root if i == 0 else u.added_selectors[i - 1]
 }
 
-acl_hash_password :: proc(pw: []u8) -> (out: [ACL_HASH_LEN]u8) {
+acl_hash_password :: proc(pw: []u8) -> (out: Acl_Digest) {
 	ctx: sha2.Context_256
 	sha2.init_256(&ctx)
 	sha2.update(&ctx, pw)
-	digest: [32]u8
-	sha2.final(&ctx, digest[:])
+	sha2.final(&ctx, out[:])
+	return
+}
+
+@(private = "file")
+acl_digest_text :: proc(d: ^Acl_Digest) -> (out: [ACL_HASH_LEN]u8) {
 	hexd := "0123456789abcdef"
-	for x, i in digest {
+	for x, i in d {
 		out[i * 2] = hexd[x >> 4]
 		out[i * 2 + 1] = hexd[x & 15]
 	}
@@ -932,23 +1046,34 @@ acl_hash_password :: proc(pw: []u8) -> (out: [ACL_HASH_LEN]u8) {
 }
 
 @(private = "file")
-acl_hash_from_hex :: proc(h: []u8) -> (out: [ACL_HASH_LEN]u8, ok: bool) {
+acl_hash_from_hex :: proc(h: []u8) -> (out: Acl_Digest, ok: bool) {
 	if len(h) != ACL_HASH_LEN {
 		return
 	}
 	for ch, i in h {
-		if (ch < 'a' || ch > 'f') && (ch < '0' || ch > '9') {
-			return
+		v: u8
+		switch ch {
+		case '0' ..= '9':
+			v = ch - '0'
+		case 'a' ..= 'f':
+			v = ch - 'a' + 10
+		case:
+			return {}, false
 		}
-		out[i] = ch
+		out[i / 2] |= v << 4 if i & 1 == 0 else v
 	}
 	return out, true
 }
 
 @(private = "file")
-acl_password_index :: proc(u: ^Acl_User, h: [ACL_HASH_LEN]u8) -> int {
-	for p, i in u.password_hashes {
-		if p == h {
+acl_password_at :: #force_inline proc(u: ^Acl_User, i: int) -> ^Acl_Digest {
+	return &u.password if i == 0 else &u.more_passwords[i - 1]
+}
+
+@(private = "file")
+acl_password_index :: proc(u: ^Acl_User, d: Acl_Digest) -> int {
+	for i in 0 ..< int(u.password_count) {
+		if acl_password_at(u, i)^ == d {
 			return i
 		}
 	}
@@ -956,8 +1081,32 @@ acl_password_index :: proc(u: ^Acl_User, h: [ACL_HASH_LEN]u8) -> int {
 }
 
 @(private = "file")
+acl_password_add :: proc(u: ^Acl_User, d: Acl_Digest) {
+	if u.password_count == 0 {
+		u.password = d
+	} else {
+		acl_push(&u.more_passwords, d)
+	}
+	u.password_count += 1
+}
+
+@(private = "file")
+acl_password_remove :: proc(u: ^Acl_User, at: int) {
+	last := int(u.password_count) - 1
+	for i in at ..< last {
+		acl_password_at(u, i)^ = acl_password_at(u, i + 1)^
+	}
+	if last == 0 {
+		u.password = {}
+	} else {
+		acl_cut(&u.more_passwords, last - 1)
+	}
+	u.password_count -= 1
+}
+
+@(private = "file")
 acl_apply_password_rule :: proc(u: ^Acl_User, rule: []u8) -> Acl_Rule_Error {
-	digest: [ACL_HASH_LEN]u8
+	digest: Acl_Digest
 	switch rule[0] {
 	case '#', '!':
 		parsed, ok := acl_hash_from_hex(rule[1:])
@@ -973,11 +1122,11 @@ acl_apply_password_rule :: proc(u: ^Acl_User, rule: []u8) -> Acl_Rule_Error {
 		if known < 0 {
 			return .Missing_Password
 		}
-		ordered_remove(&u.password_hashes, known)
+		acl_password_remove(u, known)
 		return .None
 	}
 	if known < 0 {
-		append(&u.password_hashes, digest)
+		acl_password_add(u, digest)
 	}
 	u.attributes -= {.Nopass}
 	return .None
@@ -1001,16 +1150,16 @@ acl_apply_user_keyword :: proc(u: ^Acl_User, keyword: Acl_User_Keyword) {
 	case .Sanitize:
 		acl_choose_flag(u, .Sanitize, .Skip_Sanitize)
 	case .No_Password:
-		clear(&u.password_hashes)
+		acl_passwords_clear(u)
 		u.attributes += {.Nopass}
 	case .Reset_Passwords:
-		clear(&u.password_hashes)
+		acl_passwords_clear(u)
 		u.attributes -= {.Nopass}
 	case .Clear_Selectors:
 		acl_drop_added_selectors(u)
 	case .Reset:
-		clear(&u.password_hashes)
-		acl_label_rules_reset(&u.labels)
+		acl_passwords_clear(u)
+		acl_label_rules_free(&u.labels)
 		u.attributes = {.Disabled, .Sanitize}
 		acl_drop_added_selectors(u)
 		acl_apply_selector_keyword(u.root, .Reset_Keys)
@@ -1035,7 +1184,7 @@ acl_add_selector :: proc(u: ^Acl_User, body: []u8) -> Acl_Rule_Error {
 			return e
 		}
 	}
-	append(&u.added_selectors, s)
+	acl_push(&u.added_selectors, s)
 	return .None
 }
 
@@ -1065,37 +1214,113 @@ acl_apply_rule :: proc(u: ^Acl_User, rule: []u8) -> Acl_Rule_Error {
 }
 
 acl_user_find :: proc(name: []u8) -> ^Acl_User {
-	lo, hi := 0, len(acl_users)
-	for lo < hi {
-		mid := (lo + hi) / 2
-		if acl_name_cmp(acl_users[mid].username, name) < 0 {
-			lo = mid + 1
-		} else {
-			hi = mid
+	return acl_users_find(&acl_users, name)
+}
+
+acl_users_find :: proc(index: ^Acl_Index, name: []u8) -> ^Acl_User {
+	if index.count == 0 {
+		return nil
+	}
+	h := hash_bytes_seeded(name, index.seed)
+	mask := u64(len(index.slots) - 1)
+	for i := h & mask;; i = (i + 1) & mask {
+		s := &index.slots[i]
+		if s.user == nil {
+			return nil
+		}
+		if s.hash == h && bytes_eq(s.user.username, name) {
+			return s.user
 		}
 	}
-	if lo < len(acl_users) && acl_name_cmp(acl_users[lo].username, name) == 0 {
-		return acl_users[lo]
-	}
-	return nil
 }
 
 @(private = "file")
-acl_users_insert :: proc(users: ^[dynamic]^Acl_User, u: ^Acl_User) -> bool {
-	lo, hi := 0, len(users)
-	for lo < hi {
-		mid := (lo + hi) / 2
-		if acl_name_cmp(users[mid].username, u.username) < 0 {
-			lo = mid + 1
-		} else {
-			hi = mid
+acl_users_place :: proc(slots: []Acl_Index_Slot, h: u64, u: ^Acl_User) {
+	mask := u64(len(slots) - 1)
+	i := h & mask
+	for slots[i].user != nil {
+		i = (i + 1) & mask
+	}
+	slots[i] = {h, u}
+}
+
+@(private = "file")
+acl_users_rebuild :: proc(index: ^Acl_Index, size: int, seed: u64) {
+	old := index.slots
+	reseed := seed != index.seed
+	index.slots = make([]Acl_Index_Slot, size)
+	index.seed = seed
+	for s in old {
+		if s.user != nil {
+			acl_users_place(index.slots, hash_bytes_seeded(s.user.username, seed) if reseed else s.hash, s.user)
 		}
 	}
-	if lo < len(users) && acl_name_cmp(users[lo].username, u.username) == 0 {
+	delete(old)
+}
+
+acl_users_insert :: proc(index: ^Acl_Index, u: ^Acl_User) -> bool {
+	if acl_users_find(index, u.username) != nil {
 		return false
 	}
-	inject_at(users, lo, u)
+	size := max(len(index.slots), ACL_INDEX_MIN)
+	for (index.count + 1) * 4 > size * 3 {
+		size *= 2
+	}
+	if size != len(index.slots) || index.seed != hash_seed {
+		acl_users_rebuild(index, size, hash_seed)
+	}
+	acl_users_place(index.slots, hash_bytes_seeded(u.username, index.seed), u)
+	index.count += 1
 	return true
+}
+
+@(private = "file")
+acl_users_remove :: proc(index: ^Acl_Index, u: ^Acl_User) {
+	if index.count == 0 {
+		return
+	}
+	mask := u64(len(index.slots) - 1)
+	hole := hash_bytes_seeded(u.username, index.seed) & mask
+	for index.slots[hole].user != u {
+		if index.slots[hole].user == nil {
+			return
+		}
+		hole = (hole + 1) & mask
+	}
+	for j := (hole + 1) & mask; index.slots[j].user != nil; j = (j + 1) & mask {
+		if (j - index.slots[j].hash) & mask >= (j - hole) & mask {
+			index.slots[hole] = index.slots[j]
+			hole = j
+		}
+	}
+	index.slots[hole] = {}
+	index.count -= 1
+}
+
+@(private = "file")
+acl_users_release :: proc(index: ^Acl_Index, keep: ^Acl_User) {
+	for s in index.slots {
+		if s.user != nil && s.user != keep {
+			acl_user_free(s.user)
+		}
+	}
+	delete(index.slots)
+	index^ = {}
+}
+
+acl_users_sorted :: proc() -> []^Acl_User {
+	out := make([]^Acl_User, acl_users.count, context.temp_allocator)
+	n := 0
+	for s in acl_users.slots {
+		if s.user != nil {
+			out[n] = s.user
+			n += 1
+		}
+	}
+	slice.sort_by(out, proc(a, b: ^Acl_User) -> bool {
+		return acl_name_cmp(a.username, b.username) < 0
+	})
+	return out
 }
 
 @(private = "file")
@@ -1191,13 +1416,15 @@ acl_describe_user :: proc(b: ^[dynamic]u8, u: ^Acl_User) {
 			sb_byte(b, ' ')
 		}
 	}
-	for p in u.password_hashes {
+	for i in 0 ..< int(u.password_count) {
 		sb_byte(b, '#')
-		pw := p
-		sb_bytes(b, pw[:])
+		text := acl_digest_text(acl_password_at(u, i))
+		sb_bytes(b, text[:])
 		sb_byte(b, ' ')
 	}
-	acl_label_describe(b, &u.labels)
+	if u.labels != nil {
+		acl_label_describe(b, u.labels)
+	}
 	acl_describe_selector(b, u.root)
 	for s in u.added_selectors {
 		sb_str(b, " (")
@@ -1497,10 +1724,11 @@ acl_credentials_ok :: proc(username: []u8, password: []u8) -> ^Acl_User {
 		return u
 	}
 	h := acl_hash_password(password)
-	for p in u.password_hashes {
+	for i in 0 ..< int(u.password_count) {
+		p := acl_password_at(u, i)
 		diff: u8 = 0
-		for i in 0 ..< ACL_HASH_LEN {
-			diff |= p[i] ~ h[i]
+		for k in 0 ..< ACL_DIGEST_LEN {
+			diff |= p[k] ~ h[k]
 		}
 		if diff == 0 {
 			return u
@@ -1949,7 +2177,7 @@ acl_file_rules :: proc(report: ^[dynamic]u8, u: ^Acl_User, rules: [][]u8, number
 }
 
 @(private = "file")
-acl_file_line :: proc(report: ^[dynamic]u8, loaded: ^[dynamic]^Acl_User, line: []u8, number: int) {
+acl_file_line :: proc(report: ^[dynamic]u8, loaded: ^Acl_Index, line: []u8, number: int) {
 	words := make([dynamic][]u8, context.temp_allocator)
 	acl_split_spaces(line, &words)
 	if len(words) < 2 || string(words[0]) != "user" {
@@ -1993,7 +2221,7 @@ acl_file_load :: proc(self: ^Conn) -> string {
 		return concat_temp(concat_temp(concat_temp("Error loading ACLs, opening file '", cfg.aclfile), "': "), errno_text(err))
 	}
 	report := make([dynamic]u8, context.temp_allocator)
-	loaded := make([dynamic]^Acl_User)
+	loaded: Acl_Index
 	number := 0
 	for start := 0; start <= len(data); {
 		stop := start
@@ -2010,10 +2238,7 @@ acl_file_load :: proc(self: ^Conn) -> string {
 		acl_file_activate(self, &loaded)
 		return ""
 	}
-	for u in loaded {
-		acl_user_free(u)
-	}
-	delete(loaded)
+	acl_users_release(&loaded, nil)
 	sb_str(&report, "WARNING: ACL errors detected, no change to the previously active ACL rules was performed")
 	return string(report[:])
 }
@@ -2030,16 +2255,16 @@ acl_keeps_conn :: proc(c: ^Conn, replacement: ^Acl_User, granted: ^[dynamic][]u8
 }
 
 @(private = "file")
-acl_file_activate :: proc(self: ^Conn, loaded: ^[dynamic]^Acl_User) {
-	incoming := acl_user_find_in(loaded[:], transmute([]u8)string(DEFAULT_USER))
+acl_file_activate :: proc(self: ^Conn, loaded: ^Acl_Index) {
+	incoming := acl_users_find(loaded, transmute([]u8)string(DEFAULT_USER))
 	if incoming == nil {
 		incoming = acl_default_user_new()
 		acl_users_insert(loaded, incoming)
 	}
 	acl_user_copy_into(acl_default, incoming)
-	for &slot in loaded^ {
-		if slot == incoming {
-			slot = acl_default
+	for &slot in loaded.slots {
+		if slot.user == incoming {
+			slot.user = acl_default
 		}
 	}
 	acl_user_free(incoming)
@@ -2057,24 +2282,8 @@ acl_file_activate :: proc(self: ^Conn, loaded: ^[dynamic]^Acl_User) {
 			acl_evict_conn(c, self)
 		}
 	}
-	for u in retired {
-		if u == acl_default {
-			continue
-		}
-		acl_user_free(u)
-	}
-	delete(retired)
+	acl_users_release(&retired, acl_default)
 	acl_refresh_all()
-}
-
-@(private = "file")
-acl_user_find_in :: proc(users: []^Acl_User, name: []u8) -> ^Acl_User {
-	for u in users {
-		if bytes_eq(u.username, name) {
-			return u
-		}
-	}
-	return nil
 }
 
 @(private = "file")
@@ -2099,7 +2308,7 @@ acl_store_text :: proc(fd: linux.Fd, text: []u8) -> (step: string, failure: linu
 @(private = "file")
 acl_file_save :: proc() -> bool {
 	text := make([dynamic]u8, context.temp_allocator)
-	for u in acl_users {
+	for u in acl_users_sorted() {
 		sb_str(&text, "user ")
 		sb_bytes(&text, u.username)
 		sb_byte(&text, ' ')
@@ -2313,12 +2522,7 @@ acl_cmd_deluser :: proc(c: ^Conn, argv: [][]u8) {
 		if u == nil {
 			continue
 		}
-		for x, i in acl_users {
-			if x == u {
-				ordered_remove(&acl_users, i)
-				break
-			}
-		}
+		acl_users_remove(&acl_users, u)
 		for i in 0 ..< len(srv.conns) {
 			other := srv.conns[i]
 			if other != nil && other.user == u {
@@ -2341,6 +2545,7 @@ acl_cmd_getuser :: proc(c: ^Conn, argv: [][]u8) {
 		reply_null(c)
 		return
 	}
+	rules := acl_label_rules_of(u)
 	reply_map(c, 10 if owners_on else 9 if labels_on else 6)
 	reply_bulk_str(c, "flags")
 	n := 0
@@ -2350,7 +2555,7 @@ acl_cmd_getuser :: proc(c: ^Conn, argv: [][]u8) {
 		}
 	}
 	if labels_on {
-		n += acl_label_flag_count(&u.labels)
+		n += acl_label_flag_count(rules)
 	}
 	reply_set(c, n)
 	for f in Acl_User_Flag {
@@ -2359,13 +2564,13 @@ acl_cmd_getuser :: proc(c: ^Conn, argv: [][]u8) {
 		}
 	}
 	if labels_on {
-		acl_label_reply_flags(c, &u.labels)
+		acl_label_reply_flags(c, rules)
 	}
 	reply_bulk_str(c, "passwords")
-	reply_array(c, len(u.password_hashes))
-	for p in u.password_hashes {
-		pw := p
-		reply_bulk(c, pw[:])
+	reply_array(c, int(u.password_count))
+	for i in 0 ..< int(u.password_count) {
+		text := acl_digest_text(acl_password_at(u, i))
+		reply_bulk(c, text[:])
 	}
 	acl_reply_selector(c, u.root)
 	reply_bulk_str(c, "selectors")
@@ -2375,15 +2580,15 @@ acl_cmd_getuser :: proc(c: ^Conn, argv: [][]u8) {
 		acl_reply_selector(c, s)
 	}
 	if labels_on {
-		acl_label_reply_fields(c, &u.labels)
+		acl_label_reply_fields(c, rules)
 	}
 }
 
 @(private = "file")
 acl_cmd_list :: proc(c: ^Conn, argv: [][]u8) {
-	reply_array(c, len(acl_users))
+	reply_array(c, acl_users.count)
 	b := make([dynamic]u8, context.temp_allocator)
-	for u in acl_users {
+	for u in acl_users_sorted() {
 		clear(&b)
 		sb_str(&b, "user ")
 		sb_bytes(&b, u.username)
@@ -2395,8 +2600,8 @@ acl_cmd_list :: proc(c: ^Conn, argv: [][]u8) {
 
 @(private = "file")
 acl_cmd_users :: proc(c: ^Conn, argv: [][]u8) {
-	reply_array(c, len(acl_users))
-	for u in acl_users {
+	reply_array(c, acl_users.count)
+	for u in acl_users_sorted() {
 		reply_bulk(c, u.username)
 	}
 }

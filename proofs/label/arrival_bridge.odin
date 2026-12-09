@@ -332,7 +332,7 @@ proof_reset :: proc(levels, comps, trusts, audience: string, idle, cap: int, own
 }
 
 proof_rules :: proc(u: ^Acl_User, keys: string, rules: string) -> int {
-	acl_label_rules_reset(&u.labels)
+	acl_label_rules_free(&u.labels)
 	for r in proof_names(rules) {
 		e, handled := acl_label_rule(&u.labels, r)
 		assert(handled && e == .None)
@@ -765,11 +765,11 @@ main :: proc() {
 			strings.write_string(&b, "OU|")
 			proof_write_label(&b, access_ceiling(u))
 			strings.write_byte(&b, '|')
-			proof_bit(&b, u.labels.per_command)
+			proof_bit(&b, acl_label_rules_of(u).per_command)
 			strings.write_byte(&b, '|')
-			proof_bit(&b, u.labels.require_token)
+			proof_bit(&b, acl_label_rules_of(u).require_token)
 			fmt.sbprintf(&b, "|%d|", n)
-			switch u.labels.owners {
+			switch acl_label_rules_of(u).owners {
 			case .None:
 				strings.write_byte(&b, '-')
 			case .Any:
@@ -778,9 +778,9 @@ main :: proc() {
 				strings.write_byte(&b, 'f')
 			}
 			strings.write_byte(&b, '|')
-			proof_bit(&b, u.labels.owner_shared)
+			proof_bit(&b, acl_label_rules_of(u).owner_shared)
 			strings.write_byte(&b, '|')
-			proof_bit(&b, u.labels.owner_operator)
+			proof_bit(&b, acl_label_rules_of(u).owner_operator)
 		case "OC":
 			c := new(Conn)
 			c^ = Conn{fd = -1, resp = 2, wcap = 1 << 16, user = proof_user(proof_unhex(f[2])), authed = true, db = &dbs[0]}
@@ -823,9 +823,9 @@ main :: proc() {
 			strings.write_string(&b, "AU|")
 			proof_write_label(&b, access_ceiling(u))
 			strings.write_byte(&b, '|')
-			proof_bit(&b, u.labels.per_command)
+			proof_bit(&b, acl_label_rules_of(u).per_command)
 			strings.write_byte(&b, '|')
-			proof_bit(&b, u.labels.require_token)
+			proof_bit(&b, acl_label_rules_of(u).require_token)
 			fmt.sbprintf(&b, "|%d", n)
 		case "AC":
 			c := new(Conn)

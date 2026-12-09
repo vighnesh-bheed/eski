@@ -144,7 +144,7 @@ access_ceilings_and_label_rules_round_trip :: proc(t: ^testing.T) {
 	testing.expect(t, access_conn_session(&f.c) == marking(t, "S//A"))
 	top := access_ceiling(&f.peer)
 	testing.expect(t, top == marking(t, "TOP SECRET//A/B"))
-	r: Acl_Label_Rules
+	r: ^Acl_Label_Rules
 	defer acl_label_rules_free(&r)
 	key: [32]u8
 	priv: ed25519.Private_Key
@@ -159,9 +159,9 @@ access_ceilings_and_label_rules_round_trip :: proc(t: ^testing.T) {
 		testing.expectf(t, handled && e == .None, "%s: %v %v", rule, handled, e)
 	}
 	text := make([dynamic]u8, context.temp_allocator)
-	acl_label_describe(&text, &r)
+	acl_label_describe(&text, r)
 	testing.expect_value(t, string(text[:]), strings.concatenate({"clearance:TOP+SECRET//B trust:* label-per-command require-token token-key:", string(hex[:]), " "}, context.temp_allocator))
-	back: Acl_Label_Rules
+	back: ^Acl_Label_Rules
 	defer acl_label_rules_free(&back)
 	for rule in strings.fields(string(text[:]), context.temp_allocator) {
 		e, handled := acl_label_rule(&back, transmute([]u8)rule)
@@ -178,8 +178,8 @@ access_ceilings_and_label_rules_round_trip :: proc(t: ^testing.T) {
 	e, off := acl_label_rule(&back, transmute([]u8)string("trust:*"))
 	testing.expect(t, off && e == .Labels_Off)
 	labels_on = true
-	acl_label_rules_reset(&back)
-	testing.expect(t, !back.clearance_set && !back.trust_top && !back.per_command && len(back.keys) == 0)
+	acl_label_rules_free(&back)
+	testing.expect(t, back == nil)
 }
 
 @(private = "file")
@@ -451,7 +451,7 @@ access_owner_rules_table_and_dominance :: proc(t: ^testing.T) {
 	f: Access_Fixture
 	fixture_open(t, &f)
 	defer fixture_close(&f)
-	r: Acl_Label_Rules
+	r: ^Acl_Label_Rules
 	defer acl_label_rules_free(&r)
 	e, handled := acl_label_rule(&r, transmute([]u8)string("owners:*"))
 	testing.expect(t, handled && e == .Owners_Off)
@@ -462,11 +462,11 @@ access_owner_rules_table_and_dominance :: proc(t: ^testing.T) {
 		testing.expectf(t, handled && e == .None, "%s: %v", rule, e)
 	}
 	text := make([dynamic]u8, context.temp_allocator)
-	acl_label_describe(&text, &r)
+	acl_label_describe(&text, r)
 	testing.expect_value(t, string(text[:]), "owners:* owner-shared owner-operator ")
-	testing.expect_value(t, acl_label_flag_count(&r), 2)
+	testing.expect_value(t, acl_label_flag_count(r), 2)
 	e, handled = acl_label_rule(&r, transmute([]u8)string("owner:auth0|5f3c"))
-	testing.expect(t, handled && e == .None && r.owners == .Fixed && string(access_fixed_id(&r)) == "auth0|5f3c")
+	testing.expect(t, handled && e == .None && r.owners == .Fixed && string(access_fixed_id(r)) == "auth0|5f3c")
 	for rule in ([]string{"owners:x", "owners:", "owner:", "owner:a b"}) {
 		e, handled = acl_label_rule(&r, transmute([]u8)rule)
 		testing.expectf(t, handled && e == .Bad_Owner, "%s: %v", rule, e)
@@ -477,10 +477,10 @@ access_owner_rules_table_and_dominance :: proc(t: ^testing.T) {
 	testing.expect(t, err == .None && mine != nil)
 	other, err2 := owner_intern(transmute([]u8)string("someone-else"))
 	testing.expect(t, err2 == .None && other.number != mine.number)
-	testing.expect(t, access_may_act(&r, mine.number) && !access_may_act(&r, other.number) && access_may_act(&r, ow.SHARED))
-	testing.expect(t, !access_may_act(&r, ow.EVERY) && !access_may_pin(&r, ow.EVERY))
+	testing.expect(t, access_may_act(r, mine.number) && !access_may_act(r, other.number) && access_may_act(r, ow.SHARED))
+	testing.expect(t, !access_may_act(r, ow.EVERY) && !access_may_pin(r, ow.EVERY))
 	r.owners = .Any
-	testing.expect(t, access_may_act(&r, other.number) && access_may_pin(&r, ow.EVERY))
+	testing.expect(t, access_may_act(r, other.number) && access_may_pin(r, ow.EVERY))
 	plain: Acl_Label_Rules
 	testing.expect(t, access_may_act(&plain, ow.SHARED) && !access_may_act(&plain, mine.number))
 	testing.expect(t, owner_lookup(transmute([]u8)string("someone-else")) == other)

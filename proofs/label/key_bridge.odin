@@ -61,8 +61,9 @@ proof_escape :: proc(b: ^strings.Builder, out: []u8) {
 proof_login :: proc(name: string, rules: []string) -> ^Acl_User {
 	u := new(Acl_User)
 	u.username = transmute([]u8)strings.clone(name)
-	u.labels.clearance_top = true
-	u.labels.trust_top = true
+	top := acl_label_rules_open(&u.labels)
+	top.clearance_top = true
+	top.trust_top = true
 	for r in rules {
 		e, handled := acl_label_rule(&u.labels, transmute([]u8)r)
 		assert(handled && e == .None)
