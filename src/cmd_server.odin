@@ -147,7 +147,9 @@ cmd_debug :: proc(c: ^Conn, argv: [][]u8) {
 			return
 		}
 		addr := uintptr(e.vp)
-		if h := entry_object(e, .Hash); h != nil {
+		if entry_is_direct(e) {
+			addr = uintptr(e.vp.ref.addr)
+		} else if h := entry_object(e, .Hash); h != nil {
 			addr = uintptr(h)
 		} else if s := entry_object(e, .Set); s != nil {
 			addr = uintptr(s)

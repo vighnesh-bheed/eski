@@ -58,10 +58,21 @@ intset_validate :: proc "contextless" (blob: []u8, deep: bool) -> bool {
 }
 
 rdb_load :: proc(r: ^rdb.Reader, rdbtype: int, deep: bool) -> Set {
+	loaded: Set_Object
+	if !rdb_load_into(r, rdbtype, deep, &loaded) {
+		return nil
+	}
+	s := object_new(loaded.encoding)
+	s^ = loaded
+	return s
+}
+
+rdb_load_into :: proc(r: ^rdb.Reader, rdbtype: int, deep: bool, s: Set) -> bool {
+	s^ = {}
 	if rdbtype == rdb.TYPE_SET_INTSET || rdbtype == rdb.TYPE_SET_LISTPACK {
 		blob, good := rdb.get_string(r, 0)
 		if !good {
-			return nil
+			return false
 		}
 		valid := false
 		if rdbtype == rdb.TYPE_SET_INTSET {
@@ -71,58 +82,61 @@ rdb_load :: proc(r: ^rdb.Reader, rdbtype: int, deep: bool) -> Set {
 		}
 		if !valid {
 			rdb.corrupt(r, "Intset integrity check failed." if rdbtype == rdb.TYPE_SET_INTSET else "Set listpack integrity check failed.")
-			return nil
+			return false
 		}
-		s := object_new(.Intset if rdbtype == rdb.TYPE_SET_INTSET else .Listpack)
+		s.encoding = .Intset if rdbtype == rdb.TYPE_SET_INTSET else .Listpack
 		s.data = lp.lp_malloc(len(blob))
 		resize_require(s.data != nil)
 		copy(s.data[:len(blob)], blob)
 		if size(s) == 0 {
-			destroy(s)
+			release_storage(s)
 			r.status = .Empty_Key
-			return nil
+			return false
 		}
 		maybe_convert(s, size(s))
-		return s
+		return true
 	}
 	if rdbtype != rdb.TYPE_SET {
 		rdb.corrupt(r, "Invalid set type")
-		return nil
+		return false
 	}
 	count := rdb.get_len(r)
 	if !rdb.ok(r) {
-		return nil
+		return false
 	}
 	if count == 0 {
 		r.status = .Empty_Key
-		return nil
+		return false
 	}
 	if count > u64(max(int)) || count > u64(TABLE_MAX_CAPACITY / 2) {
 		rdb.corrupt(r, "Invalid set length")
-		return nil
+		return false
 	}
-	s: Set
+	started := false
 	for _ in 0 ..< int(count) {
 		member, good := rdb.get_string(r, 0)
 		if !good {
-			destroy(s)
-			return nil
+			if started {
+				release_storage(s)
+			}
+			return false
 		}
-		if s == nil {
+		if !started {
+			started = true
 			if count <= u64(intset_max_entries()) && lp.lp_string_to_int64(member, nil) {
-				s = create_intset()
+				init_intset(s)
 			} else if int(count) <= set_max_listpack_entries {
-				s = create_listpack()
+				init_listpack(s)
 			} else {
-				s = create_table(min(int(count), 128))
+				init_table(s, min(int(count), 128))
 			}
 		}
 		inserted := add(s, member)
 		if !inserted {
-			destroy(s)
+			release_storage(s)
 			rdb.corrupt(r, "Duplicate set members detected")
-			return nil
+			return false
 		}
 	}
-	return s
+	return true
 }

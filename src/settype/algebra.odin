@@ -73,13 +73,23 @@ inter_card :: proc(sets: []Set, limit: int) -> int {
 }
 
 inter_store :: proc(sets: []Set) -> Set {
+	shared := object_new(.Intset)
+	inter_store_into(sets, shared)
+	return shared
+}
+
+inter_store_into :: proc(sets: []Set, shared: Set) {
 	smallest: Set
 	if len(sets) > 0 {
 		sort_by_cardinality(sets)
 		smallest = sets[0]
 	}
 	others := sets[min(1, len(sets)):]
-	shared := create_listpack() if smallest != nil && smallest.encoding != .Intset else create_intset()
+	if smallest != nil && smallest.encoding != .Intset {
+		init_listpack(shared)
+	} else {
+		init_intset(shared)
+	}
 	numeric := true
 	walk := iterator(smallest)
 	for candidate in next(&walk) {
@@ -92,13 +102,18 @@ inter_store :: proc(sets: []Set) -> Set {
 	if numeric && size(shared) > 0 {
 		maybe_convert_to_intset(shared)
 	}
-	return shared
 }
 
 union_diff :: proc(sets: []Set, op: Op) -> Set {
-	result := create_intset()
+	result := object_new(.Intset)
+	union_diff_into(sets, op, result)
+	return result
+}
+
+union_diff_into :: proc(sets: []Set, op: Op, result: Set) {
+	init_intset(result)
 	if len(sets) == 0 {
-		return result
+		return
 	}
 	inputs := sets
 	if op == .Diff {
@@ -125,5 +140,4 @@ union_diff :: proc(sets: []Set, op: Op) -> Set {
 			}
 		}
 	}
-	return result
 }

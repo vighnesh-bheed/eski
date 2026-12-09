@@ -299,11 +299,12 @@ debug_listpack :: proc(c: ^Conn, key: []u8) {
 		return
 	}
 	p: [^]u8
+	view: Object_View
 	if l := lt.List(entry_object(e, .List)); l != nil {
 		p = l.lp
 	} else if h := ht.Hash(entry_object(e, .Hash)); h != nil {
 		p = h.lp
-	} else if s := st.Set(entry_object(e, .Set)); s != nil {
+	} else if s := st.Set(entry_object_read(e, .Set, &view)); s != nil {
 		p = s.data
 	} else if z := zt.Zset(entry_object(e, .Zset)); z != nil {
 		p = z.lp

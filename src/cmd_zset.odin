@@ -615,7 +615,8 @@ zset_set_source :: proc(e: ^Entry) -> (z: zt.Zset, id: rawptr, ok: bool) {
 	if entry_type(e) != .Set {
 		return nil, nil, false
 	}
-	s := cast(st.Set)entry_object(e, .Set)
+	view: Object_View
+	s := cast(st.Set)entry_object_read(e, .Set, &view)
 	z = zt.set_source_create(st.size(s))
 	it := st.iterator(s)
 	for {
@@ -627,7 +628,7 @@ zset_set_source :: proc(e: ^Entry) -> (z: zt.Zset, id: rawptr, ok: bool) {
 		zt.set_source_add(z, st.value_bytes(value, &buf))
 	}
 	append(&zset_temps, z)
-	return z, rawptr(s), true
+	return z, rawptr(e.vp.ref.addr), true
 }
 
 zset_free_temps :: proc() {

@@ -25,6 +25,7 @@ def main():
         shutil.copyfile(root / "test/storage/main.odin", work / "main.odin")
         shutil.copyfile(root / "test/storage/spill.odin", work / "spill.odin")
         shutil.copyfile(root / "test/storage/release.odin", work / "release.odin")
+        shutil.copyfile(root / "test/storage/direct.odin", work / "direct.odin")
         declarations = []
         harness = (work / 'main.odin').read_text()
         for name in ('VERSION', 'REDIS_COMPAT_VERSION'):
@@ -71,6 +72,13 @@ def main():
             if result.returncode != 1 or result.stderr != "eski: invalid key table capacity\n":
                 raise SystemExit("invalid capacity %d: status=%d stdout=%r stderr=%r" % (capacity, result.returncode, result.stdout, result.stderr))
         print("PASS %s storage capacity guards: 5" % args.mode, flush=True)
+        result = subprocess.run([str(binary), "uncommitted-set"], capture_output=True, text=True, timeout=10, cwd=temporary)
+        if args.mode == "debug":
+            if result.returncode != 1 or result.stderr != "eski: a set changed without a commit\n":
+                raise SystemExit("uncommitted set guard: status=%d stdout=%r stderr=%r" % (result.returncode, result.stdout, result.stderr))
+        elif result.returncode != 0 or result.stdout != "an uncommitted set guard closed unchecked\n":
+            raise SystemExit("uncommitted set guard: status=%d stdout=%r stderr=%r" % (result.returncode, result.stdout, result.stderr))
+        print("PASS %s storage uncommitted set guard" % args.mode, flush=True)
 
 
 if __name__ == "__main__":

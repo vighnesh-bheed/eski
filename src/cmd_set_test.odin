@@ -28,8 +28,10 @@ set_test_cleanup :: proc() {
 	set_scratch_trim()
 	delete(set_vals)
 	delete(set_srcs)
+	delete(set_views)
 	set_vals = nil
 	set_srcs = nil
+	set_views = nil
 	st.popped_destroy(&set_pop)
 	stats_reset()
 	for st.maintenance_pending() {
@@ -37,6 +39,36 @@ set_test_cleanup :: proc() {
 			break
 		}
 	}
+}
+
+set_test_find :: proc(key: string, view: ^Object_View, db: ^Db = nil) -> st.Set {
+	e := db_find_in(db if db != nil else db_cur, set_test_bytes(key))
+	if e == nil {
+		return nil
+	}
+	return set_of(e, view)
+}
+
+set_test_charge :: proc(key: string, db: ^Db = nil) -> int {
+	e := db_find_in(db if db != nil else db_cur, set_test_bytes(key))
+	if entry_is_direct(e) {
+		return direct_value_bytes(rawptr(e.vp.ref.addr))
+	}
+	return set_object_acct(entry_object(e, .Set))
+}
+
+set_test_exact :: proc(key: string, db: ^Db = nil) -> bool {
+	e := db_find_in(db if db != nil else db_cur, set_test_bytes(key))
+	if e == nil || entry_type(e) != .Set {
+		return false
+	}
+	if entry_is_direct(e) {
+		view: Object_View
+		s := set_of(e, &view)
+		return s.encoding != .Hashtable && e.kp.small.tag.val_form == set_form(s) && direct_value_bytes(rawptr(e.vp.ref.addr)) == st.storage_memory(s)
+	}
+	s := cast(st.Set)entry_object(e, .Set)
+	return (labels_on || s.encoding == .Hashtable) && s.acct == st.memory_usage(s)
 }
 
 @(test)
@@ -50,26 +82,28 @@ set_aliases_pop_and_accounting :: proc(t: ^testing.T) {
 	c := Conn{fd = -1, db = db_cur, resp = 2, wcap = 65536}
 	c.wbuf = cast([^]u8)runtime.heap_alloc(c.wcap)
 	defer runtime.heap_free(c.wbuf)
+	view: Object_View
 	testing.expect_value(t, set_test_call(&c, cmd_sadd, []string{"SADD", "src", "1", "2", "3", "4"}), ":4\r\n")
-	e, src, _ := set_lookup(set_test_bytes("src"), false)
+	e := db_find(set_test_bytes("src"))
 	entry_set_expire(e, 2500000000000)
-	testing.expect_value(t, src.acct, st.memory_usage(src))
+	testing.expect(t, set_test_exact("src"))
 	testing.expect_value(t, set_test_call(&c, cmd_sadd, []string{"SADD", "src", "1", "1"}), ":0\r\n")
 	testing.expect_value(t, db_find(set_test_bytes("src")).expire_at, i64(2500000000000))
 	testing.expect_value(t, set_test_call(&c, cmd_smove, []string{"SMOVE", "src", "src", "1"}), ":1\r\n")
-	testing.expect_value(t, st.size(src), 4)
+	testing.expect_value(t, st.size(set_test_find("src", &view)), 4)
 	testing.expect_value(t, set_test_call(&c, cmd_sadd, []string{"SADD", "other", "2", "3", "5"}), ":3\r\n")
 	testing.expect_value(t, set_test_call(&c, cmd_sinterstore, []string{"SINTERSTORE", "src", "src", "other"}), ":2\r\n")
-	e, src, _ = set_lookup(set_test_bytes("src"), false)
+	e = db_find(set_test_bytes("src"))
 	testing.expect_value(t, e.expire_at, i64(0))
+	src := set_test_find("src", &view)
 	testing.expect(t, st.is_member(src, set_test_bytes("2")) && st.is_member(src, set_test_bytes("3")))
-	testing.expect_value(t, src.acct, st.memory_usage(src))
+	testing.expect(t, set_test_exact("src"))
 	set_test_call(&c, cmd_sadd, []string{"SADD", "src", "4", "5"})
 	set_test_call(&c, cmd_spop, []string{"SPOP", "src", "2"})
-	_, src, _ = set_lookup(set_test_bytes("src"), false)
+	src = set_test_find("src", &view)
 	testing.expect(t, src != nil)
 	testing.expect_value(t, st.size(src), 2)
-	testing.expect_value(t, src.acct, st.memory_usage(src))
+	testing.expect(t, set_test_exact("src"))
 	set_test_call(&c, cmd_spop, []string{"SPOP", "src", "10"})
 	testing.expect(t, db_find(set_test_bytes("src")) == nil)
 	testing.expect_value(t, set_test_call(&c, cmd_sdiffstore, []string{"SDIFFSTORE", "other", "other", "other"}), ":0\r\n")
@@ -81,23 +115,21 @@ set_aliases_pop_and_accounting :: proc(t: ^testing.T) {
 		set_test_call(&c, cmd_sadd, arguments)
 	}
 	set_test_call(&c, cmd_spop, []string{"SPOP", "large", "65"})
-	_, large, _ := set_lookup(set_test_bytes("large"), false)
-	testing.expect_value(t, st.size(large), 5)
-	testing.expect_value(t, large.acct, st.memory_usage(large))
+	testing.expect_value(t, st.size(set_test_find("large", &view)), 5)
+	testing.expect(t, set_test_exact("large"))
 	set_test_call(&c, cmd_sadd, []string{"SADD", "copy-src", "a", "b", "01"})
 	source_entry := db_find(set_test_bytes("copy-src"))
-	copy, _, copied := set_copy_dup(source_entry)
-	testing.expect(t, copied)
+	copy, extra, copied := set_copy_dup(source_entry)
+	testing.expect(t, copied && extra == FORM_PACKED)
 	copy_entry, _ := db_upsert(set_test_bytes("copy-dst"))
-	set_copy_attach(copy_entry, copy)
-	copy_set := cast(st.Set)copy
-	testing.expect_value(t, copy_set.acct, st.memory_usage(copy_set))
+	set_copy_attach(copy_entry, copy, extra)
+	testing.expect(t, set_test_exact("copy-dst"))
 	testing.expect(t, db_move(&dbs[0], &dbs[1], set_test_bytes("copy-dst")))
-	testing.expect(t, db_find_in(&dbs[1], set_test_bytes("copy-dst")) != nil)
-	_, source_set, _ := set_lookup(set_test_bytes("copy-src"), false)
-	st.add(source_set, set_test_bytes("independent"))
-	set_done(db_find(set_test_bytes("copy-src")), source_set)
-	testing.expect(t, !st.is_member(copy_set, set_test_bytes("independent")))
+	testing.expect(t, set_test_exact("copy-dst", &dbs[1]))
+	testing.expect_value(t, set_test_call(&c, cmd_sadd, []string{"SADD", "copy-src", "independent"}), ":1\r\n")
+	testing.expect(t, !st.is_member(set_test_find("copy-dst", &view, &dbs[1]), set_test_bytes("independent")))
+	testing.expect_value(t, dbs[1].heap_bytes, set_test_charge("copy-dst", &dbs[1]))
+	db_flush_in(&dbs[1], false)
 }
 
 @(test)
@@ -206,21 +238,21 @@ sadd_incoming_hint :: proc(t: ^testing.T) {
 	set_test_call(&c, cmd_sadd, []string{"SADD", "hint", "a", "b", "c"})
 	st.set_max_listpack_entries = 2
 	testing.expect_value(t, set_test_call(&c, cmd_sadd, []string{"SADD", "hint", "a"}), ":0\r\n")
-	_, pack, _ := set_lookup(set_test_bytes("hint"), false)
-	testing.expect_value(t, pack.encoding, .Listpack)
+	view: Object_View
+	testing.expect_value(t, set_test_find("hint", &view).encoding, .Listpack)
+	testing.expect(t, set_test_exact("hint"))
 	testing.expect_value(t, set_test_call(&c, cmd_sadd, []string{"SADD", "hint", "a", "b", "c"}), ":0\r\n")
-	_, pack, _ = set_lookup(set_test_bytes("hint"), false)
-	testing.expect_value(t, pack.encoding, .Hashtable)
-	testing.expect_value(t, pack.acct, st.memory_usage(pack))
+	testing.expect_value(t, set_test_find("hint", &view).encoding, .Hashtable)
+	testing.expect(t, set_test_exact("hint"))
 	st.set_max_intset_entries = 512
 	set_test_call(&c, cmd_sadd, []string{"SADD", "int-hint", "1", "2", "3"})
 	st.set_max_intset_entries = 2
 	testing.expect_value(t, set_test_call(&c, cmd_sadd, []string{"SADD", "int-hint", "1"}), ":0\r\n")
-	_, integers, _ := set_lookup(set_test_bytes("int-hint"), false)
-	testing.expect_value(t, integers.encoding, .Intset)
+	testing.expect_value(t, set_test_find("int-hint", &view).encoding, .Intset)
+	testing.expect(t, set_test_exact("int-hint"))
 	testing.expect_value(t, set_test_call(&c, cmd_sadd, []string{"SADD", "int-hint", "1", "2", "3"}), ":0\r\n")
-	_, integers, _ = set_lookup(set_test_bytes("int-hint"), false)
-	testing.expect_value(t, integers.encoding, .Hashtable)
+	testing.expect_value(t, set_test_find("int-hint", &view).encoding, .Hashtable)
+	testing.expect(t, set_test_exact("int-hint"))
 }
 
 @(test)
@@ -253,11 +285,12 @@ spop_detachment_accounting :: proc(t: ^testing.T) {
 	defer runtime.heap_free(c.wbuf)
 	reply := set_test_call(&c, cmd_spop, []string{"SPOP", "detach", "250"})
 	testing.expect_value(t, reply[:6], "*250\r\n")
-	_, remaining, _ := set_lookup(set_test_bytes("detach"), false)
+	view: Object_View
+	remaining := set_test_find("detach", &view)
 	testing.expect_value(t, st.size(remaining), 6)
 	testing.expect_value(t, remaining.encoding, .Listpack)
-	testing.expect_value(t, remaining.acct, st.memory_usage(remaining))
-	testing.expect_value(t, db_cur.heap_bytes, before - old_charge + remaining.acct)
+	testing.expect(t, set_test_exact("detach"))
+	testing.expect_value(t, db_cur.heap_bytes, before - old_charge + set_test_charge("detach"))
 	_, retired_after, _ := st.maintenance_memory()
 	testing.expect(t, retired_after >= retired_before + 8192)
 }
@@ -278,7 +311,8 @@ set_intset_boundary_pop_order :: proc(t: ^testing.T) {
 	testing.expect_value(t, reply[:4], "*5\r\n")
 	position := 4
 	previous := min(i64)
-	_, remaining, _ := set_lookup(set_test_bytes("boundary"), false)
+	view: Object_View
+	remaining := set_test_find("boundary", &view)
 	testing.expect_value(t, st.size(remaining), 1)
 	for _ in 0 ..< 5 {
 		testing.expect_value(t, reply[position], u8('$'))
@@ -328,9 +362,10 @@ set_full_pop_order :: proc(t: ^testing.T) {
 			set_test_call(&c, cmd_sadd, arguments[:])
 			delete(arguments)
 			set_test_call(&c, cmd_srem, []string{"SREM", "all-pop", "__marker__"})
-			_, source, _ := set_lookup(set_test_bytes("all-pop"), false)
-			testing.expect_value(t, source.encoding, .Listpack)
-			before, charge := db_cur.heap_bytes, source.acct
+			view: Object_View
+			testing.expect_value(t, set_test_find("all-pop", &view).encoding, .Listpack)
+			testing.expect(t, set_test_exact("all-pop"))
+			before, charge := db_cur.heap_bytes, set_test_charge("all-pop")
 			buffer: [21]u8
 			length := format_u64(raw_data(buffer[:]), u64(len(fixture.members) + extra))
 			reply := set_test_call(&c, cmd_spop, []string{"SPOP", "all-pop", string(buffer[:length])})
@@ -393,9 +428,9 @@ smove_notification_order :: proc(t: ^testing.T) {
 			set_test_notification_frame(&expected, protocol, "__keyevent@0__:sadd", "event-dst")
 			testing.expect_value(t, string(subscriber.wbuf[:subscriber.wlen]), string(expected[:]))
 			delete(expected)
-			_, destination, _ := set_lookup(set_test_bytes("event-dst"), false)
-			testing.expect_value(t, destination.acct, st.memory_usage(destination))
-			testing.expect_value(t, st.size(destination), 1)
+			view: Object_View
+			testing.expect(t, set_test_exact("event-dst"))
+			testing.expect_value(t, st.size(set_test_find("event-dst", &view)), 1)
 			testing.expect_value(t, db_find(set_test_bytes("event-src")) == nil, empty)
 		}
 		notify_apply({})
@@ -421,26 +456,198 @@ smove_alias_duplicate_wrongtype :: proc(t: ^testing.T) {
 	defer runtime.heap_free(c.wbuf)
 	set_test_call(&c, cmd_sadd, []string{"SADD", "move-src", "a", "b"})
 	set_test_call(&c, cmd_sadd, []string{"SADD", "move-dst", "a"})
-	source_entry, source, _ := set_lookup(set_test_bytes("move-src"), false)
-	entry_set_expire(source_entry, 2500000000000)
-	destination_entry, destination, _ := set_lookup(set_test_bytes("move-dst"), false)
-	entry_set_expire(destination_entry, 2500000000001)
+	entry_set_expire(db_find(set_test_bytes("move-src")), 2500000000000)
+	entry_set_expire(db_find(set_test_bytes("move-dst")), 2500000000001)
+	view: Object_View
 	testing.expect_value(t, set_test_call(&c, cmd_smove, []string{"SMOVE", "move-src", "move-src", "a"}), ":1\r\n")
 	testing.expect_value(t, set_test_call(&c, cmd_smove, []string{"SMOVE", "move-src", "move-src", "absent"}), ":0\r\n")
-	testing.expect_value(t, st.size(source), 2)
+	testing.expect_value(t, st.size(set_test_find("move-src", &view)), 2)
 	testing.expect_value(t, set_test_call(&c, cmd_smove, []string{"SMOVE", "move-src", "move-dst", "a"}), ":1\r\n")
-	testing.expect_value(t, st.size(source), 1)
-	testing.expect_value(t, st.size(destination), 1)
+	testing.expect_value(t, st.size(set_test_find("move-src", &view)), 1)
+	testing.expect_value(t, st.size(set_test_find("move-dst", &view)), 1)
 	testing.expect_value(t, db_find(set_test_bytes("move-src")).expire_at, i64(2500000000000))
 	testing.expect_value(t, db_find(set_test_bytes("move-dst")).expire_at, i64(2500000000001))
 	db_set(set_test_bytes("move-wrong"), set_test_bytes("string"), 0)
 	testing.expect_value(t, set_test_call(&c, cmd_smove, []string{"SMOVE", "move-src", "move-wrong", "b"}), "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
-	testing.expect(t, st.is_member(source, set_test_bytes("b")))
+	testing.expect(t, st.is_member(set_test_find("move-src", &view), set_test_bytes("b")))
 	testing.expect_value(t, set_test_call(&c, cmd_smove, []string{"SMOVE", "move-src", "move-wrong", "absent"}), "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
 	testing.expect_value(t, set_test_call(&c, cmd_smove, []string{"SMOVE", "move-missing", "move-wrong", "b"}), ":0\r\n")
 	testing.expect_value(t, set_test_call(&c, cmd_smove, []string{"SMOVE", "move-src", "move-dst", "b"}), ":1\r\n")
 	testing.expect(t, db_find(set_test_bytes("move-src")) == nil)
-	_, destination, _ = set_lookup(set_test_bytes("move-dst"), false)
-	testing.expect_value(t, st.size(destination), 2)
-	testing.expect_value(t, destination.acct, st.memory_usage(destination))
+	testing.expect_value(t, st.size(set_test_find("move-dst", &view)), 2)
+	testing.expect(t, set_test_exact("move-dst"))
+}
+
+set_test_heap_sum :: proc(keys: []string) -> (total: int) {
+	for key in keys {
+		total += set_test_charge(key)
+	}
+	return
+}
+
+@(test)
+set_direct_forms_and_accounting :: proc(t: ^testing.T) {
+	if len(dbs) == 0 {
+		db_init()
+	}
+	db_cur = &dbs[0]
+	db_flush_all()
+	defer set_test_cleanup()
+	c := Conn{fd = -1, db = db_cur, resp = 2, wcap = 65536}
+	c.wbuf = cast([^]u8)runtime.heap_alloc(c.wcap)
+	defer runtime.heap_free(c.wbuf)
+	used, heap, objects := db_used_memory, db_cur.heap_bytes, db_cur.heap_objs
+	testing.expect_value(t, set_test_call(&c, cmd_sadd, []string{"SADD", "forms", "1", "2", "3"}), ":3\r\n")
+	e := db_find(set_test_bytes("forms"))
+	testing.expect_value(t, e.kp.small.tag.val_form, u8(FORM_INTSET))
+	testing.expect_value(t, entry_type(e), Obj_Type.Set)
+	testing.expect_value(t, entry_obj_encoding(e), Obj_Encoding.Intset)
+	testing.expect(t, entry_object(e, .Set) == nil && e.val == nil)
+	testing.expect(t, set_test_exact("forms"))
+	testing.expect_value(t, db_cur.heap_objs, objects + 1)
+	testing.expect_value(t, db_cur.heap_bytes - heap, set_test_charge("forms"))
+	testing.expect_value(t, db_used_memory - used, set_test_charge("forms"))
+	testing.expect_value(t, entry_memory(e), set_test_charge("forms"))
+	testing.expect_value(t, set_test_call(&c, cmd_sadd, []string{"SADD", "forms", "x"}), ":1\r\n")
+	e = db_find(set_test_bytes("forms"))
+	testing.expect_value(t, e.kp.small.tag.val_form, u8(FORM_PACKED))
+	testing.expect_value(t, entry_obj_encoding(e), Obj_Encoding.Listpack)
+	testing.expect(t, set_test_exact("forms"))
+	testing.expect_value(t, db_cur.heap_bytes - heap, set_test_charge("forms"))
+	long := "0123456789012345678901234567890123456789012345678901234567890123456789"
+	testing.expect_value(t, set_test_call(&c, cmd_sadd, []string{"SADD", "forms", long}), ":1\r\n")
+	e = db_find(set_test_bytes("forms"))
+	testing.expect_value(t, e.kp.small.tag.val_form, u8(FORM_OBJECT))
+	testing.expect_value(t, entry_obj_encoding(e), Obj_Encoding.Hashtable)
+	testing.expect(t, set_test_exact("forms"))
+	testing.expect_value(t, db_cur.heap_objs, objects + 1)
+	testing.expect_value(t, db_cur.heap_bytes - heap, set_test_charge("forms"))
+	testing.expect_value(t, db_used_memory - used, set_test_charge("forms"))
+	view: Object_View
+	testing.expect_value(t, st.size(set_test_find("forms", &view)), 5)
+	db_remove(set_test_bytes("forms"))
+	testing.expect_value(t, db_cur.heap_objs, objects)
+	testing.expect_value(t, db_cur.heap_bytes, heap)
+	testing.expect_value(t, db_used_memory, used)
+	set_test_call(&c, cmd_sadd, []string{"SADD", "gone", "a", "b"})
+	testing.expect_value(t, set_test_call(&c, cmd_srem, []string{"SREM", "gone", "a", "b"}), ":2\r\n")
+	testing.expect(t, db_find(set_test_bytes("gone")) == nil)
+	testing.expect_value(t, db_cur.heap_bytes, heap)
+	testing.expect_value(t, db_used_memory, used)
+	set_test_call(&c, cmd_sadd, []string{"SADD", "moved", "a", "b"})
+	charge := set_test_charge("moved")
+	other_heap := dbs[1].heap_bytes
+	testing.expect(t, db_move(&dbs[0], &dbs[1], set_test_bytes("moved")))
+	testing.expect_value(t, dbs[1].heap_bytes - other_heap, charge)
+	testing.expect_value(t, db_cur.heap_bytes, heap)
+	testing.expect(t, set_test_exact("moved", &dbs[1]))
+	db_flush_all()
+	testing.expect_value(t, db_used_memory, used)
+}
+
+@(test)
+set_write_guard_lifecycle :: proc(t: ^testing.T) {
+	if len(dbs) == 0 {
+		db_init()
+	}
+	db_cur = &dbs[0]
+	db_flush_all()
+	defer set_test_cleanup()
+	c := Conn{fd = -1, db = db_cur, resp = 2, wcap = 65536}
+	c.wbuf = cast([^]u8)runtime.heap_alloc(c.wcap)
+	defer runtime.heap_free(c.wbuf)
+	set_test_call(&c, cmd_sadd, []string{"SADD", "guard", "a", "b"})
+	w: Set_Write
+	s := set_write_open(&w, db_find(set_test_bytes("guard")))
+	testing.expect(t, w.direct && s == &w.obj && set_write_intact(&w))
+	st.add(s, set_test_bytes("c"))
+	when ODIN_DEBUG {
+		testing.expect(t, !set_write_intact(&w))
+	}
+	set_write_commit(&w)
+	testing.expect(t, set_write_intact(&w) && set_test_exact("guard"))
+	view: Object_View
+	testing.expect_value(t, st.size(set_test_find("guard", &view)), 3)
+	created: Set_Write
+	fresh := set_write_create(&created, set_test_bytes("q"), 1)
+	st.add(fresh, set_test_bytes("q"))
+	when ODIN_DEBUG {
+		testing.expect(t, !set_write_intact(&created))
+	}
+	e, _ := db_upsert(set_test_bytes("created"))
+	set_write_commit_new(&created, e)
+	testing.expect(t, set_write_intact(&created) && set_test_exact("created"))
+	wrapper := st.create(set_test_bytes("w1"), 1)
+	st.add(wrapper, set_test_bytes("w1"))
+	e, _ = db_upsert(set_test_bytes("wrapped"))
+	set_attach(e, wrapper)
+	testing.expect_value(t, db_find(set_test_bytes("wrapped")).kp.small.tag.val_form, u8(FORM_OBJECT))
+	keys := []string{"guard", "created", "wrapped"}
+	testing.expect_value(t, db_cur.heap_bytes, set_test_heap_sum(keys))
+	testing.expect_value(t, set_test_call(&c, cmd_sadd, []string{"SADD", "wrapped", "w2"}), ":1\r\n")
+	testing.expect_value(t, db_find(set_test_bytes("wrapped")).kp.small.tag.val_form, u8(FORM_PACKED))
+	testing.expect(t, set_test_exact("wrapped"))
+	testing.expect_value(t, db_cur.heap_bytes, set_test_heap_sum(keys))
+	adopted := st.create(set_test_bytes("1"), 1)
+	st.add(adopted, set_test_bytes("1"))
+	e, _ = db_upsert(set_test_bytes("adopted"))
+	set_object_adopt(e, adopted)
+	testing.expect_value(t, db_find(set_test_bytes("adopted")).kp.small.tag.val_form, u8(FORM_INTSET))
+	testing.expect(t, set_test_exact("adopted"))
+	loaded: st.Set_Object
+	st.create_into(&loaded, set_test_bytes("x"), 300)
+	testing.expect_value(t, loaded.encoding, st.Encoding.Hashtable)
+	obj, form := set_loaded_value(&loaded)
+	testing.expect_value(t, form, u8(0))
+	e, _ = db_upsert(set_test_bytes("big"))
+	set_copy_attach(e, obj, u64(form))
+	testing.expect(t, set_test_exact("big"))
+	testing.expect_value(t, db_cur.heap_bytes, set_test_heap_sum([]string{"guard", "created", "wrapped", "adopted", "big"}))
+}
+
+@(test)
+set_direct_pop_swap_and_dump :: proc(t: ^testing.T) {
+	if len(dbs) == 0 {
+		db_init()
+	}
+	db_cur = &dbs[0]
+	db_flush_all()
+	defer set_test_cleanup()
+	c := Conn{fd = -1, db = db_cur, resp = 2, wcap = 65536}
+	c.wbuf = cast([^]u8)runtime.heap_alloc(c.wcap)
+	defer runtime.heap_free(c.wbuf)
+	arguments := make([dynamic]string)
+	defer delete(arguments)
+	append(&arguments, "SADD", "swap")
+	names: [100][8]u8
+	for i in 0 ..< 100 {
+		n := format_u64(raw_data(names[i][1:]), u64(i))
+		names[i][0] = 'm'
+		append(&arguments, string(names[i][:n + 1]))
+	}
+	set_test_call(&c, cmd_sadd, arguments[:])
+	testing.expect_value(t, db_find(set_test_bytes("swap")).kp.small.tag.val_form, u8(FORM_PACKED))
+	reply := set_test_call(&c, cmd_spop, []string{"SPOP", "swap", "95"})
+	testing.expect_value(t, reply[:5], "*95\r\n")
+	view: Object_View
+	testing.expect_value(t, st.size(set_test_find("swap", &view)), 5)
+	testing.expect(t, set_test_exact("swap"))
+	testing.expect_value(t, db_cur.heap_bytes, set_test_charge("swap"))
+	reply = set_test_call(&c, cmd_dump, []string{"DUMP", "swap"})
+	testing.expect(t, len(reply) > 4 && reply[0] == '$')
+	first := make([]u8, len(reply))
+	defer delete(first)
+	copy(first, reply)
+	start := 1
+	for first[start] != '\r' {
+		start += 1
+	}
+	size, sized := parse_i64(first[1:start])
+	testing.expect(t, sized)
+	body := string(first[start + 2:start + 2 + int(size)])
+	testing.expect_value(t, set_test_call(&c, cmd_restore, []string{"RESTORE", "restored", "0", body}), "+OK\r\n")
+	testing.expect_value(t, db_find(set_test_bytes("restored")).kp.small.tag.val_form, u8(FORM_PACKED))
+	testing.expect(t, set_test_exact("restored"))
+	testing.expect_value(t, set_test_call(&c, cmd_dump, []string{"DUMP", "restored"}), string(first))
+	testing.expect_value(t, db_cur.heap_bytes, set_test_heap_sum([]string{"swap", "restored"}))
 }

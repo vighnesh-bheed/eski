@@ -5,6 +5,7 @@ import "base:runtime"
 import "core:sys/linux"
 import ht "hashtype"
 import lb "label"
+import lp "listpack"
 import ow "owner"
 import st "settype"
 import zt "zsettype"
@@ -384,6 +385,11 @@ val_release :: proc "contextless" (db: ^Db, kp: ^Key_Handle, vp: ^Val_Handle) {
 		db.heap_objs -= 1
 		db.heap_bytes -= held if labels_on else n
 		db_used_memory -= n
+	case FORM_PACKED, FORM_INTSET:
+		n := direct_value_release(rawptr(vp.ref.addr))
+		db.heap_objs -= 1
+		db.heap_bytes -= n
+		db_used_memory -= n
 	}
 	kp.small.tag.val_form = FORM_NONE
 	vp.bits &= u64(0xFF) << TALLY_SHIFT
@@ -522,7 +528,7 @@ key_restore :: proc "contextless" (db: ^Db, kp: ^Key_Handle, at: u64) {
 }
 
 key_set_deadline :: proc "contextless" (db: ^Db, kp: ^Key_Handle, vp: ^Val_Handle, at: i64) {
-	if at != 0 && kp.small.tag.val_form == FORM_OBJECT && search_active_in(db) {
+	if at != 0 && kp.small.tag.val_form >= FORM_OBJECT && search_active_in(db) {
 		if type := value_type(kp.small.tag.val_form, vp^); type == .Hash || type == .Json {
 			search_deadline_written(db, key_bytes(kp, &db.slab), type == .Json, at)
 		}
@@ -551,7 +557,7 @@ entry_load :: #force_inline proc "contextless" (e: ^Entry) #no_bounds_check {
 	vp := e.vp
 	form := e.kp.small.tag.val_form
 	switch {
-	case form == FORM_NONE || form == FORM_OBJECT:
+	case form == FORM_NONE || form >= FORM_OBJECT:
 		e.val = nil
 		e.cap = 0
 		e.raw_enc = false
@@ -729,7 +735,7 @@ entry_set_encoding :: proc "contextless" (e: ^Entry, enc: Obj_Encoding) #no_boun
 		e.raw_enc = enc == .Raw
 		return
 	}
-	if form == FORM_OBJECT {
+	if form >= FORM_OBJECT {
 		return
 	}
 	if enc != .Raw && small_encoding(e.val) == enc {
@@ -898,7 +904,7 @@ entry_heap_open :: proc "contextless" (e: ^Entry, exact: bool) {
 		e.cap = bs.cap
 		return
 	}
-	if form == FORM_NONE || form == FORM_OBJECT {
+	if form == FORM_NONE || form >= FORM_OBJECT {
 		e.val = nil
 		e.cap = 0
 		return
@@ -1039,6 +1045,78 @@ entry_object :: #force_inline proc "contextless" (e: ^Entry, type: Obj_Type) -> 
 		return nil
 	}
 	return rawptr(e.vp.ref.addr)
+}
+
+Object_View :: struct #raw_union {
+	set: st.Set_Object,
+}
+
+#assert(size_of(Object_View) == 40)
+
+entry_object_read :: proc "contextless" (e: ^Entry, type: Obj_Type, view: ^Object_View) -> rawptr {
+	form := e.kp.small.tag.val_form
+	if form < FORM_OBJECT || value_type(form, e.vp^) != type {
+		return nil
+	}
+	if form == FORM_OBJECT {
+		return rawptr(e.vp.ref.addr)
+	}
+	return handle_view(form, e.vp^, view)
+}
+
+handle_view :: proc "contextless" (form: u8, vh: Val_Handle, view: ^Object_View) -> rawptr {
+	#partial switch vh.slab.info.type {
+	case .Set:
+		view.set = {data = ([^]u8)(rawptr(vh.ref.addr)), encoding = st.Encoding.Intset if form == FORM_INTSET else st.Encoding.Listpack}
+		return &view.set
+	}
+	return nil
+}
+
+entry_is_direct :: #force_inline proc "contextless" (e: ^Entry) -> bool {
+	return e.kp.small.tag.val_form > FORM_OBJECT
+}
+
+direct_value_bytes :: #force_inline proc "contextless" (buf: rawptr) -> int {
+	return lp.lp_malloc_size(buf)
+}
+
+direct_value_release :: proc "contextless" (buf: rawptr) -> int {
+	n := lp.lp_malloc_size(buf)
+	lp.lp_mem_free(buf)
+	return n
+}
+
+entry_direct_attach :: proc "contextless" (e: ^Entry, buf: rawptr, form: u8, type: Obj_Type, bytes: int) {
+	db := e.db
+	kp := e.kp
+	vp := e.vp
+	tally := vp.small.tally
+	when ODIN_DEBUG {
+		if labels_on || form <= FORM_OBJECT || buf == nil {
+			store_fatal("invalid direct value")
+		}
+	}
+	mc_meta_on_write(db, kp)
+	if kp.small.tag.val_form >= FORM_SLAB {
+		val_release(db, kp, vp)
+	}
+	vp.bits = u64(tally) << TALLY_SHIFT
+	vp.ref.addr = uintptr(buf)
+	vp.slab.info.type = type
+	kp.small.tag.val_form = form
+	db.heap_objs += 1
+	db.heap_bytes += bytes
+	db_used_memory += bytes
+	e.val = nil
+	e.cap = 0
+	e.raw_enc = false
+}
+
+slot_value_rewrite :: #force_inline proc "contextless" (db: ^Db, kp: ^Key_Handle, vp: ^Val_Handle, addr: rawptr, form: u8, delta: int) {
+	vp.ref.addr = uintptr(addr)
+	kp.small.tag.val_form = form
+	object_account(db, delta)
 }
 
 object_account :: #force_inline proc "contextless" (db: ^Db, delta: int) {
@@ -1578,7 +1656,7 @@ keyspace_store_clear_lapsed :: proc(db: ^Db, key: []u8) {
 	}
 }
 
-keyspace_store_seed_object :: proc(db: ^Db, key: []u8) -> (object: rawptr, kind: Obj_Type, access_word: u32, expires: i64, eligible: bool) {
+keyspace_store_seed_object :: proc(db: ^Db, key: []u8, view: ^Object_View) -> (object: rawptr, kind: Obj_Type, access_word: u32, expires: i64, eligible: bool) {
 	l := lookup_make(key)
 	t, i := db_locate(db, &l)
 	if i < 0 {
@@ -1589,7 +1667,7 @@ keyspace_store_seed_object :: proc(db: ^Db, key: []u8) -> (object: rawptr, kind:
 		return nil, entry_type(e), 0, 0, false
 	}
 	kind = entry_type(e)
-	return entry_object(e, kind), kind, entry_access_word(e), e.expire_at, true
+	return entry_object_read(e, kind, view), kind, entry_access_word(e), e.expire_at, true
 }
 
 keyspace_store_string_copy :: proc(db: ^Db, key: []u8) -> bool {
@@ -1872,6 +1950,13 @@ db_move :: proc(src: ^Db, dst: ^Db, key: []u8) -> bool #no_bounds_check {
 		dst.heap_objs += 1
 		dst.heap_bytes += n
 		kp.small.tag.val_form = FORM_NONE
+	case FORM_PACKED, FORM_INTSET:
+		n := direct_value_bytes(rawptr(vh.ref.addr))
+		src.heap_objs -= 1
+		src.heap_bytes -= n
+		dst.heap_objs += 1
+		dst.heap_bytes += n
+		kp.small.tag.val_form = FORM_NONE
 	}
 	e.vp^ = vh
 	e.kp.small.tag.val_form = form
@@ -2075,6 +2160,8 @@ dead_free_range :: proc "contextless" (t: ^Table, from: int, to: int) -> (releas
 			case:
 				released += object_release(kind, rawptr(t.slots[i].val.ref.addr))
 			}
+		} else if kp.small.tag.val_form > FORM_OBJECT {
+			released += direct_value_release(rawptr(t.slots[i].val.ref.addr))
 		}
 	}
 	return
@@ -2728,6 +2815,9 @@ entry_obj_encoding :: proc "contextless" (e: ^Entry) -> Obj_Encoding {
 	}
 	if form == FORM_OBJECT {
 		return Obj_Encoding(keyspace_object_encoding(value_type(form, e.vp^), rawptr(e.vp.ref.addr)))
+	}
+	if form > FORM_OBJECT {
+		return Obj_Encoding.Intset if form == FORM_INTSET else Obj_Encoding.Listpack
 	}
 	return e.vp.slab.info.enc
 }

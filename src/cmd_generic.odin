@@ -401,7 +401,7 @@ copy_object_attach :: proc(dst: ^Entry, key: []u8, kind: Obj_Type, obj: rawptr, 
 	case .Hash:
 		hash_copy_attach(dst, key, obj, extra)
 	case .Set:
-		set_copy_attach(dst, obj)
+		set_copy_attach(dst, obj, extra)
 	case .List:
 		list_copy_attach(dst, obj)
 	case .Zset:

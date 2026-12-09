@@ -19,8 +19,8 @@
   "src/keyspace_labels.odin": "3e0e98fb24d67b6f0596fe464ea408dd6e2f95f5ff00900db88106b6c34038cb",
   "src/keyspace_labels_scan.odin": "9b4858371e2bf6dcb1f86656c1a5e16296eba5b39ae10423bd9745386358b779",
   "src/keyspace_labels_cmd.odin": "446b5a396194324f01b2a40a96078bc8ce9a02d20c770de3ecb3d98094c8d4c7",
-  "src/store.odin": "cee9550f54003bdfc778dc1f57477f6ca8cef11eef8c53c772aff77f150f5250",
-  "src/cmd_generic.odin": "70afe7e639e68cb2d93723b144f69642601dfad12ab7429da24fb2e6ced9653f",
+  "src/store.odin": "c97303ea206188abea6561694213002abdf0c24a67f0b9747e22f457d3b9936c",
+  "src/cmd_generic.odin": "6c7766861250fd037e7dd4232ce7738041f1bdc86b9a00b72ca981c0ed6b7120",
   "src/cmd_copy.odin": "9c632b0465e5b362577c71d9efdb2e7bd5fef304bba67bc4b92b045f6185c173",
   "src/cmd_string.odin": "5f3331baa186aef24cbc108a0b63efd8bac0ea6416414cc18c05f3cb69df93be",
   "src/dispatch.odin": "b4bdbecbd9f0b4a2c7cc75d8c47824e0d9ab8becfac206d08295e31d2c9f643b",
@@ -31,7 +31,7 @@
   "src/keyspace_owners_forget.odin": "274f1ee41ae267625ac0439498caa8057ab8cc886e2f0fd480d14ded97063520",
   "src/keyspace_owners_quota.odin": "f593e9913b8faf6330e086eff86f678d8d7054152328f675573a7b5cecfb6f80",
   "src/owner_commands.odin": "a6d32a1360ff6ce0380f2a0cf8155b747e63c6d16fdaab94635fb803a36de028",
-  "src/cmd_server.odin": "d06b945c065f90d7389b35ac280aa8152bf5511cba02d7295eb83b6e373122bc",
-  "src/cmd_persist.odin": "81a5f83e989651f15cbf51bc0fe8351a3ef4f7dedffb8c2f1c682430d19e5cf2",
+  "src/cmd_server.odin": "a308dcd0d100c3a524128f0f7f50f284cd4be6a8fa4be49b5c1ceca680a4967d",
+  "src/cmd_persist.odin": "3f767b806ea73e9ee4ccfe01801746c5522832000407f9dfc63f6e663caa9754",
   "src/persist_access.odin": "64d5a73ee36c947d13952b9e98ffe14bd4bcbe71022a46d48b272044adf6437b"
 }

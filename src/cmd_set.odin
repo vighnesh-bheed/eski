@@ -12,6 +12,8 @@ set_pop: st.Popped
 
 set_srcs: [dynamic]st.Set
 
+set_views: [dynamic]Object_View
+
 @(private = "file")
 set_commands := [?]Command {
 	{"sadd", cmd_sadd, -3},
@@ -34,6 +36,18 @@ set_commands := [?]Command {
 }
 
 set_resize_db_next: int
+
+Set_Write :: struct {
+	obj:    st.Set_Object,
+	s:      st.Set,
+	db:     ^Db,
+	kp:     ^Key_Handle,
+	vp:     ^Val_Handle,
+	seen:   u64,
+	direct: bool,
+	done:   bool,
+	open:   bool,
+}
 
 set_obj_encoding :: proc "contextless" (s: st.Set) -> Obj_Encoding {
 	switch s.encoding {
@@ -84,17 +98,156 @@ set_sync :: proc "contextless" (db: ^Db, s: st.Set) {
 	s.acct = n
 }
 
-set_done :: proc "contextless" (e: ^Entry, s: st.Set) {
-	set_sync(e.db, s)
-}
-
 set_attach :: proc "contextless" (e: ^Entry, s: st.Set) {
 	s.acct = st.memory_usage(s)
 	entry_object_attach(e, s, .Set, s.acct)
 	st.maintenance_bind(s, e.db.sctx)
 }
 
-set_lookup :: proc(key: []u8, read: bool) -> (e: ^Entry, s: st.Set, wrong: bool) {
+set_direct_eligible :: #force_inline proc "contextless" (s: st.Set) -> bool {
+	return !labels_on && s.encoding != .Hashtable
+}
+
+set_form :: #force_inline proc "contextless" (s: st.Set) -> u8 {
+	return FORM_INTSET if s.encoding == .Intset else FORM_PACKED
+}
+
+set_of :: #force_inline proc "contextless" (e: ^Entry, view: ^Object_View) -> st.Set {
+	return cast(st.Set)entry_object_read(e, .Set, view)
+}
+
+set_attach_value :: proc "contextless" (e: ^Entry, s: st.Set) {
+	if set_direct_eligible(s) {
+		entry_direct_attach(e, rawptr(s.data), set_form(s), .Set, st.storage_memory(s))
+		return
+	}
+	h := st.object_new(s.encoding)
+	h^ = s^
+	set_attach(e, h)
+}
+
+set_object_adopt :: proc "contextless" (e: ^Entry, h: st.Set) {
+	if !set_direct_eligible(h) {
+		set_attach(e, h)
+		return
+	}
+	v := h^
+	st.object_free(h)
+	set_attach_value(e, &v)
+}
+
+set_loaded_value :: proc "contextless" (s: st.Set) -> (obj: rawptr, form: u8) {
+	if set_direct_eligible(s) {
+		return rawptr(s.data), set_form(s)
+	}
+	h := st.object_new(s.encoding)
+	h^ = s^
+	return h, 0
+}
+
+set_write_open :: proc "contextless" (w: ^Set_Write, e: ^Entry) -> st.Set {
+	w.db, w.kp, w.vp = e.db, e.kp, e.vp
+	w.done = false
+	form := e.kp.small.tag.val_form
+	if form == FORM_OBJECT {
+		w.s = cast(st.Set)rawptr(e.vp.ref.addr)
+		w.direct = false
+	} else {
+		w.obj = {data = ([^]u8)(rawptr(e.vp.ref.addr)), encoding = st.Encoding.Intset if form == FORM_INTSET else st.Encoding.Listpack}
+		w.obj.acct = st.storage_memory(&w.obj)
+		w.s = &w.obj
+		w.direct = true
+	}
+	set_write_mark(w)
+	return w.s
+}
+
+set_write_create :: proc "contextless" (w: ^Set_Write, first: []u8, size_hint: int) -> st.Set {
+	st.create_into(&w.obj, first, size_hint)
+	w.s = &w.obj
+	w.db, w.kp, w.vp = nil, nil, nil
+	w.direct = true
+	w.done = false
+	set_write_mark(w)
+	return w.s
+}
+
+@(private = "file")
+set_write_mark :: #force_inline proc "contextless" (w: ^Set_Write) {
+	when ODIN_DEBUG {
+		w.open = true
+		w.seen = set_write_digest(w.s)
+	}
+}
+
+set_write_digest :: proc "contextless" (s: st.Set) -> u64 {
+	h := u64(uintptr(rawptr(s.data))) ~ u64(uintptr(s.table)) << 1 ~ u64(s.encoding) << 59
+	switch s.encoding {
+	case .Intset, .Listpack:
+		h ~= hash_bytes(st.raw_bytes(s))
+	case .Hashtable:
+		h ~= u64(s.table.count) * 0x9E3779B97F4A7C15 ~ u64(s.blob_content)
+	}
+	return h
+}
+
+set_write_intact :: proc "contextless" (w: ^Set_Write) -> bool {
+	return !w.open || w.done || set_write_digest(w.s) == w.seen
+}
+
+set_write_close :: #force_inline proc "contextless" (w: ^Set_Write) {
+	when ODIN_DEBUG {
+		if !set_write_intact(w) {
+			store_fatal("a set changed without a commit")
+		}
+	}
+}
+
+set_write_commit :: proc "contextless" (w: ^Set_Write) {
+	if w.done {
+		return
+	}
+	w.done = true
+	when ODIN_DEBUG {
+		if w.kp == nil || (w.direct && labels_on) {
+			store_fatal("invalid set commit")
+		}
+	}
+	s := w.s
+	if !w.direct {
+		set_sync(w.db, s)
+		if set_direct_eligible(s) {
+			slot_value_rewrite(w.db, w.kp, w.vp, rawptr(s.data), set_form(s), st.storage_memory(s) - s.acct)
+			st.object_free(s)
+		}
+		return
+	}
+	if set_direct_eligible(s) {
+		n := st.storage_memory(s)
+		slot_value_rewrite(w.db, w.kp, w.vp, rawptr(s.data), set_form(s), n - s.acct)
+		s.acct = n
+		return
+	}
+	h := st.object_new(s.encoding)
+	h^ = s^
+	n := st.memory_usage(h)
+	slot_value_rewrite(w.db, w.kp, w.vp, h, FORM_OBJECT, n - s.acct)
+	h.acct = n
+	st.maintenance_bind(h, w.db.sctx)
+}
+
+set_write_commit_new :: proc "contextless" (w: ^Set_Write, e: ^Entry) {
+	w.done = true
+	set_attach_value(e, w.s)
+}
+
+set_write_replace :: proc "contextless" (w: ^Set_Write, keeper: st.Set) {
+	slot := Entry{db = w.db, kp = w.kp, vp = w.vp}
+	set_write_commit(w)
+	set_attach_value(&slot, keeper)
+}
+
+set_lookup :: proc(key: []u8, read: bool, view: ^Object_View) -> (e: ^Entry, s: st.Set, wrong: bool) {
 	e = db_find_read(key) if read else db_find(key)
 	if e == nil {
 		return
@@ -102,7 +255,18 @@ set_lookup :: proc(key: []u8, read: bool) -> (e: ^Entry, s: st.Set, wrong: bool)
 	if entry_type(e) != .Set {
 		return e, nil, true
 	}
-	return e, cast(st.Set)entry_object(e, .Set), false
+	return e, set_of(e, view), false
+}
+
+set_lookup_write :: proc(key: []u8, w: ^Set_Write) -> (e: ^Entry, s: st.Set, wrong: bool) {
+	e = db_find(key)
+	if e == nil {
+		return
+	}
+	if entry_type(e) != .Set {
+		return e, nil, true
+	}
+	return e, set_write_open(w, e), false
 }
 
 reply_set_value :: proc(c: ^Conn, v: st.Member) {
@@ -125,6 +289,7 @@ reply_set_members :: proc(c: ^Conn, s: st.Set) {
 set_scratch_trim :: proc() {
 	clear(&set_vals)
 	clear(&set_srcs)
+	clear(&set_views)
 	st.popped_reset(&set_pop)
 	if cap(set_vals) > 65536 {
 		delete(set_vals)
@@ -133,6 +298,10 @@ set_scratch_trim :: proc() {
 	if cap(set_srcs) > 65536 {
 		delete(set_srcs)
 		set_srcs = nil
+	}
+	if cap(set_views) > 65536 {
+		delete(set_views)
+		set_views = nil
 	}
 	if cap(set_pop.arena) > 1 << 20 {
 		delete(set_pop.arena)
@@ -145,17 +314,23 @@ set_scratch_trim :: proc() {
 }
 
 set_sort_len :: proc(e: ^Entry) -> i64 {
-	if e == nil || entry_type(e) != .Set {
+	if e == nil {
 		return 0
 	}
-	return i64(st.size(cast(st.Set)entry_object(e, .Set)))
+	view: Object_View
+	return i64(st.size(set_of(e, &view)))
 }
 
 set_sort_load :: proc(e: ^Entry) {
-	if e == nil || entry_type(e) != .Set {
+	if e == nil {
 		return
 	}
-	it := st.iterator(cast(st.Set)entry_object(e, .Set))
+	view: Object_View
+	s := set_of(e, &view)
+	if s == nil {
+		return
+	}
+	it := st.iterator(s)
 	for {
 		value, ok := st.next(&it)
 		if !ok {
@@ -167,28 +342,38 @@ set_sort_load :: proc(e: ^Entry) {
 }
 
 set_copy_dup :: proc(src: ^Entry) -> (obj: rawptr, extra: u64, ok: bool) {
-	if entry_type(src) != .Set {
+	view: Object_View
+	s := set_of(src, &view)
+	if s == nil {
 		return nil, 0, false
 	}
-	return st.dup(cast(st.Set)entry_object(src, .Set)), 0, true
+	copy: st.Set_Object
+	st.dup_into(s, &copy)
+	form: u8
+	obj, form = set_loaded_value(&copy)
+	return obj, u64(form), true
 }
 
-set_copy_attach :: proc(dst: ^Entry, obj: rawptr) {
-	set_attach(dst, cast(st.Set)obj)
+set_copy_attach :: proc(dst: ^Entry, obj: rawptr, extra: u64) {
+	if extra > FORM_OBJECT {
+		entry_direct_attach(dst, obj, u8(extra), .Set, direct_value_bytes(obj))
+		return
+	}
+	set_object_adopt(dst, cast(st.Set)obj)
 }
 
 cmd_sadd :: proc(c: ^Conn, argv: [][]u8) {
 	pst.dirty_explicit = true
 	key := argv[1]
-	e, s, wrong := set_lookup(key, false)
+	w: Set_Write
+	defer set_write_close(&w)
+	e, s, wrong := set_lookup_write(key, &w)
 	if wrong {
 		reply_wrongtype(c)
 		return
 	}
 	if s == nil {
-		s = st.create(argv[2], len(argv) - 2)
-		e, _ = db_upsert(key)
-		set_attach(e, s)
+		s = set_write_create(&w, argv[2], len(argv) - 2)
 	} else {
 		st.maybe_convert(s, len(argv) - 2)
 	}
@@ -197,7 +382,12 @@ cmd_sadd :: proc(c: ^Conn, argv: [][]u8) {
 		added += int(st.add(s, member))
 	}
 	pst.dirty += i64(added)
-	set_done(e, s)
+	if e == nil {
+		e, _ = db_upsert(key)
+		set_write_commit_new(&w, e)
+	} else {
+		set_write_commit(&w)
+	}
 	if added > 0 {
 		signal_key(key)
 		notify(.Set, "sadd", key)
@@ -208,7 +398,9 @@ cmd_sadd :: proc(c: ^Conn, argv: [][]u8) {
 cmd_srem :: proc(c: ^Conn, argv: [][]u8) {
 	pst.dirty_explicit = true
 	key := argv[1]
-	e, s, wrong := set_lookup(key, false)
+	w: Set_Write
+	defer set_write_close(&w)
+	_, s, wrong := set_lookup_write(key, &w)
 	if wrong {
 		reply_wrongtype(c)
 		return
@@ -221,8 +413,8 @@ cmd_srem :: proc(c: ^Conn, argv: [][]u8) {
 	}
 	pst.dirty += i64(removed)
 	if removed > 0 {
-		set_done(e, s)
 		empty := st.size(s) == 0
+		set_write_commit(&w)
 		if empty {
 			db_remove(key)
 		}
@@ -238,7 +430,8 @@ cmd_srem :: proc(c: ^Conn, argv: [][]u8) {
 cmd_smove :: proc(c: ^Conn, argv: [][]u8) {
 	pst.dirty_explicit = true
 	source, destination, member := argv[1], argv[2], argv[3]
-	_, src, wrong := set_lookup(source, false)
+	source_view, destination_view: Object_View
+	_, src, wrong := set_lookup(source, false, &source_view)
 	if wrong {
 		reply_wrongtype(c)
 		return
@@ -247,7 +440,7 @@ cmd_smove :: proc(c: ^Conn, argv: [][]u8) {
 		reply_int(c, 0)
 		return
 	}
-	de, dst, bad := set_lookup(destination, false)
+	_, dst, bad := set_lookup(destination, false, &destination_view)
 	if bad {
 		reply_wrongtype(c)
 		return
@@ -260,10 +453,12 @@ cmd_smove :: proc(c: ^Conn, argv: [][]u8) {
 		reply_int(c, 1)
 		return
 	}
+	ws: Set_Write
+	defer set_write_close(&ws)
+	src = set_write_open(&ws, db_find(source))
 	st.remove(src, member)
-	se := db_find(source)
-	set_done(se, src)
 	empty := st.size(src) == 0
+	set_write_commit(&ws)
 	if empty {
 		db_remove(source)
 	}
@@ -272,16 +467,23 @@ cmd_smove :: proc(c: ^Conn, argv: [][]u8) {
 	if empty {
 		notify(.Generic, "del", source)
 	}
+	wd: Set_Write
+	defer set_write_close(&wd)
+	de: ^Entry
 	if dst == nil {
-		dst = st.create(member, 1)
-		de, _ = db_upsert(destination)
-		set_attach(de, dst)
+		dst = set_write_create(&wd, member, 1)
 	} else {
 		de = db_find(destination)
+		dst = set_write_open(&wd, de)
 	}
 	added := st.add(dst, member)
 	pst.dirty += 1 + i64(added)
-	set_done(de, dst)
+	if de == nil {
+		de, _ = db_upsert(destination)
+		set_write_commit_new(&wd, de)
+	} else {
+		set_write_commit(&wd)
+	}
 	if added {
 		signal_key(destination)
 		notify(.Set, "sadd", destination)
@@ -290,7 +492,8 @@ cmd_smove :: proc(c: ^Conn, argv: [][]u8) {
 }
 
 cmd_sismember :: proc(c: ^Conn, argv: [][]u8) {
-	_, s, wrong := set_lookup(argv[1], true)
+	view: Object_View
+	_, s, wrong := set_lookup(argv[1], true, &view)
 	if wrong {
 		reply_wrongtype(c)
 		return
@@ -299,7 +502,8 @@ cmd_sismember :: proc(c: ^Conn, argv: [][]u8) {
 }
 
 cmd_smismember :: proc(c: ^Conn, argv: [][]u8) {
-	_, s, wrong := set_lookup(argv[1], true)
+	view: Object_View
+	_, s, wrong := set_lookup(argv[1], true, &view)
 	if wrong {
 		reply_wrongtype(c)
 		return
@@ -311,7 +515,8 @@ cmd_smismember :: proc(c: ^Conn, argv: [][]u8) {
 }
 
 cmd_scard :: proc(c: ^Conn, argv: [][]u8) {
-	_, s, wrong := set_lookup(argv[1], true)
+	view: Object_View
+	_, s, wrong := set_lookup(argv[1], true, &view)
 	if wrong {
 		reply_wrongtype(c)
 		return
@@ -329,7 +534,9 @@ spop_with_count :: proc(c: ^Conn, argv: [][]u8) {
 		reply_error(c, "ERR value is out of range, must be positive")
 		return
 	}
-	e, s, wrong := set_lookup(argv[1], false)
+	w: Set_Write
+	defer set_write_close(&w)
+	_, s, wrong := set_lookup_write(argv[1], &w)
 	if wrong {
 		reply_wrongtype(c)
 		return
@@ -344,8 +551,9 @@ spop_with_count :: proc(c: ^Conn, argv: [][]u8) {
 	all := int(n) == st.size(s)
 	if all {
 		sources := []st.Set{s}
-		reply_set_object := st.union_diff(sources, .Union)
-		it := st.iterator(reply_set_object)
+		snapshot: st.Set_Object
+		st.union_diff_into(sources, .Union, &snapshot)
+		it := st.iterator(&snapshot)
 		for {
 			value, ok := st.next(&it)
 			if !ok {
@@ -353,20 +561,18 @@ spop_with_count :: proc(c: ^Conn, argv: [][]u8) {
 			}
 			st.popped_push(&set_pop, value)
 		}
-		st.destroy(reply_set_object)
+		st.release_storage(&snapshot)
 	} else {
-		replacement := st.spop_count(s, int(n), &set_pop)
-		if replacement != nil {
-			set_done(e, s)
-			set_attach(e, replacement)
-			s = replacement
+		keeper: st.Set_Object
+		if st.spop_count_into(s, int(n), &set_pop, &keeper) {
+			set_write_replace(&w, &keeper)
 		}
 	}
 	for index in 0 ..< st.popped_len(&set_pop) {
 		reply_set_value(c, st.popped_get(&set_pop, index))
 	}
+	set_write_commit(&w)
 	if all {
-		set_done(e, s)
 		db_remove(argv[1])
 		signal_key(argv[1])
 		notify(.Set, "spop", argv[1])
@@ -374,7 +580,6 @@ spop_with_count :: proc(c: ^Conn, argv: [][]u8) {
 		st.popped_reset(&set_pop)
 		return
 	}
-	set_done(e, s)
 	signal_key(argv[1])
 	notify(.Set, "spop", argv[1])
 	st.popped_reset(&set_pop)
@@ -390,7 +595,9 @@ cmd_spop :: proc(c: ^Conn, argv: [][]u8) {
 		spop_with_count(c, argv)
 		return
 	}
-	e, s, wrong := set_lookup(argv[1], false)
+	w: Set_Write
+	defer set_write_close(&w)
+	_, s, wrong := set_lookup_write(argv[1], &w)
 	if wrong {
 		reply_wrongtype(c)
 		return
@@ -403,8 +610,8 @@ cmd_spop :: proc(c: ^Conn, argv: [][]u8) {
 	st.pop_random(s, &set_pop)
 	pst.dirty += 1
 	reply_set_value(c, st.popped_get(&set_pop, 0))
-	set_done(e, s)
 	empty := st.size(s) == 0
+	set_write_commit(&w)
 	if empty {
 		db_remove(argv[1])
 	}
@@ -426,7 +633,8 @@ srandmember_with_count :: proc(c: ^Conn, argv: [][]u8) {
 		reply_error(c, SRANDMEMBER_RANGE_ERROR)
 		return
 	}
-	_, s, wrong := set_lookup(argv[1], true)
+	view: Object_View
+	_, s, wrong := set_lookup(argv[1], true, &view)
 	if wrong {
 		reply_wrongtype(c)
 		return
@@ -467,7 +675,8 @@ cmd_srandmember :: proc(c: ^Conn, argv: [][]u8) {
 		srandmember_with_count(c, argv)
 		return
 	}
-	_, s, wrong := set_lookup(argv[1], true)
+	view: Object_View
+	_, s, wrong := set_lookup(argv[1], true, &view)
 	if wrong {
 		reply_wrongtype(c)
 		return
@@ -481,8 +690,9 @@ cmd_srandmember :: proc(c: ^Conn, argv: [][]u8) {
 
 set_gather :: proc(c: ^Conn, keys: [][]u8) -> (ok: bool, empty: int) {
 	clear(&set_srcs)
-	for key in keys {
-		_, s, wrong := set_lookup(key, true)
+	resize(&set_views, len(keys))
+	for key, index in keys {
+		_, s, wrong := set_lookup(key, true, &set_views[index])
 		if wrong {
 			reply_wrongtype(c)
 			clear(&set_srcs)
@@ -508,12 +718,12 @@ set_store_result :: proc(c: ^Conn, key: []u8, d: st.Set, event: string) {
 	pst.dirty_explicit = true
 	n := st.size(d)
 	if n == 0 {
-		st.destroy(d)
+		st.release_storage(d)
 		set_store_delete(key)
 	} else {
 		pst.dirty += 1
 		e, _ := db_upsert(key)
-		set_attach(e, d)
+		set_attach_value(e, d)
 		entry_set_expire(e, 0)
 		signal_key(key)
 		notify(.Set, event, key)
@@ -528,9 +738,10 @@ sinter_generic :: proc(c: ^Conn, keys: [][]u8, dstkey: []u8, store: bool) {
 		return
 	}
 	if store {
-		result := st.inter_store(set_srcs[:])
+		result: st.Set_Object
+		st.inter_store_into(set_srcs[:], &result)
 		clear(&set_srcs)
-		set_store_result(c, dstkey, result, "sinterstore")
+		set_store_result(c, dstkey, &result, "sinterstore")
 	} else {
 		clear(&set_vals)
 		st.inter_collect(set_srcs[:], &set_vals)
@@ -549,18 +760,20 @@ sunion_diff_generic :: proc(c: ^Conn, keys: [][]u8, dstkey: []u8, store: bool, o
 	if !ok {
 		return
 	}
-	result := st.union_diff(set_srcs[:], op)
+	result: st.Set_Object
+	st.union_diff_into(set_srcs[:], op, &result)
 	clear(&set_srcs)
 	if store {
-		set_store_result(c, dstkey, result, "sunionstore" if op == .Union else "sdiffstore")
+		set_store_result(c, dstkey, &result, "sunionstore" if op == .Union else "sdiffstore")
 	} else {
-		reply_set_members(c, result)
-		st.destroy(result)
+		reply_set_members(c, &result)
+		st.release_storage(&result)
 	}
 }
 
 cmd_smembers :: proc(c: ^Conn, argv: [][]u8) {
-	_, s, wrong := set_lookup(argv[1], true)
+	view: Object_View
+	_, s, wrong := set_lookup(argv[1], true, &view)
 	if wrong {
 		reply_wrongtype(c)
 		return
@@ -634,7 +847,8 @@ cmd_sscan :: proc(c: ^Conn, argv: [][]u8) {
 		reply_error(c, "ERR invalid cursor")
 		return
 	}
-	_, s, wrong := set_lookup(argv[1], true)
+	view: Object_View
+	_, s, wrong := set_lookup(argv[1], true, &view)
 	if wrong {
 		reply_wrongtype(c)
 		return

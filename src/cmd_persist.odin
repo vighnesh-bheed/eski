@@ -293,6 +293,17 @@ Slot_Value :: struct {
 	str:  []u8,
 	obj:  rawptr,
 	type: Obj_Type,
+	form: u8,
+}
+
+slot_object :: proc "contextless" (v: Slot_Value, view: ^Object_View) -> rawptr {
+	if v.form <= FORM_OBJECT {
+		return v.obj
+	}
+	vh: Val_Handle
+	vh.ref.addr = uintptr(v.obj)
+	vh.slab.info.type = v.type
+	return handle_view(v.form, vh, view)
 }
 
 @(private = "file")
@@ -300,13 +311,14 @@ persist_type_byte :: proc "contextless" (v: Slot_Value) -> u8 {
 	if v.obj == nil {
 		return rdb.TYPE_STRING
 	}
+	view: Object_View
 	switch v.type {
 	case .String:
 		return rdb.TYPE_STRING
 	case .List:
 		return lt.rdb_type(cast(lt.List)v.obj)
 	case .Set:
-		return st.rdb_type(cast(st.Set)v.obj)
+		return st.rdb_type(cast(st.Set)slot_object(v, &view))
 	case .Zset:
 		return zt.rdb_type(cast(zt.Zset)v.obj)
 	case .Hash:
@@ -328,12 +340,13 @@ persist_write_value :: proc(w: ^rdb.Writer, key: []u8, v: Slot_Value, with_key: 
 		rdb.put_string(w, v.str)
 		return !w.failed
 	}
+	view: Object_View
 	switch v.type {
 	case .String:
 	case .List:
 		lt.rdb_save(w, cast(lt.List)v.obj)
 	case .Set:
-		st.rdb_save(w, cast(st.Set)v.obj)
+		st.rdb_save(w, cast(st.Set)slot_object(v, &view))
 	case .Zset:
 		zt.rdb_save(w, cast(zt.Zset)v.obj)
 	case .Hash:
@@ -737,6 +750,7 @@ Loaded_Value :: struct {
 	type: Obj_Type,
 	str:  []u8,
 	obj:  rawptr,
+	form: u8,
 }
 
 @(private = "file")
@@ -779,10 +793,10 @@ persist_load_object :: proc(r: ^rdb.Reader, rdbtype: int, deep: bool) -> (v: Loa
 			v.obj = l
 		}
 	case rdb.TYPE_SET, rdb.TYPE_SET_INTSET, rdb.TYPE_SET_LISTPACK:
-		s := st.rdb_load(r, rdbtype, deep)
-		if s != nil {
+		loaded: st.Set_Object
+		if st.rdb_load_into(r, rdbtype, deep, &loaded) {
 			v.type = .Set
-			v.obj = s
+			v.obj, v.form = set_loaded_value(&loaded)
 		}
 	case rdb.TYPE_ZSET, rdb.TYPE_ZSET_2, rdb.TYPE_ZSET_ZIPLIST, rdb.TYPE_ZSET_LISTPACK:
 		persist_seed_zsets()
@@ -848,7 +862,11 @@ persist_load_module :: proc(r: ^rdb.Reader, id: u64) -> Loaded_Value {
 
 persist_free_loaded :: proc(v: Loaded_Value) {
 	if v.obj != nil && v.type != .String {
-		object_release_any(v.type, v.obj)
+		if v.form > FORM_OBJECT {
+			direct_value_release(v.obj)
+		} else {
+			object_release_any(v.type, v.obj)
+		}
 	}
 }
 
@@ -859,7 +877,7 @@ persist_attach :: proc(e: ^Entry, key: []u8, v: Loaded_Value) {
 	case .List:
 		list_copy_attach(e, v.obj)
 	case .Set:
-		set_copy_attach(e, v.obj)
+		set_copy_attach(e, v.obj, u64(v.form))
 	case .Zset:
 		zset_copy_attach(e, key, v.obj, 0)
 	case .Hash:
@@ -2312,13 +2330,14 @@ digest_of_value :: proc(v: Slot_Value) -> Digest {
 		digest_text(&h, v.str)
 		return digest_close(&h)
 	}
+	view: Object_View
 	#partial switch v.type {
 	case .List:
 		digest_begin(&h, .List)
 		digest_list(&h, cast(lt.List)v.obj)
 	case .Set:
 		digest_begin(&h, .Set)
-		members := digest_set(cast(st.Set)v.obj)
+		members := digest_set(cast(st.Set)slot_object(v, &view))
 		blake2b.update(&h, members[:])
 	case .Zset:
 		digest_begin(&h, .Zset)

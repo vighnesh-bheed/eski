@@ -8,7 +8,8 @@ keyspace_list_destroy :: proc "contextless" (object: rawptr) {
 }
 
 keyspace_list_seed :: proc(c: ^Conn, key: []u8, owner: int) -> ^ks.Record {
-	pointer, kind, clock, expires, eligible := keyspace_store_seed_object(c.db, key)
+	view: Object_View
+	pointer, kind, clock, expires, eligible := keyspace_store_seed_object(c.db, key, &view)
 	if !eligible || kind != .List { return nil }
 	original := cast(lt.List)pointer
 	charge := lt.memory_usage(original)

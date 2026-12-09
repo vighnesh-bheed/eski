@@ -184,11 +184,15 @@ random_unique :: proc(s: Set, count: int, out: ^[dynamic]Member) {
 	}
 }
 
-spop_keep_survivors :: proc(s: Set, kept: int, out: ^Popped) -> Set {
+spop_keep_survivors :: proc(s: Set, kept: int, out: ^Popped, keeper: Set) {
 	survivors: [dynamic]Member
 	defer delete(survivors)
 	random_unique(s, kept, &survivors)
-	keeper := create_intset() if s.encoding == .Intset else create_listpack()
+	if s.encoding == .Intset {
+		init_intset(keeper)
+	} else {
+		init_listpack(keeper)
+	}
 	for survivor in survivors {
 		add_aux(keeper, survivor)
 	}
@@ -200,7 +204,6 @@ spop_keep_survivors :: proc(s: Set, kept: int, out: ^Popped) -> Set {
 	for member in next(&leftovers) {
 		popped_push(out, member)
 	}
-	return keeper
 }
 
 spop_listpack_in_place :: proc(s: Set, count: int, out: ^Popped) {
@@ -221,11 +224,21 @@ spop_listpack_in_place :: proc(s: Set, count: int, out: ^Popped) {
 }
 
 spop_count :: proc(s: Set, count: int, out: ^Popped) -> (newset: Set) {
+	keeper: Set_Object
+	if spop_count_into(s, count, out, &keeper) {
+		newset = object_new(keeper.encoding)
+		newset^ = keeper
+	}
+	return
+}
+
+spop_count_into :: proc(s: Set, count: int, out: ^Popped, keeper: Set) -> (replaced: bool) {
 	resize_require(count > 0 && count < size(s))
 	kept := size(s) - count
 	switch {
 	case kept * 5 <= count:
-		newset = spop_keep_survivors(s, kept, out)
+		spop_keep_survivors(s, kept, out, keeper)
+		return true
 	case s.encoding == .Listpack:
 		spop_listpack_in_place(s, count, out)
 	case:
@@ -233,5 +246,5 @@ spop_count :: proc(s: Set, count: int, out: ^Popped) -> (newset: Set) {
 			pop_random(s, out)
 		}
 	}
-	return
+	return false
 }
