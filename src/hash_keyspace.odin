@@ -39,7 +39,7 @@ reply_wrongtype :: #force_no_inline proc(c: ^Conn) {
 }
 
 entry_is_string :: #force_inline proc "contextless" (e: ^Entry) -> bool {
-	return e.kp.small.tag.val_form != FORM_OBJECT
+	return e.kp.small.tag.val_form < FORM_OBJECT
 }
 
 hash_store_init :: proc() {

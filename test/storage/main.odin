@@ -1108,7 +1108,9 @@ set_commands :: proc() {
 	check(st.size(b) == 257 && b.acct == st.memory_usage(b), "SINTERSTORE safely replaces an input with copied members")
 	storage_command(cmd_sdiffstore, "SDIFFSTORE", "a", "a", "c")
 	e = db_find(transmute([]u8)string("a"))
-	a = st.Set(entry_object(e, .Set))
+	view: Object_View
+	a = set_of(e, &view)
+	check(e.kp.small.tag.val_form == FORM_PACKED && direct_value_bytes(rawptr(e.vp.ref.addr)) == st.storage_memory(a), "a small SDIFFSTORE result is stored direct with its buffer charge")
 	check(st.size(a) == 2 && st.is_member(a, transmute([]u8)string("member:255")) && st.is_member(a, transmute([]u8)string("binary\x00member")), "SDIFFSTORE aliasing keeps exact binary difference")
 	audit()
 	storage_clear()
@@ -1296,14 +1298,16 @@ set_spop_pending :: proc() {
 	check(blobs == 250 && s.acct == remaining && st.memory_usage(s) == remaining && old_acct > remaining + 8192, "independent remaining-Blob sum excludes freed survivors and old source capacity")
 	check(lazyfree_pending_objects() == 1 && lazyfree_pending_bytes() == remaining, "SPOP lazy replacement publishes exact remaining ownership rather than stale pre-pop bytes")
 	e := db_find(transmute([]u8)string("pop-set"))
-	newset := st.Set(entry_object(e, .Set))
-	check(st.size(newset) == 6 && newset.acct == st.memory_usage(newset) && db_cur.heap_bytes == newset.acct, "SPOP replacement owns only its six copied survivors")
+	view: Object_View
+	newset := set_of(e, &view)
+	charge := direct_value_bytes(rawptr(e.vp.ref.addr))
+	check(e.kp.small.tag.val_form == FORM_PACKED && st.size(newset) == 6 && charge == st.storage_memory(newset) && db_cur.heap_bytes == charge, "SPOP replacement owns only its six copied survivors in a direct buffer")
 	mapped, retired, metadata := st.maintenance_memory()
 	check(mapped == 24576 && retired == 8192 && metadata > 0, "old SPOP source remains separately retired while remaining target is pending")
-	check(mem_used() == mem_startup + newset.acct + remaining + metadata + storage_table_allocated() + storage_test_error_memory(), "new payload, pending old payload and retired record are charged exactly once")
+	check(mem_used() == mem_startup + charge + remaining + metadata + storage_table_allocated() + storage_test_error_memory(), "new payload, pending old payload and retired record are charged exactly once")
 	intrinsics.atomic_store_explicit(&storage_test_worker_pause, 0, .Release)
 	settle()
-	check(lazyfree_pending_bytes() == 0 && db_cur.heap_bytes == newset.acct, "SPOP worker cleanup leaves only the new live Set")
+	check(lazyfree_pending_bytes() == 0 && db_cur.heap_bytes == charge, "SPOP worker cleanup leaves only the new live Set")
 	audit()
 	storage_clear()
 }
@@ -1644,6 +1648,10 @@ main :: proc() {
 	db_init()
 	srv.epfd, _ = linux.epoll_create1({.FDCLOEXEC})
 	mem_init()
+	if len(os.args) == 2 && os.args[1] == "uncommitted-set" {
+		direct_uncommitted()
+		return
+	}
 	fmt.printfln("storage layouts: Db sizeof=%d array requested/usable=%d/%d Zset Context16 requested/usable=%d/%d", size_of(Db), db_count * size_of(Db), lp.lp_malloc_size(raw_data(dbs)), db_count * size_of(zt.Context), lp.lp_malloc_size(dbs[0].zctx))
 	fixed_block, slab_block := mem_alloc(480), mem_alloc(size_of(Slab))
 	fmt.printfln("slab layouts: fixed/slab requested=480/%d usable=%d/%d record=%d control_alignment=%d", size_of(Slab), lp.lp_malloc_size(fixed_block), lp.lp_malloc_size(slab_block), size_of(Slab_Record), align_of(Slab_Record))
@@ -1671,6 +1679,7 @@ main :: proc() {
 	retired()
 	composite_dead()
 	rehash_release()
+	direct_sets()
 	hash_ownership()
 	hash_worker_generation_reuse()
 	set_ownership()

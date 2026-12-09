@@ -56,6 +56,9 @@ inproc_conn: ^eski.Conn
 @(private = "file")
 inproc_views: [dynamic]Set_View
 
+@(private = "file")
+gather_views: [dynamic]eski.Object_View
+
 inproc_boot :: proc() {
 	if inproc_booted {
 		return
@@ -169,6 +172,8 @@ model_destroy :: proc(m: ^Model) {
 	delete(m.out)
 	delete(m.vals)
 	delete(m.srcs)
+	delete(gather_views)
+	gather_views = nil
 	if inproc_conn != nil {
 		inproc_command("FLUSHALL")
 	}
@@ -184,7 +189,7 @@ model_note :: proc(m: ^Model, key: []u8) -> ^Key {
 	return &m.db[string(key)]
 }
 
-server_set :: proc(m: ^Model, key: []u8) -> (e: ^eski.Entry, s: st.Set, found: bool, wrong: bool) {
+server_set :: proc(m: ^Model, key: []u8, view: ^eski.Object_View) -> (e: ^eski.Entry, s: st.Set, found: bool, wrong: bool) {
 	e = eski.db_find_in(inproc_conn.db, key)
 	if e == nil {
 		return nil, nil, false, false
@@ -192,24 +197,27 @@ server_set :: proc(m: ^Model, key: []u8) -> (e: ^eski.Entry, s: st.Set, found: b
 	if eski.entry_type(e) != .Set {
 		return e, nil, true, true
 	}
-	return e, st.Set(eski.entry_object(e, .Set)), true, false
+	return e, eski.set_of(e, view), true, false
 }
 
-server_replace :: proc(e: ^eski.Entry, s: st.Set, fresh: st.Set) {
+server_replace :: proc(e: ^eski.Entry, fresh: st.Set) {
+	w: eski.Set_Write
+	s := eski.set_write_open(&w, e)
 	st.release_storage(s)
 	s.data = fresh.data
 	s.table = fresh.table
 	s.encoding = fresh.encoding
 	lp.lp_mem_free(fresh)
-	eski.set_done(e, s)
+	eski.set_write_commit(&w)
 }
 
 model_install :: proc(m: ^Model, name: string, src: st.Set) {
-	e, s, found, wrong := server_set(m, transmute([]u8)name)
+	view: eski.Object_View
+	e, _, found, wrong := server_set(m, transmute([]u8)name, &view)
 	if !found || wrong {
 		return
 	}
-	server_replace(e, s, st.dup(src))
+	server_replace(e, st.dup(src))
 }
 
 model_sync :: proc(m: ^Model) {
@@ -227,7 +235,8 @@ model_sync :: proc(m: ^Model) {
 model_prune :: proc(m: ^Model) {
 	gone := make([dynamic]string, context.temp_allocator)
 	for name, &k in m.db {
-		_, s, found, wrong := server_set(m, transmute([]u8)name)
+		view: eski.Object_View
+		_, s, found, wrong := server_set(m, transmute([]u8)name, &view)
 		if !found || wrong {
 			append(&gone, name)
 			continue
@@ -264,7 +273,8 @@ lookup :: proc(m: ^Model, key: []u8) -> ^Key {
 	kind := eski.entry_type(e)
 	ttl := e.expire_at > 0
 	val := e.val
-	obj := eski.entry_object(e, kind) if kind != .String else nil
+	view: eski.Object_View
+	obj := eski.entry_object_read(e, kind, &view) if kind != .String else nil
 	k := model_note(m, key)
 	model_release_view(k)
 	k.ttl = ttl
@@ -339,8 +349,9 @@ set_members :: proc(s: st.Set, allocator := context.temp_allocator) -> [dynamic]
 
 model_gather :: proc(m: ^Model, keys: [][]u8) -> (any_uncertain: bool, first_uncertain: bool, ok: bool) {
 	clear(&m.srcs)
+	resize(&gather_views, len(keys))
 	for key, i in keys {
-		_, s, found, wrong := server_set(m, key)
+		_, s, found, wrong := server_set(m, key, &gather_views[i])
 		if wrong {
 			clear(&m.srcs)
 			return false, false, false
@@ -461,7 +472,8 @@ spop_is_random :: proc(m: ^Model, args: [][]u8) -> bool {
 	if len(args) != 2 && len(args) != 3 {
 		return false
 	}
-	_, s, found, wrong := server_set(m, args[1])
+	view: eski.Object_View
+	_, s, found, wrong := server_set(m, args[1], &view)
 	if !found || wrong {
 		return false
 	}
@@ -474,7 +486,8 @@ spop_is_random :: proc(m: ^Model, args: [][]u8) -> bool {
 }
 
 whole_set_unstable :: proc(m: ^Model, key: []u8) -> bool {
-	_, s, found, wrong := server_set(m, key)
+	view: eski.Object_View
+	_, s, found, wrong := server_set(m, key, &view)
 	if !found || wrong {
 		return false
 	}
@@ -489,7 +502,8 @@ spop_whole_unstable :: proc(m: ^Model, args: [][]u8) -> bool {
 	if len(args) != 3 {
 		return false
 	}
-	_, s, found, wrong := server_set(m, args[1])
+	view: eski.Object_View
+	_, s, found, wrong := server_set(m, args[1], &view)
 	if !found || wrong {
 		return false
 	}
@@ -504,7 +518,8 @@ srandmember_classify :: proc(m: ^Model, args: [][]u8, reply: []u8) {
 	if len(args) != 2 && len(args) != 3 {
 		return
 	}
-	_, s, found, wrong := server_set(m, args[1])
+	view: eski.Object_View
+	_, s, found, wrong := server_set(m, args[1], &view)
 	if !found || wrong {
 		return
 	}
@@ -527,7 +542,8 @@ srandmember_classify :: proc(m: ^Model, args: [][]u8, reply: []u8) {
 
 spop_apply :: proc(m: ^Model, key: []u8, popped: [][]u8, count: int) {
 	model_sync(m)
-	e, s, found, wrong := server_set(m, key)
+	view: eski.Object_View
+	e, s, found, wrong := server_set(m, key, &view)
 	if !found || wrong {
 		return
 	}
@@ -553,7 +569,7 @@ spop_apply :: proc(m: ^Model, key: []u8, popped: [][]u8, count: int) {
 			}
 			st.add_aux(fresh, v)
 		}
-		server_replace(e, s, fresh)
+		server_replace(e, fresh)
 		k.tainted = uncertain
 		k.ambiguous = false
 	} else {
@@ -596,7 +612,8 @@ exec :: proc(m: ^Model, args: [][]u8) -> []u8 {
 		m.unstable = spop_whole_unstable(m, args)
 	case "smembers":
 		if len(args) == 2 {
-			_, s, found, wrong := server_set(m, args[1])
+			view: eski.Object_View
+			_, s, found, wrong := server_set(m, args[1], &view)
 			m.unstable = found && !wrong && model_uncertain(m, s, args[1])
 		}
 	case "sinter", "sunion", "sdiff":
@@ -605,7 +622,8 @@ exec :: proc(m: ^Model, args: [][]u8) -> []u8 {
 		plan = store_plan(m, name, args)
 	case "copy":
 		if len(args) >= 3 && !copy_targets_other_db(args) {
-			_, _, found, wrong := server_set(m, args[1])
+			view: eski.Object_View
+			_, _, found, wrong := server_set(m, args[1], &view)
 			if found && !wrong {
 				copy_known = true
 				if k, ok := m.db[string(args[1])]; ok {
@@ -621,7 +639,8 @@ exec :: proc(m: ^Model, args: [][]u8) -> []u8 {
 		srandmember_classify(m, args, m.out[:])
 	case "sinterstore", "sunionstore", "sdiffstore":
 		if plan.valid {
-			if _, _, found, wrong := server_set(m, args[1]); found && !wrong {
+			view: eski.Object_View
+			if _, _, found, wrong := server_set(m, args[1], &view); found && !wrong {
 				k := model_note(m, args[1])
 				k.tainted = plan.tainted
 				k.ambiguous = plan.ambiguous

@@ -623,6 +623,9 @@ entry_memory_seen :: proc(e: ^Entry) -> int {
 }
 
 entry_memory :: proc(e: ^Entry) -> int {
+	if entry_is_direct(e) {
+		return direct_value_bytes(rawptr(e.vp.ref.addr))
+	}
 	if h := entry_object(e, .Hash); h != nil {
 		return hash_memory(h)
 	}

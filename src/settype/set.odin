@@ -79,22 +79,38 @@ object_new :: proc "contextless" (enc: Encoding) -> Set {
 	return s
 }
 
+init_intset :: proc "contextless" (s: Set) {
+	s^ = {encoding = .Intset, data = intset_new()}
+}
+
+init_listpack :: proc "contextless" (s: Set, capacity: int = 0) {
+	s^ = {encoding = .Listpack, data = lp.lp_new(capacity)}
+	resize_require(s.data != nil)
+}
+
+init_table :: proc "contextless" (s: Set, expected: int) {
+	s^ = {encoding = .Hashtable, table = table_make(expected)}
+}
+
+object_free :: proc "contextless" (s: Set) {
+	lp.lp_mem_free(s)
+}
+
 create_intset :: proc "contextless" () -> Set {
 	s := object_new(.Intset)
-	s.data = intset_new()
+	init_intset(s)
 	return s
 }
 
 create_listpack :: proc "contextless" (capacity: int = 0) -> Set {
 	s := object_new(.Listpack)
-	s.data = lp.lp_new(capacity)
-	resize_require(s.data != nil)
+	init_listpack(s, capacity)
 	return s
 }
 
 create_table :: proc "contextless" (expected: int) -> Set {
 	s := object_new(.Hashtable)
-	s.table = table_make(expected)
+	init_table(s, expected)
 	return s
 }
 
@@ -105,15 +121,21 @@ initial_encoding :: proc "contextless" (first: []u8, size_hint: int) -> Encoding
 	return .Listpack if size_hint <= set_max_listpack_entries else .Hashtable
 }
 
-create :: proc "contextless" (first: []u8, size_hint: int) -> Set {
+create_into :: proc "contextless" (s: Set, first: []u8, size_hint: int) {
 	switch initial_encoding(first, size_hint) {
 	case .Intset:
-		return create_intset()
+		init_intset(s)
 	case .Listpack:
-		return create_listpack()
+		init_listpack(s)
 	case .Hashtable:
+		init_table(s, size_hint)
 	}
-	return create_table(size_hint)
+}
+
+create :: proc "contextless" (first: []u8, size_hint: int) -> Set {
+	s := object_new(.Intset)
+	create_into(s, first, size_hint)
+	return s
 }
 
 release_storage :: proc "contextless" (s: Set) {
@@ -150,18 +172,21 @@ size :: proc(s: Set) -> int {
 	return 0
 }
 
+storage_memory :: proc "contextless" (s: Set) -> int {
+	switch s.encoding {
+	case .Intset, .Listpack:
+		return lp.lp_malloc_size(s.data)
+	case .Hashtable:
+		return table_memory(s.table)
+	}
+	return 0
+}
+
 memory_usage :: proc "contextless" (s: Set) -> int {
 	if s == nil {
 		return 0
 	}
-	storage := 0
-	switch s.encoding {
-	case .Intset, .Listpack:
-		storage = lp.lp_malloc_size(s.data)
-	case .Hashtable:
-		storage = table_memory(s.table)
-	}
-	return lp.lp_malloc_size(s) + storage
+	return lp.lp_malloc_size(s) + storage_memory(s)
 }
 
 raw_bytes :: proc "contextless" (s: Set) -> []u8 {
@@ -424,8 +449,8 @@ is_member_aux :: proc(s: Set, v: Member) -> bool {
 	return false
 }
 
-dup :: proc(s: Set) -> Set {
-	copy := object_new(s.encoding)
+dup_into :: proc(s: Set, copy: Set) {
+	copy^ = {encoding = s.encoding}
 	switch s.encoding {
 	case .Intset:
 		copy.data = intset_dup(s.data)
@@ -444,5 +469,10 @@ dup :: proc(s: Set) -> Set {
 		}
 		copy.blob_content = s.blob_content
 	}
+}
+
+dup :: proc(s: Set) -> Set {
+	copy := object_new(s.encoding)
+	dup_into(s, copy)
 	return copy
 }

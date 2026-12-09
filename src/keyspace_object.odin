@@ -28,6 +28,13 @@ keyspace_object_memory :: proc "contextless" (kind: Obj_Type, object: rawptr) ->
 	return 0
 }
 
+keyspace_view_memory :: proc "contextless" (kind: Obj_Type, view: rawptr) -> int {
+	#partial switch kind {
+	case .Set: return size_of(st.Set_Object) + st.storage_memory(cast(st.Set)view)
+	}
+	return 0
+}
+
 keyspace_object_length :: proc(kind: Obj_Type, object: rawptr) -> int {
 	if object == nil { return 0 }
 	switch kind {
@@ -96,10 +103,11 @@ keyspace_object_encoding :: proc "contextless" (kind: Obj_Type, object: rawptr) 
 }
 
 keyspace_object_seed :: proc(db: ^Db, key: []u8, owner: int) -> ^ks.Record {
-	pointer, kind, clock, expires, eligible := keyspace_store_seed_object(db, key)
+	view: Object_View
+	pointer, kind, clock, expires, eligible := keyspace_store_seed_object(db, key, &view)
 	if !eligible || kind == .Vectorset || kind == .Json { return nil }
 	if kind == .Hash { keyspace_timed = true }
-	charge := keyspace_object_memory(kind, pointer)
+	charge := keyspace_object_memory(kind, pointer) if pointer != rawptr(&view) else keyspace_view_memory(kind, pointer)
 	if !ks.reserve_external(&keyspace_pool, charge) { return nil }
 	object := keyspace_object_duplicate(kind, pointer)
 	actual := keyspace_object_memory(kind, object)
@@ -131,7 +139,7 @@ keyspace_object_import :: proc(db: ^Db, r: ^ks.Record) {
 		h := cast(ht.Hash)r.object
 		h.acct = ht.memory_usage(h)
 		hash_copy_attach(e, key, r.object, keyspace_hash_binding_minimum(h, r.hash_minimum))
-	case .Set: set_copy_attach(e, r.object)
+	case .Set: set_object_adopt(e, cast(st.Set)r.object)
 	case .Zset: zset_copy_attach(e, key, r.object, 0)
 	case .Stream: stream_copy_attach(e, r.object)
 	case .Vectorset: vset_attach(e, cast(vt.Vset)r.object)

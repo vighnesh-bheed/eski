@@ -90,6 +90,7 @@ list_object_release :: proc "contextless" (obj: rawptr) -> int { no_objects() }
 zset_object_release :: proc "contextless" (obj: rawptr) -> int { no_objects() }
 stream_object_release :: proc "contextless" (obj: rawptr) -> int { no_objects() }
 object_release :: proc "contextless" (type: Obj_Type, obj: rawptr) -> int { no_objects() }
+direct_value_release :: proc "contextless" (buf: rawptr) -> int { no_objects() }
 block_note_removed :: proc "contextless" () { no_objects() }
 heap_slack_add :: proc "contextless" (p: rawptr, counted: int) {}
 heap_slack_drop :: proc "contextless" (p: rawptr, counted: int) {}

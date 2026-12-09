@@ -31,6 +31,8 @@ FORM_INLINE :: 1
 FORM_SLAB :: 9
 FORM_HEAP :: 10
 FORM_OBJECT :: 11
+FORM_PACKED :: 12
+FORM_INTSET :: 13
 INLINE_BYTES :: 7
 
 Slot_Meta :: struct {
@@ -123,6 +125,7 @@ MAX_EXPIRE_MS :: i64(1 << 48) - 1
 #assert(offset_of(Val_Slab, info) == 6)
 #assert(size_of(Slot_Meta) + size_of(Key_Handle) + size_of(Val_Handle) == 18)
 #assert(size_of(Big_Str) == 16)
+#assert(FORM_PACKED == FORM_OBJECT + 1 && FORM_INTSET == FORM_PACKED + 1 && FORM_INTSET < 1 << 4)
 
 pack_small :: #force_inline proc "contextless" (b: []u8) -> u64 #no_bounds_check {
 	n := len(b)
@@ -139,7 +142,7 @@ pack_small :: #force_inline proc "contextless" (b: []u8) -> u64 #no_bounds_check
 }
 
 value_type :: #force_inline proc "contextless" (form: u8, v: Val_Handle) -> Obj_Type {
-	return v.slab.info.type if form == FORM_OBJECT else .String
+	return v.slab.info.type if form >= FORM_OBJECT else .String
 }
 
 string_encoding_of :: proc "contextless" (v: []u8) -> Obj_Encoding {

@@ -4419,7 +4419,8 @@ aof_rewrite_value :: proc(w: ^rdb.Writer, key: []u8, v: Slot_Value) {
 			remaining -= batch
 		}
 	case .Set:
-		s := cast(st.Set)v.obj
+		view: Object_View
+		s := cast(st.Set)slot_object(v, &view)
 		remaining := st.size(s)
 		it := st.iterator(s)
 		for remaining > 0 {
