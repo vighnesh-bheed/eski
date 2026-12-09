@@ -1303,7 +1303,7 @@ config_rewrite_user_hook: proc(rs: ^Rewrite_State) = config_rewrite_users
 @(private = "file")
 config_rewrite_users :: proc(rs: ^Rewrite_State) {
 	if cfg.aclfile == "" {
-		for u in acl_users {
+		for u in acl_users_sorted() {
 			b := rewrite_line_buf(rs)
 			sb_str(&b, "user ")
 			sb_bytes(&b, u.username)

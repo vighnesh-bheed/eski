@@ -91,8 +91,9 @@ proof_boot :: proc(levels, comps, trusts: string, seed: i64, labelled: bool, own
 	hooks_update()
 	u := new(Acl_User)
 	u.username = transmute([]u8)strings.clone("proof")
-	u.labels.clearance_top = true
-	u.labels.trust_top = true
+	top := acl_label_rules_open(&u.labels)
+	top.clearance_top = true
+	top.trust_top = true
 	if owners {
 		clear(&pst.save_params)
 		for r in ([]string{"owners:*", "owner-shared", "owner-operator"}) {
