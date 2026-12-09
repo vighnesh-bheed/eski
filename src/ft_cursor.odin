@@ -112,7 +112,8 @@ ft_cursor_store :: proc(c: ^Conn, index: ^Search_Index, state: ^Search_Query_Sta
 		cursor.sources = make([]FT_Cursor_Source, len(source), allocator)
 		now := hash_now()
 		for doc, i in source {
-			value, deadline := search_document_with_deadline(doc.scope, doc.key, index.spec.on_json)
+			view: Object_View
+			value, deadline := search_document_with_deadline(doc.scope, doc.key, index.spec.on_json, &view)
 			item := FT_Cursor_Source{scope = doc.scope, key = strings.clone(doc.key, allocator), due = deadline, key_due = deadline}
 			if h := ht.Hash(value); !index.spec.on_json && h != nil {
 				item.fields = ht.length_live(h, now)
@@ -315,7 +316,8 @@ ft_cursor_sources_live :: proc(cursor: ^FT_Cursor) -> bool {
 	store_no_touch = true
 	defer store_no_touch = saved
 	for source in cursor.sources {
-		value, key_due := search_document_with_deadline(source.scope, source.key, cursor.index.spec.on_json)
+		view: Object_View
+		value, key_due := search_document_with_deadline(source.scope, source.key, cursor.index.spec.on_json, &view)
 		if value == nil || (source.key_due != 0 && source.key_due != key_due) ||
 		   (source.due != 0 && now >= source.due) ||
 		   (!cursor.index.spec.on_json && ht.length_live(ht.Hash(value), now) < source.fields) {

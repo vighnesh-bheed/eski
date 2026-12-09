@@ -829,8 +829,9 @@ hash_ownership :: proc() {
 	storage_clear()
 	check(persist_rdb_load(false, false) == .Ok, "reload fork snapshot containing both member banks")
 	e := db_find(transmute([]u8)string("fork-hash"))
-	loaded := ht.Hash(entry_object(e, .Hash))
-	check(loaded != nil && ht.length(loaded) == 256 && loaded.acct == ht.memory_usage(loaded), "persisted hash has complete fields and exact allocation ownership")
+	view: Object_View
+	loaded := hash_of(e, &view)
+	check(loaded != nil && entry_is_direct(e) && ht.length(loaded) == 256 && direct_value_bytes(rawptr(loaded.lp)) == ht.storage_memory(loaded), "persisted hash reloads direct with complete fields and exact allocation ownership")
 	audit()
 	storage_clear()
 }
@@ -1657,6 +1658,10 @@ main :: proc() {
 		direct_zset_uncommitted()
 		return
 	}
+	if len(os.args) == 2 && os.args[1] == "uncommitted-hash" {
+		direct_hash_uncommitted()
+		return
+	}
 	fmt.printfln("storage layouts: Db sizeof=%d array requested/usable=%d/%d Zset Context16 requested/usable=%d/%d", size_of(Db), db_count * size_of(Db), lp.lp_malloc_size(raw_data(dbs)), db_count * size_of(zt.Context), lp.lp_malloc_size(dbs[0].zctx))
 	fixed_block, slab_block := mem_alloc(480), mem_alloc(size_of(Slab))
 	fmt.printfln("slab layouts: fixed/slab requested=480/%d usable=%d/%d record=%d control_alignment=%d", size_of(Slab), lp.lp_malloc_size(fixed_block), lp.lp_malloc_size(slab_block), size_of(Slab_Record), align_of(Slab_Record))
@@ -1686,6 +1691,7 @@ main :: proc() {
 	rehash_release()
 	direct_sets()
 	direct_zsets()
+	direct_hashes()
 	hash_ownership()
 	hash_worker_generation_reuse()
 	set_ownership()

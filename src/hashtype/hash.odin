@@ -78,9 +78,22 @@ value_to_entry :: #force_inline proc "contextless" (v: Value) -> lp.Element {
 	return lp.entry_from_bytes(v.str)
 }
 
-create :: proc "contextless" () -> Hash {
-	h := cast(Hash)mem_alloc(size_of(Hash_Object))
+object_new :: proc "contextless" () -> Hash {
+	return cast(Hash)mem_alloc(size_of(Hash_Object))
+}
+
+object_free :: proc "contextless" (h: Hash) {
+	mem_free(h)
+}
+
+init :: proc "contextless" (h: Hash) {
+	h^ = {}
 	h.lp = lp.lp_new(0)
+}
+
+create :: proc "contextless" () -> Hash {
+	h := object_new()
+	init(h)
 	return h
 }
 
@@ -98,19 +111,22 @@ release_storage :: proc "contextless" (h: Hash) {
 	h.table = nil
 }
 
+discard :: proc "contextless" (h: Hash) {
+	release_storage(h)
+	mem_free(h.hfe)
+	h.hfe = nil
+}
+
 destroy :: proc "contextless" (h: Hash) {
 	if h == nil {
 		return
 	}
-	release_storage(h)
-	mem_free(h.hfe)
+	discard(h)
 	mem_free(h)
 }
 
 reset :: proc "contextless" (h: Hash) {
-	release_storage(h)
-	mem_free(h.hfe)
-	h.hfe = nil
+	discard(h)
 	h.encoding = .Listpack
 	h.lp = lp.lp_new(0)
 }
@@ -127,19 +143,21 @@ encoding_name :: proc "contextless" (h: Hash) -> string {
 	unreachable()
 }
 
+storage_memory :: proc "contextless" (h: Hash) -> int {
+	if h.encoding != .Hashtable {
+		return lp.lp_malloc_size(h.lp)
+	}
+	if h.table == nil {
+		return mem_usable_size(h.lp)
+	}
+	return table_memory(h.table)
+}
+
 memory_usage :: proc "contextless" (h: Hash) -> int {
 	if h == nil {
 		return 0
 	}
-	n := mem_usable_size(h) + mem_usable_size(h.hfe)
-	if h.encoding != .Hashtable {
-		n += lp.lp_malloc_size(h.lp)
-	} else if h.table == nil {
-		n += mem_usable_size(h.lp)
-	} else {
-		n += table_memory(h.table)
-	}
-	return n
+	return mem_usable_size(h) + mem_usable_size(h.hfe) + storage_memory(h)
 }
 
 listpack_bytes :: proc "contextless" (h: Hash) -> []u8 {

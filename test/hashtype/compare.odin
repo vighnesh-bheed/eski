@@ -1,5 +1,6 @@
 package hashtype_harness
 
+import eski "../../src"
 import ht "../../src/hashtype"
 import lp "../../src/listpack"
 import "core:fmt"
@@ -228,7 +229,7 @@ compare_dump :: proc(cs: ^Compare_State, idx: int, args: [][]u8, rr: Reply) {
 		record(cs, idx, args, .Exact, false, rr.raw, nil, "model has no hash")
 		return
 	}
-	h := k.hash
+	h := &k.hash
 	trailer := p[len(p) - 10:]
 	body := p[:len(p) - 10]
 	version_ok := trailer[0] == 12 && trailer[1] == 0
@@ -450,7 +451,8 @@ check_hrandfield :: proc(h: ht.Hash, r: Reply, count: i64, with_values: bool, re
 }
 
 compare_hrandfield :: proc(cs: ^Compare_State, idx: int, args: [][]u8, rr: Reply) {
-	h, found, wrong := lookup_hash_read(&cs.m, args[1])
+	view: eski.Object_View
+	h, found, wrong := lookup_hash_read(&cs.m, args[1], &view)
 	if len(args) >= 3 {
 		a, err := ht.parse_hrandfield_args(args[2:])
 		if err == .None && found && !wrong && ht.expire_if_needed(h, cs.now) {
@@ -553,7 +555,8 @@ scan_union_ok :: proc(wrapper: Reply, h: ht.Hash, opts: ht.Scan_Options, now: u6
 }
 
 compare_hscan :: proc(cs: ^Compare_State, idx: int, args: [][]u8, rr: Reply) {
-	h, found, wrong := lookup_hash_read(&cs.m, args[1])
+	view: eski.Object_View
+	h, found, wrong := lookup_hash_read(&cs.m, args[1], &view)
 	enc := h.encoding if found && !wrong else ht.Encoding.Listpack
 	mine := scan_pages_model(&cs.m, args, cs.now)
 	_, cok := ht.parse_scan_cursor(args[2])
@@ -645,7 +648,8 @@ run_compare :: proc(dir: string, server := false) -> bool {
 		case "HRANDFIELD":
 			compare_hrandfield(&cs, idx, args, rr)
 		case "HGETALL", "HKEYS", "HVALS":
-			h, found, wrong := lookup_hash_read(&cs.m, args[1])
+			view: eski.Object_View
+			h, found, wrong := lookup_hash_read(&cs.m, args[1], &view)
 			mine := strings.clone(string(exec(&cs.m, args, cs.now)), context.temp_allocator)
 			if found && !wrong && h.encoding == .Hashtable {
 				compare_unordered(&cs, idx, args, rr, transmute([]u8)mine, strings.to_upper(string(args[0]), context.temp_allocator) == "HGETALL")

@@ -74,7 +74,8 @@ search_row_sort_value :: proc(row: ^Search_Row, spec: Search_Sort, now: u64, sou
 				return {true, value, ""}
 			}
 		}
-		h := search_row_hash(row)
+		view: Object_View
+		h := search_row_hash(row, &view)
 		if h == nil {
 			return {}
 		}
@@ -256,7 +257,8 @@ search_reply_fields :: proc(c: ^Conn, index: ^Search_Index, request: ^Search_Req
 		search_reply_json_fields(c, index, request, row, sort, sources)
 		return
 	}
-	h := search_row_hash(row)
+	view: Object_View
+	h := search_row_hash(row, &view)
 	if h == nil {
 		reply_map(c, 0)
 		return

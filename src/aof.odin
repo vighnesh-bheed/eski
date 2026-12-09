@@ -3001,11 +3001,12 @@ aof_tr_hincrbyfloat :: proc(c: ^Conn, argv: [][]u8, reply: []u8, field_deadline:
 	if db == nil { return }
 	val, ok := aof_reply_bulk(reply)
 	h: ht.Hash
+	view: Object_View
 	if !ok || field_deadline < 0 {
 		t, i := persist_raw_locate(db, argv[1])
 		if i >= 0 {
 			v := persist_slot_value(db, &t.slots[i].key, &t.slots[i].val)
-			if v.obj != nil && v.type == .Hash { h = cast(ht.Hash)v.obj }
+			if v.obj != nil && v.type == .Hash { h = cast(ht.Hash)slot_object(v, &view) }
 		}
 	}
 	vbuf: [24]u8
@@ -4462,7 +4463,8 @@ aof_rewrite_value :: proc(w: ^rdb.Writer, key: []u8, v: Slot_Value) {
 			remaining -= batch
 		}
 	case .Hash:
-		aof_rewrite_hash(w, key, cast(ht.Hash)v.obj)
+		view: Object_View
+		aof_rewrite_hash(w, key, cast(ht.Hash)slot_object(v, &view))
 	case .Stream:
 		aof_rewrite_stream(w, key, cast(sm.Stream)v.obj)
 	case .Vectorset:

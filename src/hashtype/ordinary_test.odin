@@ -472,7 +472,7 @@ ordinary_rdb_duplicate_validation :: proc(t: ^testing.T) {
 			rdb.put_string(&w, ordinary_bytes("2"))
 			r: rdb.Reader
 			rdb.reader_init_mem(&r, rdb.writer_bytes(&w), false)
-			h := rdb_load_plain(&r, deep)
+			h := rdb_load(&r, rdb.TYPE_HASH, deep)
 			if limit == 512 && !deep {
 				testing.expect(t, h != nil && r.status == .Ok)
 				testing.expect_value(t, length(h), 2)
@@ -502,7 +502,7 @@ ordinary_rdb_duplicate_validation :: proc(t: ^testing.T) {
 	rdb.put_string(&w, lp.lp_view(packed))
 	r: rdb.Reader
 	rdb.reader_init_mem(&r, rdb.writer_bytes(&w), false)
-	h := rdb_load_blob(&r, rdb.TYPE_HASH_LISTPACK, false)
+	h := rdb_load(&r, rdb.TYPE_HASH_LISTPACK, false)
 	testing.expect(t, h == nil && r.status == .Corrupt)
 	testing.expect_value(t, rdb.reader_reason(&r), "Hash listpack integrity check failed.")
 	destroy(h)
@@ -592,7 +592,7 @@ ordinary_loaded_metadata_precedes_attachment :: proc(t: ^testing.T) {
 		defer registry_destroy(&reg)
 		r: rdb.Reader
 		rdb.reader_init_mem(&r, rdb.writer_bytes(&w), false)
-		d := rdb_load_blob(&r, rdb.TYPE_HASH_LISTPACK_EX, true)
+		d := rdb_load(&r, rdb.TYPE_HASH_LISTPACK_EX, true)
 		testing.expect(t, d != nil && r.status == .Ok)
 		if d != nil {
 			testing.expect(t, d.hfe != nil && !is_registered(d))
@@ -684,7 +684,7 @@ ordinary_capacity_arithmetic_and_bounded_reader_count :: proc(t: ^testing.T) {
 		rdb.put_len(&w, count)
 		r: rdb.Reader
 		rdb.reader_init_mem(&r, rdb.writer_bytes(&w), false)
-		h := rdb_load_plain(&r, true)
+		h := rdb_load(&r, rdb.TYPE_HASH, true)
 		testing.expect(t, h == nil && r.status == .Short_Read)
 		destroy(h)
 		rdb.reader_destroy(&r)
@@ -710,7 +710,7 @@ ordinary_large_rdb_load_across_resize :: proc(t: ^testing.T) {
 	r: rdb.Reader
 	rdb.reader_init_mem(&r, rdb.writer_bytes(&w), false)
 	defer rdb.reader_destroy(&r)
-	h := rdb_load_plain(&r, true)
+	h := rdb_load(&r, rdb.TYPE_HASH, true)
 	testing.expect(t, h != nil && r.status == .Ok)
 	if h == nil {
 		return
@@ -725,7 +725,7 @@ ordinary_large_rdb_load_across_resize :: proc(t: ^testing.T) {
 	reread: rdb.Reader
 	rdb.reader_init_mem(&reread, rdb.writer_bytes(&second), false)
 	defer rdb.reader_destroy(&reread)
-	d := rdb_load_plain(&reread, true)
+	d := rdb_load(&reread, rdb.TYPE_HASH, true)
 	testing.expect(t, d != nil && reread.status == .Ok)
 	if d != nil {
 		ordinary_check_fields(t, d, 0, count)

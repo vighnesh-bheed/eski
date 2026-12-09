@@ -322,7 +322,7 @@ persist_type_byte :: proc "contextless" (v: Slot_Value) -> u8 {
 	case .Zset:
 		return zt.rdb_type(cast(zt.Zset)slot_object(v, &view))
 	case .Hash:
-		return ht.rdb_type(cast(ht.Hash)v.obj)
+		return ht.rdb_type(cast(ht.Hash)slot_object(v, &view))
 	case .Stream:
 		return sm.rdb_type(cast(sm.Stream)v.obj)
 	case .Vectorset, .Json:
@@ -350,7 +350,7 @@ persist_write_value :: proc(w: ^rdb.Writer, key: []u8, v: Slot_Value, with_key: 
 	case .Zset:
 		zt.rdb_save(w, cast(zt.Zset)slot_object(v, &view))
 	case .Hash:
-		ht.rdb_save(w, cast(ht.Hash)v.obj)
+		ht.rdb_save(w, cast(ht.Hash)slot_object(v, &view))
 	case .Stream:
 		sm.rdb_save(w, cast(sm.Stream)v.obj)
 	case .Vectorset:
@@ -806,10 +806,10 @@ persist_load_object :: proc(r: ^rdb.Reader, rdbtype: int, deep: bool) -> (v: Loa
 			v.obj, v.form = zset_loaded_value(&loaded)
 		}
 	case rdb.TYPE_HASH, rdb.TYPE_HASH_ZIPMAP, rdb.TYPE_HASH_ZIPLIST, rdb.TYPE_HASH_LISTPACK, rdb.TYPE_HASH_TABLE_EX_RC, rdb.TYPE_HASH_LISTPACK_EX_RC, rdb.TYPE_HASH_TABLE_EX, rdb.TYPE_HASH_LISTPACK_EX:
-		h := ht.rdb_load(r, rdbtype, deep)
-		if h != nil {
+		loaded: ht.Hash_Object
+		if ht.rdb_load_into(r, rdbtype, deep, &loaded) {
 			v.type = .Hash
-			v.obj = h
+			v.obj, v.form = hash_loaded_value(&loaded)
 		}
 	case rdb.TYPE_STREAM_LISTPACKS, rdb.TYPE_STREAM_LISTPACKS_2, rdb.TYPE_STREAM_LISTPACKS_3:
 		s := sm.rdb_load(r, rdbtype, deep)
@@ -881,10 +881,16 @@ persist_attach :: proc(e: ^Entry, key: []u8, v: Loaded_Value) {
 	case .Zset:
 		zset_copy_attach(e, key, v.obj, u64(v.form))
 	case .Hash:
+		if v.form > FORM_OBJECT {
+			hash_copy_attach(e, key, v.obj, HASH_COPY_PACKED)
+			return
+		}
 		h := cast(ht.Hash)v.obj
 		h.acct = ht.memory_usage(h)
 		hash_copy_attach(e, key, v.obj, ht.earliest_deadline(h))
-		hash_sync(e.db, h)
+		if !entry_is_direct(e) {
+			hash_sync(e.db, h)
+		}
 	case .Stream:
 		s := cast(sm.Stream)v.obj
 		s.acct = sm.memory_usage(s)
@@ -2345,7 +2351,7 @@ digest_of_value :: proc(v: Slot_Value) -> Digest {
 		blake2b.update(&h, members[:])
 	case .Hash:
 		digest_begin(&h, .Hash)
-		members := digest_hash(cast(ht.Hash)v.obj)
+		members := digest_hash(cast(ht.Hash)slot_object(v, &view))
 		blake2b.update(&h, members[:])
 	case .Stream:
 		digest_begin(&h, .Stream)

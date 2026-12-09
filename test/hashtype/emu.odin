@@ -13,7 +13,7 @@ Key_Kind :: enum u8 {
 Key :: struct {
 	kind: Key_Kind,
 	str:  []u8,
-	hash: ht.Hash,
+	hash: ht.Hash_Object,
 }
 
 Model :: struct {
@@ -185,7 +185,8 @@ lookup :: proc(m: ^Model, key: []u8) -> ^Key {
 	switch eski.entry_type(e) {
 	case .Hash:
 		k.kind = .Hash
-		k.hash = ht.Hash(eski.entry_object(e, .Hash))
+		view: eski.Object_View
+		k.hash = eski.hash_of(e, &view)^
 	case .String:
 		k.kind = .String
 		k.str = inproc_clone(e.val)
@@ -197,7 +198,7 @@ lookup :: proc(m: ^Model, key: []u8) -> ^Key {
 	return &m.db[name]
 }
 
-lookup_hash_read :: proc(m: ^Model, key: []u8) -> (h: ht.Hash, found: bool, wrongtype: bool) {
+lookup_hash_read :: proc(m: ^Model, key: []u8, view: ^eski.Object_View) -> (h: ht.Hash, found: bool, wrongtype: bool) {
 	e := eski.db_find_in(inproc_conn.db, key)
 	if e == nil {
 		return nil, false, false
@@ -205,7 +206,7 @@ lookup_hash_read :: proc(m: ^Model, key: []u8) -> (h: ht.Hash, found: bool, wron
 	if eski.entry_type(e) != .Hash {
 		return nil, true, true
 	}
-	return ht.Hash(eski.entry_object(e, .Hash)), true, false
+	return eski.hash_of(e, view), true, false
 }
 
 lower_name :: proc(s: []u8, allocator := context.temp_allocator) -> string {

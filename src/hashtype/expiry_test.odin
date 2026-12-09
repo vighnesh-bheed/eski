@@ -422,7 +422,7 @@ expiry_metadata_codecs_truncation_and_duplicates :: proc(t: ^testing.T) {
 			for size in 0 ..= len(blob) {
 				r: rdb.Reader
 				rdb.reader_init_mem(&r, blob[:size], false)
-				h := rdb_load_meta(&r, type, true)
+				h := rdb_load(&r, type, true)
 				if size == len(blob) {
 					testing.expect(t, h != nil && r.status == .Ok)
 					if h != nil {
@@ -448,7 +448,7 @@ expiry_metadata_codecs_truncation_and_duplicates :: proc(t: ^testing.T) {
 			expiry_fixture(&w, type, true)
 			r: rdb.Reader
 			rdb.reader_init_mem(&r, rdb.writer_bytes(&w), false)
-			h := rdb_load_meta(&r, type, true)
+			h := rdb_load(&r, type, true)
 			testing.expect(t, h == nil && r.status == .Corrupt)
 			message := "Hash with dup elements"
 			if limit == 1 {
@@ -476,7 +476,7 @@ expiry_invalid_metadata_boundaries :: proc(t: ^testing.T) {
 		rdb.put_string(&w, ordinary_bytes("f"))
 		rdb.put_string(&w, ordinary_bytes("v"))
 		rdb.reader_init_mem(&r, rdb.writer_bytes(&w), false)
-		h = rdb_load_meta(&r, rdb.TYPE_HASH_TABLE_EX, true)
+		h = rdb_load(&r, rdb.TYPE_HASH_TABLE_EX, true)
 		testing.expect(t, h != nil && r.status == .Ok)
 		if h != nil {
 			v, deadline, found := get_raw(h, ordinary_bytes("f"))
@@ -492,7 +492,7 @@ expiry_invalid_metadata_boundaries :: proc(t: ^testing.T) {
 		rdb.put_string(&w, ordinary_bytes("f"))
 		rdb.put_string(&w, ordinary_bytes("v"))
 		rdb.reader_init_mem(&r, rdb.writer_bytes(&w), false)
-		h = rdb_load_meta(&r, rdb.TYPE_HASH_TABLE_EX, true)
+		h = rdb_load(&r, rdb.TYPE_HASH_TABLE_EX, true)
 		testing.expect(t, h == nil && r.status == .Corrupt)
 		destroy(h)
 		rdb.reader_destroy(&r)
@@ -502,7 +502,7 @@ expiry_invalid_metadata_boundaries :: proc(t: ^testing.T) {
 	rdb.put_len(&w, 1)
 	rdb.put_len(&w, FIELD_DEADLINE_MAX + 1)
 	rdb.reader_init_mem(&r, rdb.writer_bytes(&w), false)
-	h = rdb_load_meta(&r, rdb.TYPE_HASH_TABLE_EX_RC, true)
+	h = rdb_load(&r, rdb.TYPE_HASH_TABLE_EX_RC, true)
 	testing.expect(t, h == nil && r.status == .Corrupt)
 	testing.expect_value(t, rdb.reader_reason(&r), "has an invalid field expiry: deadline out of range 281474976710656")
 	destroy(h)
