@@ -1670,6 +1670,7 @@ main :: proc() {
 	deferred()
 	retired()
 	composite_dead()
+	rehash_release()
 	hash_ownership()
 	hash_worker_generation_reuse()
 	set_ownership()

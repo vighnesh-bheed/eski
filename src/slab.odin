@@ -33,8 +33,9 @@ Slab :: struct {
 }
 
 SLAB_RUN :: 64 << 10
-SLAB_WARM_AHEAD :: 8 << 20
-SLAB_WARM_MIN :: 2 << 20
+SLAB_WARM_AHEAD :: 2 << 20
+SLAB_WARM_MIN :: 256 << 10
+SLAB_WARM_SHARE :: 32
 SLAB_PAGE :: 4096
 SLAB_LINE :: 64
 
@@ -49,6 +50,7 @@ SLAB_LINE :: 64
 #assert(SLAB_RESERVE / SLAB_UNIT <= 1 << 32)
 #assert(SLAB_LIMIT <= SLAB_RESERVE && SLAB_LIMIT % SLAB_RUN == 0 && SLAB_LIMIT >= 2 * SLAB_RUN)
 #assert(SLAB_MAX <= max(u16))
+#assert(SLAB_WARM_MIN % SLAB_RUN == 0 && SLAB_WARM_MIN <= SLAB_WARM_AHEAD && SLAB_WARM_AHEAD <= SLAB_COMMIT_STEP)
 
 slab_class :: #force_inline proc "contextless" (n: int) -> int {
 	if n <= 128 {
@@ -177,7 +179,7 @@ slab_free :: proc "contextless" (s: ^Slab, off: u32, n: int) #no_bounds_check {
 }
 
 slab_warm_ahead :: #force_inline proc "contextless" (s: ^Slab) -> int {
-	return clamp(s.top / 8, min(s.top, SLAB_WARM_MIN), SLAB_WARM_AHEAD)
+	return clamp(s.top / SLAB_WARM_SHARE, min(s.top, SLAB_WARM_MIN), SLAB_WARM_AHEAD)
 }
 
 slab_warm :: proc "contextless" (s: ^Slab, deadline: i64) -> bool {

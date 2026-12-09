@@ -24,6 +24,7 @@ def main():
         shutil.copytree(root / "src", work)
         shutil.copyfile(root / "test/storage/main.odin", work / "main.odin")
         shutil.copyfile(root / "test/storage/spill.odin", work / "spill.odin")
+        shutil.copyfile(root / "test/storage/release.odin", work / "release.odin")
         declarations = []
         harness = (work / 'main.odin').read_text()
         for name in ('VERSION', 'REDIS_COMPAT_VERSION'):

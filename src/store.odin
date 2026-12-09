@@ -50,10 +50,11 @@ Db_Core :: struct {
 }
 
 Db :: struct {
-	using core: Db_Core,
-	slab:       Slab,
-	next:       Table,
-	next_warm:  int,
+	using core:   Db_Core,
+	slab:         Slab,
+	next:         Table,
+	next_warm:    int,
+	rehash_freed: i64,
 }
 
 Release :: struct {
@@ -68,8 +69,8 @@ Dead :: struct {
 }
 
 #assert(size_of(Entry) == 64)
-#assert(size_of(Db) == 3 * size_of(Table) + 8 + size_of(Slab) + 13 * 8)
-#assert(size_of(Db) == 936)
+#assert(size_of(Db) == 3 * size_of(Table) + 8 + size_of(Slab) + 14 * 8)
+#assert(size_of(Db) == 944)
 #assert(size_of(Db_Core) == DB_CORE_BYTES)
 #assert(offset_of(Db, core) == 0)
 #assert(offset_of(Db, owner) == DB_CORE_BYTES - 4)
@@ -77,11 +78,13 @@ Dead :: struct {
 #assert(offset_of(Db, zctx) == 2 * size_of(Table) + 8 + 10 * 8)
 #assert(offset_of(Db, slab) == DB_CORE_BYTES)
 #assert(offset_of(Db, next) == DB_CORE_BYTES + size_of(Slab))
-#assert(offset_of(Db, next_warm) + size_of(int) == size_of(Db))
+#assert(offset_of(Db, next_warm) + size_of(int) == offset_of(Db, rehash_freed))
+#assert(offset_of(Db, rehash_freed) + size_of(i64) == size_of(Db))
 #assert(size_of(Release) == 24)
 #assert(size_of(Dead) == size_of(Table) + 8)
 #assert(TABLE_SHORT_KEEP < TABLE_SHORT_SHRINK && TABLE_SHORT_SHRINK < TABLE_SHORT_FULL && TABLE_SHORT_FULL < GROUP_SLOTS)
 #assert(TABLE_SHORT_SHRINK * 2 == TABLE_SHORT_FULL && TABLE_SHORT_FIRST * 4 == TABLE_SHORT_SHRINK)
+#assert(REHASH_FREE_GROUPS * GROUP_SLOTS * size_of(Key_Handle) == TABLE_RELEASE_GRAIN)
 
 DB_COUNT :: 16
 DB_CORE_BYTES :: 328
@@ -109,6 +112,7 @@ REHASH_BUSY_TICK_NS :: 200_000
 REHASH_SYNC_CAP :: 1024
 REHASH_PRESSURE_DBS :: 16
 REHASH_PRESSURE_MOVES :: 64
+REHASH_FREE_GROUPS :: TABLE_RELEASE_GRAIN / (GROUP_SLOTS * size_of(Key_Handle))
 EXPIRE_SLOTS_PER_TICK :: 262144
 EXPIRE_CHUNK :: 256
 EXPIRE_TICK_NS :: 1_000_000
@@ -1108,11 +1112,47 @@ db_erase_expired :: proc "contextless" (db: ^Db, t: ^Table, i: int) {
 
 @(private = "file")
 db_rehash_swap :: proc "contextless" (db: ^Db) {
+	db_rehash_settle(db)
 	table_detach(&db.t[0])
 	db.t[0] = db.t[1]
 	db.t[1] = {}
 	db.rehash_idx = -1
 	store_rehashing -= 1
+}
+
+@(private = "file")
+db_rehash_settle :: proc "contextless" (db: ^Db) {
+	if db.role & DB_ROLE_HEAP != 0 || db.rehash_freed == 0 {
+		return
+	}
+	bytes := table_released_bytes(&db.t[0], db.rehash_freed)
+	intrinsics.atomic_add_explicit(&storage_table_bytes, bytes, .Relaxed)
+	intrinsics.atomic_add_explicit(&storage_table_mapped, bytes, .Relaxed)
+	db.rehash_freed = 0
+}
+
+db_rehash_freed_bytes :: proc "contextless" (db: ^Db) -> int {
+	if db.role & DB_ROLE_HEAP != 0 || db.rehash_freed == 0 {
+		return 0
+	}
+	return table_released_bytes(&db.t[0], db.rehash_freed)
+}
+
+@(private = "file")
+db_rehash_free :: proc "contextless" (db: ^Db, deadline: i64) {
+	for db.rehash_freed < db.rehash_idx {
+		next := min(db.rehash_idx, db.rehash_freed + REHASH_FREE_GROUPS)
+		bytes := table_release_groups(&db.t[0], db.rehash_freed, next)
+		db.rehash_freed = next
+		if bytes == 0 {
+			continue
+		}
+		intrinsics.atomic_sub_explicit(&storage_table_bytes, bytes, .Relaxed)
+		intrinsics.atomic_sub_explicit(&storage_table_mapped, bytes, .Relaxed)
+		if now_ns() >= deadline {
+			return
+		}
+	}
 }
 
 @(private = "file")
@@ -1922,6 +1962,7 @@ db_flush_in :: proc(db: ^Db, lazy: bool = false) {
 	scan := db.heap_objs > 0
 	if db.rehash_idx >= 0 {
 		store_rehashing -= 1
+		db_rehash_settle(db)
 	}
 	db_drop_next(db)
 	job := Lazy_Job {
@@ -2115,6 +2156,14 @@ db_tick :: proc "contextless" () {
 		}
 		if owners_on && store_rehashing > 0 && len(owner_active[.Rehash]) > 0 {
 			owner_rehash_tick(deadline)
+		}
+	}
+	if store_rehashing > 0 {
+		deadline := now_ns() + (RELEASE_TICK_NS if idle else RELEASE_BUSY_TICK_NS)
+		for d in db_parts {
+			if d.role & DB_ROLE_HEAP == 0 && d.rehash_freed < d.rehash_idx {
+				db_rehash_free(d, deadline)
+			}
 		}
 	}
 	if dead_len > 0 {
