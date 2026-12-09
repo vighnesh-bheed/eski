@@ -4439,7 +4439,8 @@ aof_rewrite_value :: proc(w: ^rdb.Writer, key: []u8, v: Slot_Value) {
 			remaining -= batch
 		}
 	case .Zset:
-		z := cast(zt.Zset)v.obj
+		view: Object_View
+		z := cast(zt.Zset)slot_object(v, &view)
 		remaining := zt.length(z)
 		it := zt.iter_make(z, false)
 		item: zt.Item

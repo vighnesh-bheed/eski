@@ -3,10 +3,10 @@
   "src/keyspace/pool.odin": "0263f07567f34ffdd1c8246f723538795a20c473e78af3d412054765745e3238",
   "src/keyspace/pool_test.odin": "3a274ce444fc5edcf7c4eea3406032dfbea983350696fd03f4662a1be3f71cf7",
   "src/keyspace_allocator.odin": "2fedcbee0be42b2694989952382306cbb93ba0aeab996325e60e6eda7f2b3c0e",
-  "src/keyspace_object.odin": "ec3a26b998c2668dc2292b1ba84eece38a9b4cfdd153191e7920280daad19cd6",
+  "src/keyspace_object.odin": "5bb0fb9ead9b3036914db5b4c66be94014a6cf1a8739f1d48c0086212c352848",
   "src/keyspace_snapshot.odin": "514806a9de9eccb52ecbc3150771027ec5999c9c6b03e8ab6fb2e4a7bacd7e83",
   "src/slab.odin": "f52315c0c6d46329b642e8c245a4291b2552a1cbc020d86a7a735198768882bb",
-  "src/store.odin": "c97303ea206188abea6561694213002abdf0c24a67f0b9747e22f457d3b9936c",
+  "src/store.odin": "ddfe00a383506cb438631b44d7c68724313f099af66e2bb5458ae49f1f079cfd",
   "src/table.odin": "c2564911749aab58f360f5efd3e7169dc2cca77f39bf3a440f6cdf10fbf8cd89",
   "src/value.odin": "636603b03555f5724db5bb2a54b490b5d608739226573eb14a65b03e2acf978c"
 }

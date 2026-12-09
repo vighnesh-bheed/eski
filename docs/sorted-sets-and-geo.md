@@ -15,6 +15,8 @@ redis-cli -p 6399 ZPOPMAX demo:scores 1
 
 `ZPOPMIN`, `ZPOPMAX` and `ZMPOP` remove extreme members. `BZPOPMIN`, `BZPOPMAX` and `BZMPOP` wait for data, with fractional-second timeouts and zero for an indefinite wait. Queued transaction execution does not block for a future write.
 
+Storage can switch a sorted set between a compact listpack and a skiplist with a member index as it changes. The key remains a sorted set across those transitions, and internal encoding names are not application contracts. A sorted set in the listpack form is kept directly in its key's slot without the 40-byte object header, unless a label scheme or owner mode is active, so `MEMORY USAGE` reports 40 bytes less for it than for the same sorted set behind an object. Sorted sets created by `ZADD` or `GEOADD`, written by a `STORE` form, copied, restored, loaded or published by keyspace workers take that form at once.
+
 ## Geospatial operations
 
 Geo coordinates are encoded in sorted-set scores. `GEOADD` accepts longitude/latitude/member triples with `NX`, `XX` and `CH`. `GEOPOS`, `GEOHASH` and `GEODIST` inspect coordinates or distance. Coordinates must be in the supported longitude/latitude range; distance calculations use the implementation's spherical-earth model rather than a surveying guarantee.

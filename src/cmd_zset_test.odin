@@ -31,7 +31,8 @@ zset_zero_pop_shapes :: proc(t: ^testing.T) {
 		z := zt.create_listpack()
 		_, _, _ = zt.add(z, 1, []u8{'m'}, {})
 		c := Conn{resp = version}
-		deleted := zpop_emit(&c, []u8{'k'}, nil, z, Zpop_Order{shape = .Keyed_Run, count = 0})
+		w := Zset_Write{z = z}
+		deleted := zpop_emit(&c, []u8{'k'}, &w, Zpop_Order{shape = .Keyed_Run, count = 0})
 		testing.expect(t, !deleted && zt.length(z) == 1)
 		testing.expect(t, string(c.wbuf[:c.wlen]) == "*2\r\n$1\r\nk\r\n*0\r\n")
 		runtime.heap_free(c.wbuf)
@@ -121,7 +122,8 @@ zpop_resp3_count_shapes :: proc(t: ^testing.T) {
 				args := [3][]u8{[]u8{'z'}, key, []u8{'1'}}
 				argc := explicit_count ? 3 : 2
 				cmd_zpopmin(&conn, args[:argc])
-				_, remaining, wrong := zset_lookup(key, true)
+				view: Object_View
+				_, remaining, wrong := zset_lookup(key, true, &view)
 				testing.expect(t, !wrong && (remaining == nil) == (initial == 1))
 				if remaining != nil {
 					testing.expect(t, zt.length(remaining) == 1)
@@ -174,7 +176,8 @@ zset_nonstore_scores_and_error_precedence :: proc(t: ^testing.T) {
 	cmd_zunionstore(&conn, store_args[:])
 	testing.expect(t, string(conn.wbuf[:conn.wlen]) == ":1\r\n")
 	runtime.heap_free(conn.wbuf)
-	_, stored, wrong := zset_lookup(dest_key, true)
+	view: Object_View
+	_, stored, wrong := zset_lookup(dest_key, true, &view)
 	testing.expect(t, !wrong && stored != nil && stored.encoding == .Listpack)
 	stored_score, found := zt.score(stored, []u8{'a'})
 	testing.expect(t, found && transmute(u64)stored_score == 0)
@@ -225,7 +228,8 @@ zset_mpop_count_replies :: proc(t: ^testing.T) {
 					cmd_zmpop(&conn, args[1:])
 				}
 				expected := "-ERR count should be greater than 0\r\n"
-				_, remaining, wrong := zset_lookup(key, true)
+				view: Object_View
+				_, remaining, wrong := zset_lookup(key, true, &view)
 				if text == "1" {
 					testing.expect(t, !wrong && remaining == nil)
 					expected = "*2\r\n$9\r\nmpop-edge\r\n*1\r\n*2\r\n$1\r\nm\r\n$1\r\n1\r\n"
@@ -241,4 +245,273 @@ zset_mpop_count_replies :: proc(t: ^testing.T) {
 			}
 		}
 	}
+}
+
+zset_test_cleanup :: proc() {
+	db_flush_all()
+	zset_reset_scratch()
+	delete(zset_views)
+	delete(zset_popped)
+	delete(zset_pop_arena)
+	zset_views = nil
+	zset_popped = nil
+	zset_pop_arena = nil
+	stats_reset()
+	for i := 0; i < 1024 && zt.maintenance_pending(); i += 1 {
+		zt.maintenance_release()
+	}
+}
+
+zset_test_charge :: proc(key: string, db: ^Db = nil) -> int {
+	e := db_find_in(db if db != nil else db_cur, set_test_bytes(key))
+	if entry_is_direct(e) {
+		return direct_value_bytes(rawptr(e.vp.ref.addr))
+	}
+	return zset_object_acct(entry_object(e, .Zset))
+}
+
+zset_test_exact :: proc(key: string, db: ^Db = nil) -> bool {
+	d := db if db != nil else db_cur
+	e := db_find_in(d, set_test_bytes(key))
+	if e == nil || entry_type(e) != .Zset {
+		return false
+	}
+	if entry_is_direct(e) {
+		view: Object_View
+		z := zset_of(e, &view)
+		return z.encoding == .Listpack && e.kp.small.tag.val_form == FORM_PACKED && entry_object(e, .Zset) == nil && direct_value_bytes(rawptr(e.vp.ref.addr)) == zt.storage_memory(z)
+	}
+	z := cast(zt.Zset)entry_object(e, .Zset)
+	return (labels_on || z.encoding == .Skiplist) && z.acct == zt.memory_usage(z) && (z.encoding == .Listpack || z.sl.resize == nil || z.sl.resize.reg == d.zctx)
+}
+
+zset_test_heap_sum :: proc(keys: []string) -> (total: int) {
+	for key in keys {
+		total += zset_test_charge(key)
+	}
+	return
+}
+
+zset_test_length :: proc(key: string) -> int {
+	e := db_find(set_test_bytes(key))
+	if e == nil {
+		return 0
+	}
+	view: Object_View
+	return zt.length(zset_of(e, &view))
+}
+
+zset_test_body :: proc(reply: string) -> string {
+	start := 1
+	for reply[start] != '\r' {
+		start += 1
+	}
+	size, sized := parse_i64(transmute([]u8)reply[1:start])
+	if !sized {
+		return ""
+	}
+	return reply[start + 2:start + 2 + int(size)]
+}
+
+@(test)
+zset_direct_forms_and_accounting :: proc(t: ^testing.T) {
+	if len(dbs) == 0 {
+		db_init()
+	}
+	db_cur = &dbs[0]
+	db_flush_all()
+	defer zset_test_cleanup()
+	c := Conn{fd = -1, db = db_cur, resp = 2, wcap = 65536}
+	c.wbuf = cast([^]u8)runtime.heap_alloc(c.wcap)
+	defer runtime.heap_free(c.wbuf)
+	used, heap, objects := db_used_memory, db_cur.heap_bytes, db_cur.heap_objs
+	testing.expect_value(t, set_test_call(&c, cmd_zadd, []string{"ZADD", "forms", "1", "a", "2", "b"}), ":2\r\n")
+	e := db_find(set_test_bytes("forms"))
+	testing.expect_value(t, e.kp.small.tag.val_form, u8(FORM_PACKED))
+	testing.expect_value(t, entry_type(e), Obj_Type.Zset)
+	testing.expect_value(t, entry_obj_encoding(e), Obj_Encoding.Listpack)
+	testing.expect(t, entry_object(e, .Zset) == nil && e.val == nil)
+	testing.expect(t, zset_test_exact("forms"))
+	testing.expect_value(t, db_cur.heap_objs, objects + 1)
+	testing.expect_value(t, db_cur.heap_bytes - heap, zset_test_charge("forms"))
+	testing.expect_value(t, db_used_memory - used, zset_test_charge("forms"))
+	testing.expect_value(t, entry_memory(e), zset_test_charge("forms"))
+	reply := set_test_call(&c, cmd_zincrby, []string{"ZINCRBY", "forms", "inf", "a"})
+	testing.expect(t, len(reply) > 0 && reply[0] == '$')
+	charge := zset_test_charge("forms")
+	testing.expect_value(t, set_test_call(&c, cmd_zincrby, []string{"ZINCRBY", "forms", "-inf", "a"}), "-ERR resulting score is not a number (NaN)\r\n")
+	testing.expect(t, zset_test_exact("forms") && zset_test_charge("forms") == charge && zset_test_length("forms") == 2)
+	testing.expect_value(t, set_test_call(&c, cmd_zadd, []string{"ZADD", "forms", "INCR", "-inf", "a"}), "-ERR resulting score is not a number (NaN)\r\n")
+	testing.expect(t, zset_test_exact("forms") && zset_test_charge("forms") == charge)
+	long := "0123456789012345678901234567890123456789012345678901234567890123456789"
+	testing.expect_value(t, set_test_call(&c, cmd_zadd, []string{"ZADD", "forms", "3", long}), ":1\r\n")
+	e = db_find(set_test_bytes("forms"))
+	testing.expect_value(t, e.kp.small.tag.val_form, u8(FORM_OBJECT))
+	testing.expect_value(t, entry_obj_encoding(e), Obj_Encoding.Skiplist)
+	testing.expect(t, zset_test_exact("forms"))
+	testing.expect_value(t, db_cur.heap_objs, objects + 1)
+	testing.expect_value(t, db_cur.heap_bytes - heap, zset_test_charge("forms"))
+	testing.expect_value(t, db_used_memory - used, zset_test_charge("forms"))
+	testing.expect_value(t, zset_test_length("forms"), 3)
+	db_remove(set_test_bytes("forms"))
+	testing.expect_value(t, db_cur.heap_objs, objects)
+	testing.expect_value(t, db_cur.heap_bytes, heap)
+	testing.expect_value(t, db_used_memory, used)
+	set_test_call(&c, cmd_zadd, []string{"ZADD", "gone", "1", "a", "2", "b"})
+	testing.expect_value(t, set_test_call(&c, cmd_zrem, []string{"ZREM", "gone", "a", "b"}), ":2\r\n")
+	testing.expect(t, db_find(set_test_bytes("gone")) == nil)
+	testing.expect_value(t, db_cur.heap_bytes, heap)
+	testing.expect_value(t, db_used_memory, used)
+	set_test_call(&c, cmd_zadd, []string{"ZADD", "ranged", "1", "a", "2", "b", "3", "c"})
+	testing.expect_value(t, set_test_call(&c, cmd_zremrangebyscore, []string{"ZREMRANGEBYSCORE", "ranged", "2", "2"}), ":1\r\n")
+	testing.expect_value(t, set_test_call(&c, cmd_zremrangebylex, []string{"ZREMRANGEBYLEX", "ranged", "[z", "+"}), ":0\r\n")
+	testing.expect(t, zset_test_exact("ranged") && zset_test_length("ranged") == 2)
+	testing.expect_value(t, set_test_call(&c, cmd_zremrangebyrank, []string{"ZREMRANGEBYRANK", "ranged", "0", "-1"}), ":2\r\n")
+	testing.expect(t, db_find(set_test_bytes("ranged")) == nil)
+	testing.expect_value(t, db_cur.heap_bytes, heap)
+	set_test_call(&c, cmd_zadd, []string{"ZADD", "moved", "1", "a"})
+	charge = zset_test_charge("moved")
+	other_heap := dbs[1].heap_bytes
+	testing.expect(t, db_move(&dbs[0], &dbs[1], set_test_bytes("moved")))
+	testing.expect_value(t, dbs[1].heap_bytes - other_heap, charge)
+	testing.expect_value(t, db_cur.heap_bytes, heap)
+	testing.expect(t, zset_test_exact("moved", &dbs[1]))
+	db_flush_all()
+	testing.expect_value(t, db_used_memory, used)
+}
+
+@(test)
+zset_write_guard_lifecycle :: proc(t: ^testing.T) {
+	if len(dbs) == 0 {
+		db_init()
+	}
+	db_cur = &dbs[0]
+	db_flush_all()
+	defer zset_test_cleanup()
+	c := Conn{fd = -1, db = db_cur, resp = 2, wcap = 65536}
+	c.wbuf = cast([^]u8)runtime.heap_alloc(c.wcap)
+	defer runtime.heap_free(c.wbuf)
+	set_test_call(&c, cmd_zadd, []string{"ZADD", "guard", "1", "a", "2", "b"})
+	w: Zset_Write
+	z := zset_write_open(&w, db_find(set_test_bytes("guard")))
+	testing.expect(t, w.direct && z == &w.obj && zset_write_intact(&w))
+	_, _, _ = zt.add(z, 3, set_test_bytes("c"), {})
+	when ODIN_DEBUG {
+		testing.expect(t, !zset_write_intact(&w))
+	}
+	zset_write_commit(&w)
+	testing.expect(t, zset_write_intact(&w) && zset_test_exact("guard"))
+	testing.expect_value(t, zset_test_length("guard"), 3)
+	created: Zset_Write
+	fresh := zset_write_create(&created, 1, 1)
+	_, _, _ = zt.add(fresh, 1, set_test_bytes("q"), {})
+	when ODIN_DEBUG {
+		testing.expect(t, !zset_write_intact(&created))
+	}
+	e, _ := db_upsert(set_test_bytes("created"))
+	zset_write_commit_new(&created, e)
+	testing.expect(t, zset_write_intact(&created) && zset_test_exact("created"))
+	wrapper := zt.create_listpack()
+	_, _, _ = zt.add(wrapper, 1, set_test_bytes("w1"), {})
+	e, _ = db_upsert(set_test_bytes("wrapped"))
+	zset_attach(e, wrapper)
+	testing.expect_value(t, db_find(set_test_bytes("wrapped")).kp.small.tag.val_form, u8(FORM_OBJECT))
+	keys := []string{"guard", "created", "wrapped"}
+	testing.expect_value(t, db_cur.heap_bytes, zset_test_heap_sum(keys))
+	testing.expect_value(t, set_test_call(&c, cmd_zadd, []string{"ZADD", "wrapped", "2", "w2"}), ":1\r\n")
+	testing.expect_value(t, db_find(set_test_bytes("wrapped")).kp.small.tag.val_form, u8(FORM_PACKED))
+	testing.expect(t, zset_test_exact("wrapped"))
+	testing.expect_value(t, db_cur.heap_bytes, zset_test_heap_sum(keys))
+	adopted := zt.create_listpack()
+	_, _, _ = zt.add(adopted, 1, set_test_bytes("1"), {})
+	e, _ = db_upsert(set_test_bytes("adopted"))
+	zset_object_adopt(e, adopted)
+	testing.expect_value(t, db_find(set_test_bytes("adopted")).kp.small.tag.val_form, u8(FORM_PACKED))
+	testing.expect(t, zset_test_exact("adopted"))
+	loaded: zt.Zset_Object
+	zt.init_skiplist(&loaded, 0)
+	_, _, _ = zt.add(&loaded, 1, set_test_bytes("x"), {})
+	obj, form := zset_loaded_value(&loaded)
+	testing.expect_value(t, form, u8(0))
+	e, _ = db_upsert(set_test_bytes("big"))
+	zset_copy_attach(e, set_test_bytes("big"), obj, u64(form))
+	testing.expect(t, zset_test_exact("big"))
+	promoted: Zset_Write
+	grown := zset_write_open(&promoted, db_find(set_test_bytes("guard")))
+	long := "0123456789012345678901234567890123456789012345678901234567890123456789"
+	_, _, _ = zt.add(grown, 4, set_test_bytes(long), {})
+	testing.expect_value(t, grown.encoding, zt.Encoding.Skiplist)
+	zset_write_commit(&promoted)
+	testing.expect_value(t, db_find(set_test_bytes("guard")).kp.small.tag.val_form, u8(FORM_OBJECT))
+	testing.expect(t, zset_test_exact("guard"))
+	testing.expect_value(t, zset_test_length("guard"), 4)
+	testing.expect_value(t, db_cur.heap_bytes, zset_test_heap_sum([]string{"guard", "created", "wrapped", "adopted", "big"}))
+}
+
+@(test)
+zset_direct_pop_store_and_dump :: proc(t: ^testing.T) {
+	if len(dbs) == 0 {
+		db_init()
+	}
+	db_cur = &dbs[0]
+	db_flush_all()
+	defer zset_test_cleanup()
+	c := Conn{fd = -1, db = db_cur, resp = 2, wcap = 65536}
+	c.wbuf = cast([^]u8)runtime.heap_alloc(c.wcap)
+	defer runtime.heap_free(c.wbuf)
+	heap := db_cur.heap_bytes
+	arguments := make([dynamic]string)
+	defer delete(arguments)
+	append(&arguments, "ZADD", "pops")
+	names: [100][8]u8
+	scores: [100][8]u8
+	for i in 0 ..< 100 {
+		n := format_u64(raw_data(names[i][1:]), u64(i))
+		names[i][0] = 'm'
+		s := format_u64(raw_data(scores[i][:]), u64(i))
+		append(&arguments, string(scores[i][:s]), string(names[i][:n + 1]))
+	}
+	set_test_call(&c, cmd_zadd, arguments[:])
+	testing.expect_value(t, db_find(set_test_bytes("pops")).kp.small.tag.val_form, u8(FORM_PACKED))
+	reply := set_test_call(&c, cmd_zpopmin, []string{"ZPOPMIN", "pops", "95"})
+	prefix := "*190\r\n$2\r\nm0\r\n$1\r\n0\r\n$2\r\nm1\r\n$1\r\n1\r\n"
+	testing.expect(t, len(reply) > len(prefix) && reply[:len(prefix)] == prefix)
+	testing.expect_value(t, zset_test_length("pops"), 5)
+	testing.expect(t, zset_test_exact("pops"))
+	testing.expect_value(t, db_cur.heap_bytes - heap, zset_test_charge("pops"))
+	first := make([]u8, len(set_test_call(&c, cmd_dump, []string{"DUMP", "pops"})))
+	defer delete(first)
+	copy(first, c.wbuf[:c.wlen])
+	body := zset_test_body(string(first))
+	testing.expect(t, len(body) > 0)
+	testing.expect_value(t, set_test_call(&c, cmd_restore, []string{"RESTORE", "restored", "0", body}), "+OK\r\n")
+	testing.expect_value(t, db_find(set_test_bytes("restored")).kp.small.tag.val_form, u8(FORM_PACKED))
+	testing.expect(t, zset_test_exact("restored"))
+	testing.expect_value(t, set_test_call(&c, cmd_dump, []string{"DUMP", "restored"}), string(first))
+	testing.expect_value(t, db_cur.heap_bytes - heap, zset_test_heap_sum([]string{"pops", "restored"}))
+	reply = set_test_call(&c, cmd_zpopmax, []string{"ZPOPMAX", "restored", "10"})
+	prefix = "*10\r\n$3\r\nm99\r\n$2\r\n99\r\n"
+	testing.expect(t, len(reply) > len(prefix) && reply[:len(prefix)] == prefix)
+	testing.expect(t, db_find(set_test_bytes("restored")) == nil)
+	testing.expect_value(t, db_cur.heap_bytes - heap, zset_test_charge("pops"))
+	testing.expect_value(t, set_test_call(&c, cmd_zunionstore, []string{"ZUNIONSTORE", "pops", "2", "pops", "pops"}), ":5\r\n")
+	testing.expect(t, zset_test_exact("pops") && zset_test_length("pops") == 5)
+	testing.expect_value(t, set_test_call(&c, cmd_zscore, []string{"ZSCORE", "pops", "m95"}), "$3\r\n190\r\n")
+	testing.expect_value(t, set_test_call(&c, cmd_zrangestore, []string{"ZRANGESTORE", "pops", "pops", "0", "1"}), ":2\r\n")
+	testing.expect(t, zset_test_exact("pops") && zset_test_length("pops") == 2)
+	testing.expect_value(t, set_test_call(&c, cmd_zinterstore, []string{"ZINTERSTORE", "inter", "1", "pops"}), ":2\r\n")
+	testing.expect(t, zset_test_exact("inter"))
+	testing.expect_value(t, set_test_call(&c, cmd_zdiffstore, []string{"ZDIFFSTORE", "inter", "2", "inter", "pops"}), ":0\r\n")
+	testing.expect(t, db_find(set_test_bytes("inter")) == nil)
+	testing.expect_value(t, set_test_call(&c, cmd_zremrangebyrank, []string{"ZREMRANGEBYRANK", "pops", "0", "-1"}), ":2\r\n")
+	testing.expect(t, db_find(set_test_bytes("pops")) == nil)
+	testing.expect_value(t, db_cur.heap_bytes, heap)
+	set_test_call(&c, cmd_zadd, []string{"ZADD", "ints", "1", "100", "2", "x", "3", "-7"})
+	testing.expect_value(t, set_test_call(&c, cmd_zmpop, []string{"ZMPOP", "1", "ints", "MIN", "COUNT", "2"}), "*2\r\n$4\r\nints\r\n*2\r\n*2\r\n$3\r\n100\r\n$1\r\n1\r\n*2\r\n$1\r\nx\r\n$1\r\n2\r\n")
+	testing.expect(t, zset_test_exact("ints") && zset_test_length("ints") == 1)
+	testing.expect_value(t, set_test_call(&c, cmd_copy, []string{"COPY", "ints", "copied"}), ":1\r\n")
+	testing.expect(t, zset_test_exact("copied"))
+	testing.expect_value(t, set_test_call(&c, cmd_zpopmin, []string{"ZPOPMIN", "copied"}), "*2\r\n$2\r\n-7\r\n$1\r\n3\r\n")
+	testing.expect(t, db_find(set_test_bytes("copied")) == nil)
+	testing.expect_value(t, db_cur.heap_bytes - heap, zset_test_charge("ints"))
 }

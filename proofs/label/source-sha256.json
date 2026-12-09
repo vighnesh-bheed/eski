@@ -19,7 +19,7 @@
   "src/keyspace_labels.odin": "3e0e98fb24d67b6f0596fe464ea408dd6e2f95f5ff00900db88106b6c34038cb",
   "src/keyspace_labels_scan.odin": "9b4858371e2bf6dcb1f86656c1a5e16296eba5b39ae10423bd9745386358b779",
   "src/keyspace_labels_cmd.odin": "446b5a396194324f01b2a40a96078bc8ce9a02d20c770de3ecb3d98094c8d4c7",
-  "src/store.odin": "c97303ea206188abea6561694213002abdf0c24a67f0b9747e22f457d3b9936c",
+  "src/store.odin": "ddfe00a383506cb438631b44d7c68724313f099af66e2bb5458ae49f1f079cfd",
   "src/cmd_generic.odin": "6c7766861250fd037e7dd4232ce7738041f1bdc86b9a00b72ca981c0ed6b7120",
   "src/cmd_copy.odin": "9c632b0465e5b362577c71d9efdb2e7bd5fef304bba67bc4b92b045f6185c173",
   "src/cmd_string.odin": "5f3331baa186aef24cbc108a0b63efd8bac0ea6416414cc18c05f3cb69df93be",
@@ -32,6 +32,6 @@
   "src/keyspace_owners_quota.odin": "f593e9913b8faf6330e086eff86f678d8d7054152328f675573a7b5cecfb6f80",
   "src/owner_commands.odin": "a6d32a1360ff6ce0380f2a0cf8155b747e63c6d16fdaab94635fb803a36de028",
   "src/cmd_server.odin": "a308dcd0d100c3a524128f0f7f50f284cd4be6a8fa4be49b5c1ceca680a4967d",
-  "src/cmd_persist.odin": "3f767b806ea73e9ee4ccfe01801746c5522832000407f9dfc63f6e663caa9754",
+  "src/cmd_persist.odin": "b7bb8d8fb1e4558ded2effcb3ba60c37fc91dde0601e0cfc0ee0823974789937",
   "src/persist_access.odin": "64d5a73ee36c947d13952b9e98ffe14bd4bcbe71022a46d48b272044adf6437b"
 }

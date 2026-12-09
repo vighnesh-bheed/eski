@@ -31,6 +31,7 @@ keyspace_object_memory :: proc "contextless" (kind: Obj_Type, object: rawptr) ->
 keyspace_view_memory :: proc "contextless" (kind: Obj_Type, view: rawptr) -> int {
 	#partial switch kind {
 	case .Set: return size_of(st.Set_Object) + st.storage_memory(cast(st.Set)view)
+	case .Zset: return size_of(zt.Zset_Object) + zt.storage_memory(cast(zt.Zset)view)
 	}
 	return 0
 }

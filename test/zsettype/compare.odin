@@ -1,5 +1,6 @@
 package zsettype_harness
 
+import eski "../../src"
 import lp "../../src/listpack"
 import zt "../../src/zsettype"
 import ht "../../src/hashtype"
@@ -161,7 +162,8 @@ model_pairs :: proc(z: zt.Zset) -> [dynamic]Pair {
 }
 
 compare_dump :: proc(cs: ^Compare_State, idx: int, args: [][]u8, rr: Reply) {
-	z, found, wrong := lookup_zset(&cs.m, args[1])
+	view: eski.Object_View
+	z, found, wrong := lookup_zset(&cs.m, args[1], &view)
 	if rr.kind == .Null {
 		record(cs, idx, args, .Dump_Missing, !found, rr.raw, nil, "redis has no key")
 		return
@@ -306,7 +308,8 @@ check_zrandmember :: proc(z: zt.Zset, r: Reply, count: i64, withscores: bool, re
 }
 
 compare_zrandmember :: proc(cs: ^Compare_State, idx: int, args: [][]u8, rr: Reply) {
-	z, found, wrong := lookup_zset(&cs.m, args[1])
+	view: eski.Object_View
+	z, found, wrong := lookup_zset(&cs.m, args[1], &view)
 	mine := strings.clone(string(exec(&cs.m, args)), context.temp_allocator)
 	if len(args) >= 3 {
 		count, withscores, err := zt.parse_zrandmember(args)
@@ -399,7 +402,8 @@ scan_union_ok :: proc(wrapper: Reply, z: zt.Zset, opts: ht.Scan_Options, complet
 }
 
 compare_zscan :: proc(cs: ^Compare_State, idx: int, args: [][]u8, rr: Reply) {
-	z, found, wrong := lookup_zset(&cs.m, args[1])
+	view: eski.Object_View
+	z, found, wrong := lookup_zset(&cs.m, args[1], &view)
 	mine := scan_pages_model(&cs.m, args)
 	start, cok := ht.parse_scan_cursor(args[2])
 	opts, oerr := ht.parse_scan_options(args[3:], false)

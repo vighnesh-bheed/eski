@@ -52,51 +52,49 @@ pack_members_sound :: proc(pack: [^]u8) -> bool {
 	return true
 }
 
-rdb_load_packed :: proc(r: ^rdb.Reader, rdbtype: int, deep: bool) -> Zset {
+rdb_load_packed :: proc(r: ^rdb.Reader, rdbtype: int, deep: bool, z: Zset) -> bool {
 	blob, got := rdb.get_string(r, 0)
 	if !got {
-		return nil
+		return false
 	}
 	pack, sound := import_pack(blob, rdbtype, deep)
 	if !sound {
 		lp.lp_free(pack)
 		rdb.corrupt(r, packed_reason(rdbtype))
-		return nil
+		return false
 	}
 	members := zzl_length(pack)
 	if members == 0 {
 		lp.lp_free(pack)
 		r.status = .Empty_Key
-		return nil
+		return false
 	}
-	z := cast(Zset)mem_alloc_zero(size_of(Zset_Object))
-	z.encoding = .Listpack
-	z.lp = pack
+	z^ = {encoding = .Listpack, lp = pack}
 	if members <= zset_max_listpack_entries {
-		return z
+		return true
 	}
 	if !pack_members_sound(pack) {
-		destroy(z)
+		release_storage(z)
 		rdb.corrupt(r, packed_reason(rdbtype))
-		return nil
+		return false
 	}
 	convert_to_skiplist(z, members)
-	return z
+	return true
 }
 
-rdb_load_pairs :: proc(r: ^rdb.Reader, binary_scores: bool) -> Zset {
+rdb_load_pairs :: proc(r: ^rdb.Reader, binary_scores: bool, z: Zset) -> bool {
 	count := rdb.get_len(r)
 	switch {
 	case !rdb.ok(r):
-		return nil
+		return false
 	case count == 0:
 		r.status = .Empty_Key
-		return nil
+		return false
 	case count > u64(max(int) / size_of(^Node) / 4):
 		rdb.corrupt(r, "Invalid sorted set length")
-		return nil
+		return false
 	}
-	z := create_skiplist(int(min(count, u64(4096))))
+	init_skiplist(z, int(min(count, u64(4096))))
 	widest, total := 0, 0
 	for _ in 0 ..< count {
 		member, got := rdb.get_string(r, 0)
@@ -125,20 +123,31 @@ rdb_load_pairs :: proc(r: ^rdb.Reader, binary_scores: bool) -> Zset {
 		total += len(member)
 	}
 	if !rdb.ok(r) {
-		destroy(z)
-		return nil
+		release_storage(z)
+		return false
 	}
 	convert_to_listpack_if_needed(z, widest, total)
-	return z
+	return true
+}
+
+rdb_load_into :: proc(r: ^rdb.Reader, rdbtype: int, deep: bool, z: Zset) -> bool {
+	z^ = {}
+	switch rdbtype {
+	case rdb.TYPE_ZSET_LISTPACK, rdb.TYPE_ZSET_ZIPLIST:
+		return rdb_load_packed(r, rdbtype, deep, z)
+	case rdb.TYPE_ZSET, rdb.TYPE_ZSET_2:
+		return rdb_load_pairs(r, rdbtype == rdb.TYPE_ZSET_2, z)
+	}
+	rdb.corrupt(r, "Unknown sorted set encoding")
+	return false
 }
 
 rdb_load :: proc(r: ^rdb.Reader, rdbtype: int, deep: bool) -> Zset {
-	switch rdbtype {
-	case rdb.TYPE_ZSET_LISTPACK, rdb.TYPE_ZSET_ZIPLIST:
-		return rdb_load_packed(r, rdbtype, deep)
-	case rdb.TYPE_ZSET, rdb.TYPE_ZSET_2:
-		return rdb_load_pairs(r, rdbtype == rdb.TYPE_ZSET_2)
+	loaded: Zset_Object
+	if !rdb_load_into(r, rdbtype, deep, &loaded) {
+		return nil
 	}
-	rdb.corrupt(r, "Unknown sorted set encoding")
-	return nil
+	z := object_new()
+	z^ = loaded
+	return z
 }

@@ -306,7 +306,7 @@ debug_listpack :: proc(c: ^Conn, key: []u8) {
 		p = h.lp
 	} else if s := st.Set(entry_object_read(e, .Set, &view)); s != nil {
 		p = s.data
-	} else if z := zt.Zset(entry_object(e, .Zset)); z != nil {
+	} else if z := zt.Zset(entry_object_read(e, .Zset, &view)); z != nil {
 		p = z.lp
 	}
 	if p != nil {
