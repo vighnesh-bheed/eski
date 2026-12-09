@@ -5,8 +5,8 @@
   "src/keyspace_allocator.odin": "2fedcbee0be42b2694989952382306cbb93ba0aeab996325e60e6eda7f2b3c0e",
   "src/keyspace_object.odin": "58a5998102bdc65b5d6e8f0e5d1a1f9a803168b3aaa6783e4258d6b60d989218",
   "src/keyspace_snapshot.odin": "514806a9de9eccb52ecbc3150771027ec5999c9c6b03e8ab6fb2e4a7bacd7e83",
-  "src/slab.odin": "9316067bb21236a1cc8854c20f7a94c6bfe6388918dec18a9c3e27abcec7eaf7",
-  "src/store.odin": "9414b7b2550532b59bb328cd0f88bcde30edcfb62f3b97b10d0040e174974065",
-  "src/table.odin": "7bacb360381bd8027c0569b71ea4ca876748ec8a24fb80aa91a1fefdc7263bbe",
+  "src/slab.odin": "f52315c0c6d46329b642e8c245a4291b2552a1cbc020d86a7a735198768882bb",
+  "src/store.odin": "cee9550f54003bdfc778dc1f57477f6ca8cef11eef8c53c772aff77f150f5250",
+  "src/table.odin": "c2564911749aab58f360f5efd3e7169dc2cca77f39bf3a440f6cdf10fbf8cd89",
   "src/value.odin": "f9573f013f12771326949b696e74d2f0f254cb1e10ee6b6e440fedaa233ac3c7"
 }

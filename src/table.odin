@@ -18,6 +18,7 @@ TABLE_HEAP_MAX_CAP :: 1024
 TABLE_HEAP_ALIGN :: 64
 TABLE_HEAP_WARM :: -1
 TABLE_COLD_WARM :: -2
+TABLE_RELEASE_GRAIN :: HUGE_PAGE
 
 Group :: #simd[GROUP_SLOTS]u8
 
@@ -57,6 +58,7 @@ TABLE_TIGHT_DEN :: 4
 
 #assert(TABLE_SLOT_BYTES == 19)
 #assert(GROUP_SLOTS * size_of(Slot_Meta) <= 64)
+#assert(TABLE_RELEASE_GRAIN % TABLE_PAGE == 0 && TABLE_RELEASE_GRAIN & (TABLE_RELEASE_GRAIN - 1) == 0)
 
 lookup_make :: #force_inline proc "contextless" (key: []u8) -> (l: Lookup) {
 	l.key = key
@@ -313,6 +315,53 @@ table_detach :: proc "contextless" (t: ^Table) {
 		}
 	}
 	t^ = {}
+}
+
+@(private = "file")
+table_release_span :: #force_inline proc "contextless" (base: rawptr, stride: int, groups: i64) -> (lo: uintptr, hi: uintptr) {
+	start := uintptr(base)
+	lo = (start + TABLE_RELEASE_GRAIN - 1) &~ uintptr(TABLE_RELEASE_GRAIN - 1)
+	hi = max(lo, (start + uintptr(stride) * uintptr(groups)) &~ uintptr(TABLE_RELEASE_GRAIN - 1))
+	return
+}
+
+@(private = "file")
+table_release_arrays :: #force_inline proc "contextless" (t: ^Table) -> (bases: [3]rawptr, strides: [3]int) {
+	metas, keys, vals := soa_unzip(t.slots)
+	bases = {rawptr(raw_data(metas)), rawptr(raw_data(keys)), rawptr(raw_data(vals))}
+	strides = {GROUP_SLOTS * size_of(Slot_Meta), GROUP_SLOTS * size_of(Key_Handle), GROUP_SLOTS * size_of(Val_Handle)}
+	return
+}
+
+table_released_bytes :: proc "contextless" (t: ^Table, groups: i64) -> (bytes: int) {
+	if t.region == nil || t.warm_at == TABLE_HEAP_WARM || groups <= 0 {
+		return
+	}
+	bases, strides := table_release_arrays(t)
+	for base, i in bases {
+		lo, hi := table_release_span(base, strides[i], groups)
+		bytes += int(hi - lo)
+	}
+	return
+}
+
+table_release_groups :: proc "contextless" (t: ^Table, from: i64, to: i64) -> (bytes: int) {
+	if t.region == nil || t.warm_at == TABLE_HEAP_WARM || to <= from {
+		return
+	}
+	bases, strides := table_release_arrays(t)
+	for base, i in bases {
+		_, done := table_release_span(base, strides[i], from)
+		_, hi := table_release_span(base, strides[i], to)
+		if hi <= done {
+			continue
+		}
+		if linux.madvise(rawptr(done), uint(hi - done), .DONTNEED) != .NONE || linux.mprotect(rawptr(done), uint(hi - done), {}) != .NONE {
+			store_fatal("cannot release key table pages")
+		}
+		bytes += int(hi - done)
+	}
+	return
 }
 
 table_find :: #force_inline proc "contextless" (t: ^Table, s: ^Slab, l: ^Lookup, want_meta: bool) -> int #no_bounds_check {

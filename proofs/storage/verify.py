@@ -1086,7 +1086,7 @@ PROCEDURES = ('Entry', 'mem_alloc', 'mem_free', 'key_store', 'key_store_heap', '
               'db_drop_next', 'db_make_room', 'scan_take_home', 'scan_round', 'big_new', 'big_attach', 'val_release',
               'entry_load', 'entry_view', 'entry_store', 'entry_store_heap', 'entry_append', 'entry_append_heap',
               'entry_heap_open', 'entry_heap_close', 'string_grown_capacity', 'entry_setrange', 'db_move_heap',
-              'table_alloc_owner', 'table_lanes', 'table_alloc_short', 'db_table_compact')
+              'table_alloc_owner', 'table_lanes', 'table_alloc_short', 'db_table_compact', 'db_rehash_settle')
 SLAB_CONSTANTS = ('SLAB_UNIT', 'SLAB_MAX', 'SLAB_CLASSES')
 SLAB_DECLARATIONS = (('slab_class_size', ':='), ('slab_class', '::'), ('slab_size_of', '::'))
 

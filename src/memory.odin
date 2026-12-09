@@ -238,7 +238,7 @@ mem_reset_peak :: proc() {
 }
 
 mem_db_overhead :: proc "contextless" (db: ^Db) -> int {
-	return db.t[0].size + db.t[1].size + db.next.size
+	return db.t[0].size + db.t[1].size + db.next.size - db_rehash_freed_bytes(db)
 }
 
 mem_db_total_overhead :: proc "contextless" (db: ^Db) -> int {
@@ -275,7 +275,7 @@ mem_overhead :: proc() -> (mh: Mem_Overhead) {
 	for d in db_parts {
 		mh.keys += db_size_of(d)
 		if d.rehash_idx >= 0 {
-			mh.rehashing += d.t[0].size
+			mh.rehashing += d.t[0].size - db_rehash_freed_bytes(d)
 			mh.rehash_count += 1
 		}
 	}

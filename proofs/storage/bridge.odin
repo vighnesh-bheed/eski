@@ -45,6 +45,7 @@ Db :: struct {
 	heap_bytes:    int,
 	next:          Table,
 	next_warm:     int,
+	rehash_freed:  i64,
 	mc:            ^Mc_Table,
 	role:          u8,
 }
