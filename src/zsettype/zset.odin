@@ -53,37 +53,65 @@ Iter :: struct {
 	started: bool,
 }
 
-create_listpack :: proc "contextless" () -> Zset {
-	z := cast(Zset)mem_alloc_zero(size_of(Zset_Object))
-	z.encoding = .Listpack
+object_new :: proc "contextless" () -> Zset {
+	return cast(Zset)mem_alloc_zero(size_of(Zset_Object))
+}
+
+object_free :: proc "contextless" (z: Zset) {
+	mem_free(z)
+}
+
+init_listpack :: proc "contextless" (z: Zset) {
+	z^ = {encoding = .Listpack}
 	z.lp = lp.lp_new(0)
+}
+
+init_skiplist :: proc "contextless" (z: Zset, expected: int) {
+	z^ = {encoding = .Skiplist, sl = sl_create(expected)}
+}
+
+type_init :: proc "contextless" (z: Zset, size_hint: int, val_len_hint: int) {
+	if size_hint <= zset_max_listpack_entries && val_len_hint <= zset_max_listpack_value {
+		init_listpack(z)
+	} else {
+		init_skiplist(z, size_hint)
+	}
+}
+
+create_listpack :: proc "contextless" () -> Zset {
+	z := object_new()
+	init_listpack(z)
 	return z
 }
 
 create_skiplist :: proc "contextless" (expected: int) -> Zset {
-	z := cast(Zset)mem_alloc_zero(size_of(Zset_Object))
-	z.encoding = .Skiplist
-	z.sl = sl_create(expected)
+	z := object_new()
+	init_skiplist(z, expected)
 	return z
 }
 
 type_create :: proc "contextless" (size_hint: int, val_len_hint: int) -> Zset {
-	if size_hint <= zset_max_listpack_entries && val_len_hint <= zset_max_listpack_value {
-		return create_listpack()
-	}
-	return create_skiplist(size_hint)
+	z := object_new()
+	type_init(z, size_hint, val_len_hint)
+	return z
 }
 
-destroy :: proc "contextless" (z: Zset) {
-	if z == nil {
-		return
-	}
+release_storage :: proc "contextless" (z: Zset) {
 	maintenance_cancel(z)
 	if z.encoding == .Listpack {
 		lp.lp_free(z.lp)
 	} else {
 		sl_free(z.sl)
 	}
+	z.lp = nil
+	z.sl = nil
+}
+
+destroy :: proc "contextless" (z: Zset) {
+	if z == nil {
+		return
+	}
+	release_storage(z)
 	mem_free(z)
 }
 
@@ -94,15 +122,18 @@ length :: proc(z: Zset) -> int {
 	return z.sl.length
 }
 
+storage_memory :: proc "contextless" (z: Zset) -> int {
+	if z.encoding == .Listpack {
+		return lp.lp_malloc_size(z.lp)
+	}
+	return sl_memory(z.sl)
+}
+
 memory_usage :: proc "contextless" (z: Zset) -> int {
 	if z == nil {
 		return 0
 	}
-	n := mem_usable_size(z)
-	if z.encoding == .Listpack {
-		return n + lp.lp_malloc_size(z.lp)
-	}
-	return n + sl_memory(z.sl)
+	return mem_usable_size(z) + storage_memory(z)
 }
 
 encoding_name :: proc "contextless" (z: Zset) -> string {
@@ -260,17 +291,21 @@ rank :: proc(z: Zset, member: []u8, reverse: bool) -> (r: int, s: f64, found: bo
 	return i, n.score, true
 }
 
-dup :: proc(z: Zset) -> Zset {
+dup_into :: proc(z: Zset, d: Zset) {
 	if z.encoding == .Listpack {
-		d := cast(Zset)mem_alloc_zero(size_of(Zset_Object))
-		d.encoding = .Listpack
+		d^ = {encoding = .Listpack}
 		d.lp = lp.lp_dup(z.lp)
-		return d
+		return
 	}
-	d := create_skiplist(z.sl.length)
+	init_skiplist(d, z.sl.length)
 	for n := sl_first(z.sl); n != nil; n = sl_next(n) {
 		_ = sl_insert(d.sl, n.score, node_member(n), n.hash)
 	}
+}
+
+dup :: proc(z: Zset) -> Zset {
+	d := object_new()
+	dup_into(z, d)
 	return d
 }
 

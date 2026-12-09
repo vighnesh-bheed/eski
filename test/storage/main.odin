@@ -1516,9 +1516,10 @@ zset_commands :: proc() {
 	check(db_find(transmute([]u8)string("za")) == nil, "ZDIFFSTORE destination=input deletes an empty independent result")
 	storage_command(cmd_zrangestore, "ZRANGESTORE", "zb", "zb", "4", "34")
 	e = db_find(transmute([]u8)string("zb"))
-	bb = zt.Zset(entry_object(e, .Zset))
+	view: Object_View
+	bb = zset_of(e, &view)
 	score, found = zt.score(bb, transmute([]u8)string("member:4"))
-	check(zt.length(bb) == 31 && found && score == 8 && bb.acct == zt.memory_usage(bb), "ZRANGESTORE copies borrowed input before alias replacement")
+	check(entry_is_direct(e) && zt.length(bb) == 31 && found && score == 8 && direct_value_bytes(rawptr(e.vp.ref.addr)) == zt.storage_memory(bb), "ZRANGESTORE copies borrowed input before alias replacement into a direct result")
 	audit()
 	storage_clear()
 	pop := zset_fixture("pop-zset")
@@ -1652,6 +1653,10 @@ main :: proc() {
 		direct_uncommitted()
 		return
 	}
+	if len(os.args) == 2 && os.args[1] == "uncommitted-zset" {
+		direct_zset_uncommitted()
+		return
+	}
 	fmt.printfln("storage layouts: Db sizeof=%d array requested/usable=%d/%d Zset Context16 requested/usable=%d/%d", size_of(Db), db_count * size_of(Db), lp.lp_malloc_size(raw_data(dbs)), db_count * size_of(zt.Context), lp.lp_malloc_size(dbs[0].zctx))
 	fixed_block, slab_block := mem_alloc(480), mem_alloc(size_of(Slab))
 	fmt.printfln("slab layouts: fixed/slab requested=480/%d usable=%d/%d record=%d control_alignment=%d", size_of(Slab), lp.lp_malloc_size(fixed_block), lp.lp_malloc_size(slab_block), size_of(Slab_Record), align_of(Slab_Record))
@@ -1680,6 +1685,7 @@ main :: proc() {
 	composite_dead()
 	rehash_release()
 	direct_sets()
+	direct_zsets()
 	hash_ownership()
 	hash_worker_generation_reuse()
 	set_ownership()

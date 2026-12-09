@@ -1048,7 +1048,8 @@ entry_object :: #force_inline proc "contextless" (e: ^Entry, type: Obj_Type) -> 
 }
 
 Object_View :: struct #raw_union {
-	set: st.Set_Object,
+	set:  st.Set_Object,
+	zset: zt.Zset_Object,
 }
 
 #assert(size_of(Object_View) == 40)
@@ -1069,6 +1070,9 @@ handle_view :: proc "contextless" (form: u8, vh: Val_Handle, view: ^Object_View)
 	case .Set:
 		view.set = {data = ([^]u8)(rawptr(vh.ref.addr)), encoding = st.Encoding.Intset if form == FORM_INTSET else st.Encoding.Listpack}
 		return &view.set
+	case .Zset:
+		view.zset = {lp = ([^]u8)(rawptr(vh.ref.addr)), encoding = .Listpack}
+		return &view.zset
 	}
 	return nil
 }

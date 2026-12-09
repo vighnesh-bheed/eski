@@ -320,7 +320,7 @@ persist_type_byte :: proc "contextless" (v: Slot_Value) -> u8 {
 	case .Set:
 		return st.rdb_type(cast(st.Set)slot_object(v, &view))
 	case .Zset:
-		return zt.rdb_type(cast(zt.Zset)v.obj)
+		return zt.rdb_type(cast(zt.Zset)slot_object(v, &view))
 	case .Hash:
 		return ht.rdb_type(cast(ht.Hash)v.obj)
 	case .Stream:
@@ -348,7 +348,7 @@ persist_write_value :: proc(w: ^rdb.Writer, key: []u8, v: Slot_Value, with_key: 
 	case .Set:
 		st.rdb_save(w, cast(st.Set)slot_object(v, &view))
 	case .Zset:
-		zt.rdb_save(w, cast(zt.Zset)v.obj)
+		zt.rdb_save(w, cast(zt.Zset)slot_object(v, &view))
 	case .Hash:
 		ht.rdb_save(w, cast(ht.Hash)v.obj)
 	case .Stream:
@@ -800,10 +800,10 @@ persist_load_object :: proc(r: ^rdb.Reader, rdbtype: int, deep: bool) -> (v: Loa
 		}
 	case rdb.TYPE_ZSET, rdb.TYPE_ZSET_2, rdb.TYPE_ZSET_ZIPLIST, rdb.TYPE_ZSET_LISTPACK:
 		persist_seed_zsets()
-		z := zt.rdb_load(r, rdbtype, deep)
-		if z != nil {
+		loaded: zt.Zset_Object
+		if zt.rdb_load_into(r, rdbtype, deep, &loaded) {
 			v.type = .Zset
-			v.obj = z
+			v.obj, v.form = zset_loaded_value(&loaded)
 		}
 	case rdb.TYPE_HASH, rdb.TYPE_HASH_ZIPMAP, rdb.TYPE_HASH_ZIPLIST, rdb.TYPE_HASH_LISTPACK, rdb.TYPE_HASH_TABLE_EX_RC, rdb.TYPE_HASH_LISTPACK_EX_RC, rdb.TYPE_HASH_TABLE_EX, rdb.TYPE_HASH_LISTPACK_EX:
 		h := ht.rdb_load(r, rdbtype, deep)
@@ -879,7 +879,7 @@ persist_attach :: proc(e: ^Entry, key: []u8, v: Loaded_Value) {
 	case .Set:
 		set_copy_attach(e, v.obj, u64(v.form))
 	case .Zset:
-		zset_copy_attach(e, key, v.obj, 0)
+		zset_copy_attach(e, key, v.obj, u64(v.form))
 	case .Hash:
 		h := cast(ht.Hash)v.obj
 		h.acct = ht.memory_usage(h)
@@ -2341,7 +2341,7 @@ digest_of_value :: proc(v: Slot_Value) -> Digest {
 		blake2b.update(&h, members[:])
 	case .Zset:
 		digest_begin(&h, .Zset)
-		members := digest_zset(cast(zt.Zset)v.obj)
+		members := digest_zset(cast(zt.Zset)slot_object(v, &view))
 		blake2b.update(&h, members[:])
 	case .Hash:
 		digest_begin(&h, .Hash)

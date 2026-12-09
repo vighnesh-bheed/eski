@@ -72,13 +72,14 @@ def main():
             if result.returncode != 1 or result.stderr != "eski: invalid key table capacity\n":
                 raise SystemExit("invalid capacity %d: status=%d stdout=%r stderr=%r" % (capacity, result.returncode, result.stdout, result.stderr))
         print("PASS %s storage capacity guards: 5" % args.mode, flush=True)
-        result = subprocess.run([str(binary), "uncommitted-set"], capture_output=True, text=True, timeout=10, cwd=temporary)
-        if args.mode == "debug":
-            if result.returncode != 1 or result.stderr != "eski: a set changed without a commit\n":
-                raise SystemExit("uncommitted set guard: status=%d stdout=%r stderr=%r" % (result.returncode, result.stdout, result.stderr))
-        elif result.returncode != 0 or result.stdout != "an uncommitted set guard closed unchecked\n":
-            raise SystemExit("uncommitted set guard: status=%d stdout=%r stderr=%r" % (result.returncode, result.stdout, result.stderr))
-        print("PASS %s storage uncommitted set guard" % args.mode, flush=True)
+        for mode, name in (("uncommitted-set", "set"), ("uncommitted-zset", "sorted set")):
+            result = subprocess.run([str(binary), mode], capture_output=True, text=True, timeout=10, cwd=temporary)
+            if args.mode == "debug":
+                if result.returncode != 1 or result.stderr != "eski: a %s changed without a commit\n" % name:
+                    raise SystemExit("uncommitted %s guard: status=%d stdout=%r stderr=%r" % (name, result.returncode, result.stdout, result.stderr))
+            elif result.returncode != 0 or result.stdout != "an uncommitted %s guard closed unchecked\n" % name:
+                raise SystemExit("uncommitted %s guard: status=%d stdout=%r stderr=%r" % (name, result.returncode, result.stdout, result.stderr))
+            print("PASS %s storage uncommitted %s guard" % (args.mode, name), flush=True)
 
 
 if __name__ == "__main__":

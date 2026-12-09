@@ -28,8 +28,8 @@ geo_error :: proc(c: ^Conn, err: geo.Error, pair: [2]f64, name: []u8) {
 }
 
 @(private = "file")
-geo_lookup :: proc(c: ^Conn, key: []u8) -> (z: zt.Zset, ok: bool) {
-	_, found, wrong := zset_lookup(key, true)
+geo_lookup :: proc(c: ^Conn, key: []u8, view: ^Object_View) -> (z: zt.Zset, ok: bool) {
+	_, found, wrong := zset_lookup(key, true, view)
 	if wrong {
 		reply_wrongtype(c)
 		return nil, false
@@ -112,7 +112,9 @@ cmd_geoadd :: proc(c: ^Conn, argv: [][]u8) {
 
 @(private = "file")
 geo_store :: proc(key: []u8, points: []geo.Point, req: ^geo.Request, event: string) {
-	dst := zset_new_skiplist(len(points))
+	zset_seed()
+	dst: zt.Zset_Object
+	zt.init_skiplist(&dst, len(points))
 	maxlen, totlen := 0, 0
 	for &p in points {
 		buf: [21]u8
@@ -120,10 +122,10 @@ geo_store :: proc(key: []u8, points: []geo.Point, req: ^geo.Request, event: stri
 		maxlen = max(maxlen, len(member))
 		totlen += len(member)
 		score := p.dist / req.shape.conversion if req.store_dist else p.score
-		_, _, _ = zt.add(dst, score, member, {})
+		_, _, _ = zt.add(&dst, score, member, {})
 	}
-	zt.convert_to_listpack_if_needed(dst, maxlen, totlen)
-	zset_store_result(cur_db(), key, dst, event)
+	zt.convert_to_listpack_if_needed(&dst, maxlen, totlen)
+	zset_store_result(cur_db(), key, &dst, event)
 	if len(points) > 0 { pst.dirty += i64(len(points) - 1) }
 }
 
@@ -157,7 +159,8 @@ geo_reply_points :: proc(c: ^Conn, points: []geo.Point, req: ^geo.Request) {
 @(private = "file")
 georadius_generic :: proc(c: ^Conn, argv: [][]u8, src_index: int, flags: geo.Request_Flags) {
 	pst.dirty_explicit = true
-	z, ok := geo_lookup(c, argv[src_index])
+	view: Object_View
+	z, ok := geo_lookup(c, argv[src_index], &view)
 	if !ok {
 		return
 	}
@@ -212,7 +215,8 @@ cmd_geosearchstore :: proc(c: ^Conn, argv: [][]u8) {
 }
 
 cmd_geohash :: proc(c: ^Conn, argv: [][]u8) {
-	z, ok := geo_lookup(c, argv[1])
+	view: Object_View
+	z, ok := geo_lookup(c, argv[1], &view)
 	if !ok {
 		return
 	}
@@ -232,7 +236,8 @@ cmd_geohash :: proc(c: ^Conn, argv: [][]u8) {
 }
 
 cmd_geopos :: proc(c: ^Conn, argv: [][]u8) {
-	z, ok := geo_lookup(c, argv[1])
+	view: Object_View
+	z, ok := geo_lookup(c, argv[1], &view)
 	if !ok {
 		return
 	}
@@ -266,7 +271,8 @@ cmd_geodist :: proc(c: ^Conn, argv: [][]u8) {
 			return
 		}
 	}
-	z, ok := geo_lookup(c, argv[1])
+	view: Object_View
+	z, ok := geo_lookup(c, argv[1], &view)
 	if !ok {
 		return
 	}

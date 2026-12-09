@@ -13,7 +13,7 @@ Key_Kind :: enum u8 {
 Key :: struct {
 	kind: Key_Kind,
 	str:  []u8,
-	z:    zt.Zset,
+	z:    zt.Zset_Object,
 }
 
 Model :: struct {
@@ -140,7 +140,8 @@ lookup :: proc(m: ^Model, key: []u8) -> ^Key {
 	switch eski.entry_type(e) {
 	case .Zset:
 		k.kind = .Zset
-		k.z = zt.Zset(eski.entry_object(e, .Zset))
+		view: eski.Object_View
+		k.z = eski.zset_of(e, &view)^
 	case .String:
 		k.kind = .String
 		k.str = inproc_clone(e.val)
@@ -152,7 +153,7 @@ lookup :: proc(m: ^Model, key: []u8) -> ^Key {
 	return &m.db[name]
 }
 
-lookup_zset :: proc(m: ^Model, key: []u8) -> (z: zt.Zset, found: bool, wrong: bool) {
+lookup_zset :: proc(m: ^Model, key: []u8, view: ^eski.Object_View) -> (z: zt.Zset, found: bool, wrong: bool) {
 	e := eski.db_find_in(inproc_conn.db, key)
 	if e == nil {
 		return nil, false, false
@@ -160,7 +161,7 @@ lookup_zset :: proc(m: ^Model, key: []u8) -> (z: zt.Zset, found: bool, wrong: bo
 	if eski.entry_type(e) != .Zset {
 		return nil, true, true
 	}
-	return zt.Zset(eski.entry_object(e, .Zset)), true, false
+	return eski.zset_of(e, view), true, false
 }
 
 lower_name :: proc(s: []u8, allocator := context.temp_allocator) -> string {

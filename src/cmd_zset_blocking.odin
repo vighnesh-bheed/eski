@@ -9,12 +9,14 @@ zset_block_pop :: proc(c: ^Conn, keys: [][]u8, timeout: []u8, order: Zpop_Order)
 	if !valid {
 		return
 	}
-	key, e, z, probe := zpop_find_ready(keys)
+	w: Zset_Write
+	defer zset_write_close(&w)
+	key, probe := zpop_find_ready(keys, &w)
 	switch probe {
 	case .Wrong:
 		reply_wrongtype(c)
 	case .Ready:
-		zpop_emit(c, key, e, z, order)
+		zpop_emit(c, key, &w, order)
 	case .Empty:
 		if deny_blocking {
 			reply_null_array(c)

@@ -72,6 +72,14 @@ source_score :: proc(src: ^Source, member: []u8) -> (f64, bool) {
 }
 
 setop_compute :: proc(srcs: []Source, op: Setop, agg: Aggregate, count_only: bool, limit: int) -> (dst: Zset, card: int, maxelelen: int, totelelen: int) {
+	if !(op == .Inter && count_only) {
+		dst = object_new()
+	}
+	card, maxelelen, totelelen = setop_compute_into(srcs, op, agg, count_only, limit, dst)
+	return
+}
+
+setop_compute_into :: proc(srcs: []Source, op: Setop, agg: Aggregate, count_only: bool, limit: int, dst: Zset) -> (card: int, maxelelen: int, totelelen: int) {
 	if op != .Diff {
 		for i in 1 ..< len(srcs) {
 			j := i
@@ -83,7 +91,7 @@ setop_compute :: proc(srcs: []Source, op: Setop, agg: Aggregate, count_only: boo
 	}
 	card_mode := op == .Inter && count_only
 	if !card_mode {
-		dst = create_skiplist(0)
+		init_skiplist(dst, 0)
 	}
 	if len(srcs) == 0 {
 		return

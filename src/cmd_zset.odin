@@ -16,9 +16,27 @@ zset_weights: [dynamic]f64
 
 zset_temps: [dynamic]zt.Zset
 
+zset_views: [dynamic]Object_View
+
+zset_popped: [dynamic]zt.Item
+
+zset_pop_arena: [dynamic]u8
+
 zset_seeded: bool
 
 zset_resize_db_next: int
+
+Zset_Write :: struct {
+	obj:    zt.Zset_Object,
+	z:      zt.Zset,
+	db:     ^Db,
+	kp:     ^Key_Handle,
+	vp:     ^Val_Handle,
+	seen:   u64,
+	direct: bool,
+	done:   bool,
+	open:   bool,
+}
 
 zset_object_release :: proc "contextless" (obj: rawptr) -> int {
 	z := cast(zt.Zset)obj
@@ -67,10 +85,6 @@ zset_sync :: proc "contextless" (db: ^Db, z: zt.Zset) {
 	z.acct = n
 }
 
-zset_done :: proc "contextless" (e: ^Entry, z: zt.Zset) {
-	zset_sync(e.db, z)
-}
-
 zset_seed :: proc() {
 	if !zset_seeded {
 		zt.set_seed(u64(now_ns()))
@@ -78,32 +92,175 @@ zset_seed :: proc() {
 	}
 }
 
-zset_lookup :: proc(key: []u8, read: bool) -> (e: ^Entry, z: zt.Zset, wrong: bool) {
-	e = read ? db_find_read(key) : db_find(key)
+zset_attach :: proc "contextless" (e: ^Entry, z: zt.Zset) {
+	z.acct = zt.memory_usage(z)
+	entry_object_attach(e, z, .Zset, z.acct)
+	zt.maintenance_bind(z, e.db.zctx)
+}
+
+zset_direct_eligible :: #force_inline proc "contextless" (z: zt.Zset) -> bool {
+	return !labels_on && z.encoding == .Listpack
+}
+
+zset_of :: #force_inline proc "contextless" (e: ^Entry, view: ^Object_View) -> zt.Zset {
+	return cast(zt.Zset)entry_object_read(e, .Zset, view)
+}
+
+zset_attach_value :: proc "contextless" (e: ^Entry, z: zt.Zset) {
+	if zset_direct_eligible(z) {
+		entry_direct_attach(e, rawptr(z.lp), FORM_PACKED, .Zset, zt.storage_memory(z))
+		return
+	}
+	h := zt.object_new()
+	h^ = z^
+	zset_attach(e, h)
+}
+
+zset_object_adopt :: proc "contextless" (e: ^Entry, h: zt.Zset) {
+	if !zset_direct_eligible(h) {
+		zset_attach(e, h)
+		return
+	}
+	v := h^
+	zt.object_free(h)
+	zset_attach_value(e, &v)
+}
+
+zset_loaded_value :: proc "contextless" (z: zt.Zset) -> (obj: rawptr, form: u8) {
+	if zset_direct_eligible(z) {
+		return rawptr(z.lp), FORM_PACKED
+	}
+	h := zt.object_new()
+	h^ = z^
+	return h, 0
+}
+
+zset_write_open :: proc "contextless" (w: ^Zset_Write, e: ^Entry) -> zt.Zset {
+	w.db, w.kp, w.vp = e.db, e.kp, e.vp
+	w.done = false
+	if e.kp.small.tag.val_form == FORM_OBJECT {
+		w.z = cast(zt.Zset)rawptr(e.vp.ref.addr)
+		w.direct = false
+	} else {
+		w.obj = {lp = ([^]u8)(rawptr(e.vp.ref.addr)), encoding = .Listpack}
+		w.obj.acct = zt.storage_memory(&w.obj)
+		w.z = &w.obj
+		w.direct = true
+	}
+	zset_write_mark(w)
+	return w.z
+}
+
+zset_write_create :: proc(w: ^Zset_Write, size_hint: int, val_len_hint: int) -> zt.Zset {
+	zset_seed()
+	zt.type_init(&w.obj, size_hint, val_len_hint)
+	w.z = &w.obj
+	w.db, w.kp, w.vp = nil, nil, nil
+	w.direct = true
+	w.done = false
+	zset_write_mark(w)
+	return w.z
+}
+
+@(private = "file")
+zset_write_mark :: #force_inline proc "contextless" (w: ^Zset_Write) {
+	when ODIN_DEBUG {
+		w.open = true
+		w.seen = zset_write_digest(w.z)
+	}
+}
+
+zset_write_digest :: proc "contextless" (z: zt.Zset) -> u64 {
+	h := u64(uintptr(rawptr(z.lp))) ~ u64(uintptr(z.sl)) << 1 ~ u64(z.encoding) << 59
+	switch z.encoding {
+	case .Listpack:
+		h ~= hash_bytes(zt.listpack_bytes(z))
+	case .Skiplist:
+		sl := z.sl
+		h ~= u64(sl.length) * 0x9E3779B97F4A7C15 ~ u64(sl.bytes) << 17 ~ u64(sl.level) << 3 ~ u64(sl.content) << 41 ~ u64(uintptr(sl.tail)) << 7 ~ u64(sl.count) << 29
+		if sl.tail != nil {
+			h ~= transmute(u64)sl.tail.score
+		}
+	}
+	return h
+}
+
+zset_write_intact :: proc "contextless" (w: ^Zset_Write) -> bool {
+	return !w.open || w.done || zset_write_digest(w.z) == w.seen
+}
+
+zset_write_close :: #force_inline proc "contextless" (w: ^Zset_Write) {
+	when ODIN_DEBUG {
+		if !zset_write_intact(w) {
+			store_fatal("a sorted set changed without a commit")
+		}
+	}
+}
+
+zset_write_commit :: proc "contextless" (w: ^Zset_Write) {
+	if w.done {
+		return
+	}
+	w.done = true
+	when ODIN_DEBUG {
+		if w.kp == nil || (w.direct && labels_on) {
+			store_fatal("invalid sorted set commit")
+		}
+	}
+	z := w.z
+	if !w.direct {
+		zset_sync(w.db, z)
+		if zset_direct_eligible(z) {
+			slot_value_rewrite(w.db, w.kp, w.vp, rawptr(z.lp), FORM_PACKED, zt.storage_memory(z) - z.acct)
+			zt.object_free(z)
+		}
+		return
+	}
+	if zset_direct_eligible(z) {
+		n := zt.storage_memory(z)
+		slot_value_rewrite(w.db, w.kp, w.vp, rawptr(z.lp), FORM_PACKED, n - z.acct)
+		z.acct = n
+		return
+	}
+	h := zt.object_new()
+	h^ = z^
+	n := zt.memory_usage(h)
+	slot_value_rewrite(w.db, w.kp, w.vp, h, FORM_OBJECT, n - z.acct)
+	h.acct = n
+	zt.maintenance_bind(h, w.db.zctx)
+}
+
+zset_write_commit_new :: proc "contextless" (w: ^Zset_Write, e: ^Entry) {
+	w.done = true
+	zset_attach_value(e, w.z)
+}
+
+zset_lookup :: proc(key: []u8, read: bool, view: ^Object_View) -> (e: ^Entry, z: zt.Zset, wrong: bool) {
+	e = db_find_read(key) if read else db_find(key)
 	if e == nil {
 		return
 	}
 	if entry_type(e) != .Zset {
 		return e, nil, true
 	}
-	z = cast(zt.Zset)entry_object(e, .Zset)
-	return
+	return e, zset_of(e, view), false
 }
 
-zset_attach_new :: proc(key: []u8, z: zt.Zset) -> ^Entry {
+zset_lookup_write :: proc(key: []u8, w: ^Zset_Write) -> (e: ^Entry, z: zt.Zset, wrong: bool) {
+	e = db_find(key)
+	if e == nil {
+		return
+	}
+	if entry_type(e) != .Zset {
+		return e, nil, true
+	}
+	return e, zset_write_open(w, e), false
+}
+
+zset_attach_new :: proc(key: []u8, h: zt.Zset) -> ^Entry {
 	e, _ := db_upsert(key)
-	z.acct = zt.memory_usage(z)
-	entry_object_attach(e, z, .Zset, z.acct)
-	zt.maintenance_bind(z, e.db.zctx)
+	zset_object_adopt(e, h)
 	return e
-}
-
-zset_store :: proc(db: ^Db, key: []u8, z: zt.Zset) {
-	e, _ := db_upsert_in(db, key)
-	z.acct = zt.memory_usage(z)
-	entry_object_attach(e, z, .Zset, z.acct)
-	zt.maintenance_bind(z, db.zctx)
-	entry_set_expire(e, 0)
 }
 
 reply_zset_error :: proc(c: ^Conn, err: zt.Error) {
@@ -140,6 +297,21 @@ zset_reset_scratch :: proc() {
 	clear(&zset_srcs)
 	clear(&zset_weights)
 	clear(&zset_temps)
+	clear(&zset_views)
+	clear(&zset_popped)
+	clear(&zset_pop_arena)
+	if cap(zset_views) > 65536 {
+		delete(zset_views)
+		zset_views = nil
+	}
+	if cap(zset_popped) > 65536 {
+		delete(zset_popped)
+		zset_popped = nil
+	}
+	if cap(zset_pop_arena) > 1 << 20 {
+		delete(zset_pop_arena)
+		zset_pop_arena = nil
+	}
 }
 
 zset_new_skiplist :: proc(expected: int) -> zt.Zset {
@@ -150,12 +322,14 @@ zset_new_skiplist :: proc(expected: int) -> zt.Zset {
 zset_store_result :: proc(db: ^Db, key: []u8, z: zt.Zset, event: string) {
 	pst.dirty_explicit = true
 	if zt.length(z) == 0 {
-		zt.destroy(z)
+		zt.release_storage(z)
 		zset_store_delete(key)
 		return
 	}
 	pst.dirty += 1
-	zset_store(db, key, z)
+	e, _ := db_upsert_in(db, key)
+	zset_attach_value(e, z)
+	entry_set_expire(e, 0)
 	signal_key_in(key, db)
 	notify_in(.Zset, event, key, db)
 	block_signal_key(db, key, .Zset)
@@ -246,7 +420,9 @@ zset_add_command :: proc(c: ^Conn, argv: [][]u8, zincrby: bool) {
 	if !zadd_read_scores(c, argv, opts.scoreidx) {
 		return
 	}
-	e, z, wrong := zset_lookup(argv[1], false)
+	w: Zset_Write
+	defer zset_write_close(&w)
+	_, z, wrong := zset_lookup_write(argv[1], &w)
 	switch {
 	case wrong:
 		reply_wrongtype(c)
@@ -254,21 +430,27 @@ zset_add_command :: proc(c: ^Conn, argv: [][]u8, zincrby: bool) {
 		untouched := Zadd_Tally{declined = true}
 		zadd_answer(c, &opts, &untouched)
 	case:
-		zadd_apply(c, argv, &opts, e, z)
+		zadd_apply(c, argv, &opts, &w, z == nil)
 	}
 }
 
 @(private = "file")
-zadd_apply :: proc(c: ^Conn, argv: [][]u8, opts: ^zt.Zadd_Args, found: ^Entry, existing: zt.Zset) {
+zadd_apply :: proc(c: ^Conn, argv: [][]u8, opts: ^zt.Zadd_Args, w: ^Zset_Write, create: bool) {
 	key := argv[1]
-	e, z := found, existing
-	if z == nil {
-		zset_seed()
-		z = zt.type_create(len(zset_scores), len(argv[opts.scoreidx + 1]))
-		e = zset_attach_new(key, z)
+	z := w.z
+	if create {
+		z = zset_write_create(w, len(zset_scores), len(argv[opts.scoreidx + 1]))
 	}
 	tally := zadd_merge(z, argv[opts.scoreidx + 1:], opts.flags)
-	zset_done(e, z)
+	if !create {
+		zset_write_commit(w)
+	} else if zt.length(z) == 0 {
+		w.done = true
+		zt.release_storage(z)
+	} else {
+		e, _ := db_upsert(key)
+		zset_write_commit_new(w, e)
+	}
 	if tally.invalid {
 		reply_zset_error(c, .Nan_Result)
 		return
@@ -289,25 +471,34 @@ cmd_zincrby :: proc(c: ^Conn, argv: [][]u8) {
 	zset_add_command(c, argv, true)
 }
 
-zset_removed :: proc(key: []u8, e: ^Entry, z: zt.Zset, removed: int, event: string) {
+zset_commit_removal :: proc(w: ^Zset_Write, removed: int) -> (emptied: bool) {
+	if removed == 0 {
+		return false
+	}
+	emptied = zt.length(w.z) == 0
+	zset_write_commit(w)
+	return
+}
+
+zset_removed :: proc(key: []u8, removed: int, emptied: bool, event: string) {
 	pst.dirty_explicit = true
 	if removed == 0 {
 		return
 	}
 	pst.dirty += i64(removed)
 	notify(.Zset, event, key)
-	if zt.length(z) == 0 {
+	if emptied {
 		db_remove(key)
 		notify(.Generic, "del", key)
-	} else {
-		zset_done(e, z)
 	}
 	signal_key(key)
 }
 
 cmd_zrem :: proc(c: ^Conn, argv: [][]u8) {
 	pst.dirty_explicit = true
-	e, z, wrong := zset_lookup(argv[1], false)
+	w: Zset_Write
+	defer zset_write_close(&w)
+	_, z, wrong := zset_lookup_write(argv[1], &w)
 	if wrong {
 		reply_wrongtype(c)
 		return
@@ -319,7 +510,8 @@ cmd_zrem :: proc(c: ^Conn, argv: [][]u8) {
 				n += 1
 			}
 		}
-		zset_removed(argv[1], e, z, n, "zrem")
+		emptied := zset_commit_removal(&w, n)
+		zset_removed(argv[1], n, emptied, "zrem")
 	}
 	reply_int(c, i64(n))
 }
@@ -331,7 +523,9 @@ zremrange_generic :: proc(c: ^Conn, argv: [][]u8, kind: zt.Range_Kind) {
 		reply_zset_error(c, err)
 		return
 	}
-	e, z, wrong := zset_lookup(argv[1], false)
+	w: Zset_Write
+	defer zset_write_close(&w)
+	_, z, wrong := zset_lookup_write(argv[1], &w)
 	if wrong {
 		reply_wrongtype(c)
 		return
@@ -350,14 +544,15 @@ zremrange_generic :: proc(c: ^Conn, argv: [][]u8, kind: zt.Range_Kind) {
 			event = "zremrangebylex"
 		case .Auto:
 		}
-		zset_removed(argv[1], e, z, n, event)
+		emptied := zset_commit_removal(&w, n)
+		zset_removed(argv[1], n, emptied, event)
 	}
 	reply_int(c, i64(n))
 }
 
 @(private = "file")
-zset_for_read :: proc(c: ^Conn, key: []u8) -> (z: zt.Zset, ok: bool) {
-	_, found, wrong := zset_lookup(key, true)
+zset_for_read :: proc(c: ^Conn, key: []u8, view: ^Object_View) -> (z: zt.Zset, ok: bool) {
+	_, found, wrong := zset_lookup(key, true, view)
 	if wrong {
 		reply_wrongtype(c)
 		return nil, false
@@ -406,18 +601,20 @@ zrange_select :: proc(z: zt.Zset, spec: ^zt.Zrange_Args, keep_scores: bool) {
 
 @(private = "file")
 zrange_save_selection :: proc(c: ^Conn, dest: []u8) {
-	out := zset_new_skiplist(len(zset_items))
+	zset_seed()
+	out: zt.Zset_Object
+	zt.init_skiplist(&out, len(zset_items))
 	widest, bytes_total := 0, 0
 	for &picked in zset_items {
 		scratch: [21]u8
 		name := zt.item_bytes(&picked, &scratch)
 		widest = max(widest, len(name))
 		bytes_total += len(name)
-		_, _, _ = zt.add(out, picked.score, name, {})
+		_, _, _ = zt.add(&out, picked.score, name, {})
 	}
-	zt.convert_to_listpack_if_needed(out, widest, bytes_total)
-	stored := zt.length(out)
-	zset_store_result(cur_db(), dest, out, "zrangestore")
+	zt.convert_to_listpack_if_needed(&out, widest, bytes_total)
+	stored := zt.length(&out)
+	zset_store_result(cur_db(), dest, &out, "zrangestore")
 	reply_int(c, i64(stored))
 }
 
@@ -433,7 +630,8 @@ zrange_command :: proc(c: ^Conn, argv: [][]u8, variant: Zrange_Variant) {
 		reply_zset_error(c, refused)
 		return
 	}
-	z, readable := zset_for_read(c, argv[source])
+	view: Object_View
+	z, readable := zset_for_read(c, argv[source], &view)
 	if !readable {
 		return
 	}
@@ -450,7 +648,8 @@ zrange_command :: proc(c: ^Conn, argv: [][]u8, variant: Zrange_Variant) {
 }
 
 cmd_zcard :: proc(c: ^Conn, argv: [][]u8) {
-	_, z, wrong := zset_lookup(argv[1], true)
+	view: Object_View
+	_, z, wrong := zset_lookup(argv[1], true, &view)
 	if wrong {
 		reply_wrongtype(c)
 		return
@@ -460,7 +659,8 @@ cmd_zcard :: proc(c: ^Conn, argv: [][]u8) {
 }
 
 cmd_zscore :: proc(c: ^Conn, argv: [][]u8) {
-	_, z, wrong := zset_lookup(argv[1], true)
+	view: Object_View
+	_, z, wrong := zset_lookup(argv[1], true, &view)
 	if wrong {
 		reply_wrongtype(c)
 		return
@@ -475,7 +675,8 @@ cmd_zscore :: proc(c: ^Conn, argv: [][]u8) {
 }
 
 cmd_zmscore :: proc(c: ^Conn, argv: [][]u8) {
-	_, z, wrong := zset_lookup(argv[1], true)
+	view: Object_View
+	_, z, wrong := zset_lookup(argv[1], true, &view)
 	if wrong {
 		reply_wrongtype(c)
 		return
@@ -502,7 +703,8 @@ zrank_generic :: proc(c: ^Conn, argv: [][]u8, reverse: bool, name: string) {
 		reply_zset_error(c, .Syntax)
 		return
 	}
-	_, z, wrong := zset_lookup(argv[1], true)
+	view: Object_View
+	_, z, wrong := zset_lookup(argv[1], true, &view)
 	if wrong {
 		reply_wrongtype(c)
 		return
@@ -532,7 +734,8 @@ cmd_zcount :: proc(c: ^Conn, argv: [][]u8) {
 		reply_zset_error(c, .Min_Max_Float)
 		return
 	}
-	_, z, wrong := zset_lookup(argv[1], true)
+	view: Object_View
+	_, z, wrong := zset_lookup(argv[1], true, &view)
 	if wrong {
 		reply_wrongtype(c)
 		return
@@ -547,7 +750,8 @@ cmd_zlexcount :: proc(c: ^Conn, argv: [][]u8) {
 		reply_zset_error(c, .Min_Max_Lex)
 		return
 	}
-	_, z, wrong := zset_lookup(argv[1], true)
+	view: Object_View
+	_, z, wrong := zset_lookup(argv[1], true, &view)
 	if wrong {
 		reply_wrongtype(c)
 		return
@@ -604,19 +808,17 @@ cmd_zrevrank :: proc(c: ^Conn, argv: [][]u8) {
 	zrank_generic(c, argv, true, "zrevrank")
 }
 
-zset_set_source :: proc(e: ^Entry) -> (z: zt.Zset, id: rawptr, ok: bool) {
+zset_set_source :: proc(e: ^Entry, view: ^Object_View) -> (z: zt.Zset, id: rawptr, ok: bool) {
 	if e == nil {
 		return nil, nil, true
 	}
 	if entry_type(e) == .Zset {
-		z = cast(zt.Zset)entry_object(e, .Zset)
-		return z, rawptr(z), true
+		return zset_of(e, view), rawptr(e.vp.ref.addr), true
 	}
 	if entry_type(e) != .Set {
 		return nil, nil, false
 	}
-	view: Object_View
-	s := cast(st.Set)entry_object_read(e, .Set, &view)
+	s := cast(st.Set)entry_object_read(e, .Set, view)
 	z = zt.set_source_create(st.size(s))
 	it := st.iterator(s)
 	for {
@@ -653,8 +855,9 @@ zset_algebra_names := [zt.Setop][Zset_Algebra_Output]string {
 
 @(private = "file")
 zset_algebra_inputs :: proc(keys: [][]u8) -> bool {
-	for key in keys {
-		z, origin, usable := zset_set_source(db_find_read(key))
+	resize(&zset_views, len(keys))
+	for key, n in keys {
+		z, origin, usable := zset_set_source(db_find_read(key), &zset_views[n])
 		if !usable {
 			return false
 		}
@@ -680,7 +883,7 @@ zset_algebra_deliver :: proc(c: ^Conn, argv: [][]u8, name: string, output: Zset_
 		zt.rank_range(result, 0, -1, false, &zset_items)
 		reply_zset_items(c, zset_items[:], opts.withscores)
 		clear(&zset_items)
-		zt.destroy(result)
+		zt.release_storage(result)
 	}
 }
 
@@ -703,6 +906,7 @@ zset_algebra :: proc(c: ^Conn, argv: [][]u8, op: zt.Setop, output: Zset_Algebra_
 	clear(&zset_srcs)
 	clear(&zset_temps)
 	defer zset_free_temps()
+	defer clear(&zset_views)
 	if !zset_algebra_inputs(argv[count_at + 1:][:inputs]) {
 		reply_wrongtype(c)
 		return
@@ -717,8 +921,10 @@ zset_algebra :: proc(c: ^Conn, argv: [][]u8, op: zt.Setop, output: Zset_Algebra_
 		input.weight = zset_weights[n]
 	}
 	zset_seed()
-	result, card, widest, bytes_total := zt.setop_compute(zset_srcs[:], op, opts.aggregate, output == .Count, int(opts.limit))
-	zset_algebra_deliver(c, argv, name, output, &opts, result, card, widest, bytes_total)
+	result: zt.Zset_Object
+	card, widest, bytes_total := zt.setop_compute_into(zset_srcs[:], op, opts.aggregate, output == .Count, int(opts.limit), &result)
+	clear(&zset_srcs)
+	zset_algebra_deliver(c, argv, name, output, &opts, &result, card, widest, bytes_total)
 }
 
 Zpop_Shape :: enum u8 {
@@ -740,21 +946,48 @@ Zpop_Probe :: enum u8 {
 	Wrong,
 }
 
-zpop_find_ready :: proc(keys: [][]u8) -> (key: []u8, e: ^Entry, z: zt.Zset, probe: Zpop_Probe) {
+zpop_find_ready :: proc(keys: [][]u8, w: ^Zset_Write) -> (key: []u8, probe: Zpop_Probe) {
 	for candidate in keys {
-		entry, set, wrong := zset_lookup(candidate, false)
+		view: Object_View
+		entry, set, wrong := zset_lookup(candidate, false, &view)
 		if wrong {
-			return candidate, entry, nil, .Wrong
+			return candidate, .Wrong
 		}
 		if set != nil && zt.length(set) > 0 {
-			return candidate, entry, set, .Ready
+			zset_write_open(w, entry)
+			return candidate, .Ready
 		}
 	}
-	return nil, nil, nil, .Empty
+	return nil, .Empty
 }
 
-zpop_emit :: proc(c: ^Conn, key: []u8, e: ^Entry, z: zt.Zset, order: Zpop_Order) -> (emptied: bool) {
+@(private = "file")
+zpop_take :: proc(z: zt.Zset, take: int, top: bool) {
+	clear(&zset_popped)
+	clear(&zset_pop_arena)
+	for _ in 0 ..< take {
+		head := zt.peek(z, top)
+		if !head.is_int {
+			head.ival = i64(len(zset_pop_arena))
+			append(&zset_pop_arena, ..head.str)
+		}
+		append(&zset_popped, head)
+		zt.pop(z, top)
+	}
+	for &item in zset_popped {
+		if !item.is_int {
+			item.str = zset_pop_arena[int(item.ival):][:len(item.str)]
+		}
+	}
+}
+
+zpop_emit :: proc(c: ^Conn, key: []u8, w: ^Zset_Write, order: Zpop_Order) -> (emptied: bool) {
 	take := 1
+	if order.shape == .Run || order.shape == .Keyed_Run {
+		take = int(min(order.count, i64(zt.length(w.z))))
+	}
+	zpop_take(w.z, take, order.top)
+	emptied = zset_commit_removal(w, take)
 	grouped := false
 	switch order.shape {
 	case .Pair:
@@ -763,39 +996,38 @@ zpop_emit :: proc(c: ^Conn, key: []u8, e: ^Entry, z: zt.Zset, order: Zpop_Order)
 		reply_array(c, 3)
 		reply_bulk(c, key)
 	case .Run:
-		take = int(min(order.count, i64(zt.length(z))))
 		grouped = c.resp == 3
 		reply_array(c, take if grouped else 2 * take)
 	case .Keyed_Run:
-		take = int(min(order.count, i64(zt.length(z))))
 		grouped = true
 		reply_array(c, 2)
 		reply_bulk(c, key)
 		reply_array(c, take)
 	}
-	for _ in 0 ..< take {
-		head := zt.peek(z, order.top)
+	for &head in zset_popped {
 		if grouped {
 			reply_array(c, 2)
 		}
 		reply_zset_member(c, &head)
 		reply_double(c, head.score)
-		zt.pop(z, order.top)
 	}
-	emptied = take > 0 && zt.length(z) == 0
-	zset_removed(key, e, z, take, "zpopmax" if order.top else "zpopmin")
+	clear(&zset_popped)
+	clear(&zset_pop_arena)
+	zset_removed(key, take, emptied, "zpopmax" if order.top else "zpopmin")
 	return
 }
 
 @(private = "file")
 zpop_from_keys :: proc(c: ^Conn, keys: [][]u8, order: Zpop_Order) {
 	pst.dirty_explicit = true
-	key, e, z, probe := zpop_find_ready(keys)
+	w: Zset_Write
+	defer zset_write_close(&w)
+	key, probe := zpop_find_ready(keys, &w)
 	switch probe {
 	case .Wrong:
 		reply_wrongtype(c)
 	case .Ready:
-		zpop_emit(c, key, e, z, order)
+		zpop_emit(c, key, &w, order)
 	case .Empty:
 		if order.shape == .Keyed_Run {
 			reply_null_array(c)
@@ -837,7 +1069,8 @@ cmd_zscan :: proc(c: ^Conn, argv: [][]u8) {
 		reply_zset_error(c, .Invalid_Cursor)
 		return
 	}
-	_, z, wrong := zset_lookup(argv[1], true)
+	view: Object_View
+	_, z, wrong := zset_lookup(argv[1], true, &view)
 	if wrong {
 		reply_wrongtype(c)
 		return
@@ -894,7 +1127,8 @@ zrandmember_distinct :: proc(c: ^Conn, z: zt.Zset, wanted: i64, withscores: bool
 
 @(private = "file")
 zrandmember_counted :: proc(c: ^Conn, key: []u8, count: i64, withscores: bool) {
-	z, readable := zset_for_read(c, key)
+	view: Object_View
+	z, readable := zset_for_read(c, key, &view)
 	switch {
 	case !readable:
 	case z == nil:
@@ -916,7 +1150,8 @@ cmd_zrandmember :: proc(c: ^Conn, argv: [][]u8) {
 		zrandmember_counted(c, argv[1], count, withscores)
 		return
 	}
-	_, z, wrong := zset_lookup(argv[1], true)
+	view: Object_View
+	_, z, wrong := zset_lookup(argv[1], true, &view)
 	if wrong {
 		reply_wrongtype(c)
 		return
@@ -930,32 +1165,45 @@ cmd_zrandmember :: proc(c: ^Conn, argv: [][]u8) {
 }
 
 zset_copy_dup :: proc(src: ^Entry) -> (obj: rawptr, extra: u64, ok: bool) {
-	if entry_type(src) != .Zset {
+	view: Object_View
+	z := zset_of(src, &view)
+	if z == nil {
 		return nil, 0, false
 	}
-	return zt.dup(cast(zt.Zset)entry_object(src, .Zset)), 0, true
+	copy: zt.Zset_Object
+	zt.dup_into(z, &copy)
+	form: u8
+	obj, form = zset_loaded_value(&copy)
+	return obj, u64(form), true
 }
 
 zset_copy_attach :: proc(dst: ^Entry, key: []u8, obj: rawptr, extra: u64) {
-	z := cast(zt.Zset)obj
-	z.acct = zt.memory_usage(z)
-	entry_object_attach(dst, z, .Zset, z.acct)
-	zt.maintenance_bind(z, dst.db.zctx)
+	if extra > FORM_OBJECT {
+		entry_direct_attach(dst, obj, u8(extra), .Zset, direct_value_bytes(obj))
+	} else {
+		zset_object_adopt(dst, cast(zt.Zset)obj)
+	}
 	block_signal_key(dst.db, key, .Zset)
 }
 
 zset_sort_input_len :: proc(e: ^Entry) -> i64 {
-	if e == nil || entry_type(e) != .Zset {
+	if e == nil {
 		return 0
 	}
-	return i64(zt.length(cast(zt.Zset)entry_object(e, .Zset)))
+	view: Object_View
+	z := zset_of(e, &view)
+	return 0 if z == nil else i64(zt.length(z))
 }
 
 zset_sort_load :: proc(e: ^Entry, natural: bool, desc: bool, start: i64, count: i64) -> bool {
-	if e == nil || entry_type(e) != .Zset {
+	if e == nil {
 		return false
 	}
-	z := cast(zt.Zset)entry_object(e, .Zset)
+	view: Object_View
+	z := zset_of(e, &view)
+	if z == nil {
+		return false
+	}
 	it := zt.iter_make(z, natural && desc)
 	item: zt.Item
 	index: i64
