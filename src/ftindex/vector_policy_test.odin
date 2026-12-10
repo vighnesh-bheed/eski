@@ -135,10 +135,10 @@ policy_nearest :: proc(t: ^testing.T, src: Vector_Source, v: ^[POLICY_DIM]f32, f
 policy_exact :: proc(h: ^Hnsw_Source, v: ^[POLICY_DIM]f32, f: ^Policy_Filter) -> []u32 {
 	encoded, _ := vmath.query_encode_blob(&h.arena, ([^]u8)(v)[:size_of(v^)], h.query)
 	found := make([dynamic]hnsw.Candidate, context.temp_allocator)
-	for doc, slot in h.doc_slot {
-		if f.all || slice.contains(f.docs, doc) {
+	for doc, slot in h.slot_doc {
+		if doc != 0 && (f.all || slice.contains(f.docs, doc)) {
 			a := h.slot_arena[slot]
-			append(&found, hnsw.Candidate{policy_kernel(encoded.data, encoded.aux, raw_data(vmath.arena_bytes(&h.arena, a)), vmath.arena_aux(&h.arena, a), POLICY_DIM), slot})
+			append(&found, hnsw.Candidate{policy_kernel(encoded.data, encoded.aux, raw_data(vmath.arena_bytes(&h.arena, a)), vmath.arena_aux(&h.arena, a), POLICY_DIM), u32(slot)})
 		}
 	}
 	slice.sort_by(found[:], hnsw.candidate_less)
@@ -155,7 +155,7 @@ policy_walk_then_scan :: proc(h: ^Hnsw_Source, v: ^[POLICY_DIM]f32, f: ^Policy_F
 	q := policy_query(v, f, .Batches)
 	hnsw_encode(h, &q)
 	defer h.user = nil
-	want := min(POLICY_K, len(h.doc_slot))
+	want := min(POLICY_K, h.docs.count)
 	if !f.all {
 		want = min(want, len(f.docs))
 	}
