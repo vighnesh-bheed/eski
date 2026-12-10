@@ -1,6 +1,7 @@
 import argparse
 import json
 from pathlib import Path
+import random
 import struct
 import sys
 import tempfile
@@ -243,6 +244,37 @@ class JsonSearch(unittest.TestCase):
         for command in (('FT.SEARCH', 'idx', '*'), ('FT.AGGREGATE', 'idx', '*'), ('FT.INFO', 'idx')):
             with self.assertRaisesRegex(ServerError, 'NOPERM'):
                 limited.call(*command)
+
+    def test_filtered_hnsw_knn_ignores_hidden_twins_and_is_exact_when_selective(self):
+        peers = [self.server('both')[1] for _ in range(2)]
+        shared, reader = sl.at('both', 'U'), sl.at('both', 'C', 'reader')
+        hidden = (sl.at('both', 'S'), sl.at('both', 'C', 'other'))
+        rng = random.Random(4170)
+        schema = ('$.kind', 'AS', 'kind', 'TAG', '$.v', 'AS', 'graph', 'VECTOR', 'HNSW', *VECTOR[2:],
+                  '$.v', 'AS', 'point', *VECTOR)
+
+        def doc(kind):
+            return json.dumps({'kind': kind, 'v': [round(rng.uniform(-1, 1), 4), round(rng.uniform(-1, 1), 4)]})
+
+        rows = [('item:%d' % i, doc('rare' if i % 25 == 0 else 'wide' if i % 2 else 'rest')) for i in range(400)]
+        for c in peers:
+            self.assertEqual(create(c, scope=shared, schema=schema), 'OK')
+            for key, value in rows:
+                c.call(*shared, 'JSON.SET', key, '$', value)
+        for i in range(2000):
+            peers[0].call(*hidden[i % 2], 'JSON.SET', 'item:h%d' % i, '$', doc('wide' if i % 3 else 'rare'))
+        pair = sl.Pair(*peers)
+        for _ in range(8):
+            params = ('PARAMS', 2, 'q', struct.pack('<ff', rng.uniform(-1, 1), rng.uniform(-1, 1)), 'DIALECT', 2)
+            for kind in ('rare', 'wide', 'rare|wide'):
+                for policy in ('', ' HYBRID_POLICY BATCHES', ' HYBRID_POLICY ADHOC_BF'):
+                    query = '(@kind:{%s})=>[KNN 5 @graph $q%s AS d]' % (kind, policy)
+                    pair.call(*reader, 'FT.SEARCH', 'idx', query, *params, 'SORTBY', 'd', 'RETURN', 1, 'd')
+                pair.call(*reader, 'FT.AGGREGATE', 'idx', '(@kind:{%s})=>[KNN 10 @graph $q AS d]' % kind, *params,
+                          'SORTBY', 2, '@d', 'ASC')
+            graph = pair.call(*reader, 'FT.SEARCH', 'idx', '(@kind:{rare})=>[KNN 5 @graph $q AS d]', *params, 'SORTBY', 'd', 'NOCONTENT')
+            flat = pair.call(*reader, 'FT.SEARCH', 'idx', '(@kind:{rare})=>[KNN 5 @point $q AS d]', *params, 'SORTBY', 'd', 'NOCONTENT')
+            self.assertEqual(graph, flat)
 
     def test_content_quota_twins_and_eviction(self):
         for mode in ('labels', 'owners'):

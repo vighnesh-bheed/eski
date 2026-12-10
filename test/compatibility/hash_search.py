@@ -1,6 +1,7 @@
 import argparse
 import os
 from pathlib import Path
+import random
 import struct
 import sys
 import tempfile
@@ -144,6 +145,36 @@ class HashSearch(unittest.TestCase):
             ids(limited, '*', scope=low)
         c.call(*sl.top('both'), 'ACL', 'SETUSER', 'limited', '%R~item:*')
         self.assertEqual(ids(limited, 'background', scope=low), [1, b'item:shadow'])
+
+    def test_filtered_hnsw_knn_ignores_hidden_twins_and_is_exact_when_selective(self):
+        peers = [self.server('both')[1] for _ in range(2)]
+        shared, reader = sl.at('both', 'U'), sl.at('both', 'C', 'alice')
+        hidden = (sl.at('both', 'S'), sl.at('both', 'C', 'bob'))
+        rng = random.Random(417)
+
+        def spot():
+            return point(rng.uniform(-1, 1), rng.uniform(-1, 1))
+
+        rows = [('item:%d' % i, 'rare' if i % 25 == 0 else 'wide' if i % 2 else 'rest', spot()) for i in range(400)]
+        for c in peers:
+            self.assertEqual(create(c, shared), 'OK')
+            for key, kind, v in rows:
+                c.call(*shared, 'HSET', key, 'kind', kind, 'point', v, 'graph', v)
+        for i in range(2000):
+            v = spot()
+            peers[0].call(*hidden[i % 2], 'HSET', 'item:h%d' % i, 'kind', 'wide' if i % 3 else 'rare', 'point', v, 'graph', v)
+        pair = sl.Pair(*peers)
+        for _ in range(8):
+            params = ('PARAMS', 2, 'q', spot(), 'DIALECT', 2)
+            for kind in ('rare', 'wide', 'rare|wide'):
+                for policy in ('', ' HYBRID_POLICY BATCHES', ' HYBRID_POLICY ADHOC_BF'):
+                    query = '(@kind:{%s})=>[KNN 5 @graph $q%s AS d]' % (kind, policy)
+                    pair.call(*reader, 'FT.SEARCH', 'catalog', query, *params, 'SORTBY', 'd', 'RETURN', 1, 'd')
+                pair.call(*reader, 'FT.AGGREGATE', 'catalog', '(@kind:{%s})=>[KNN 10 @graph $q AS d]' % kind, *params,
+                          'SORTBY', 2, '@d', 'ASC')
+            graph = pair.call(*reader, 'FT.SEARCH', 'catalog', '(@kind:{rare})=>[KNN 5 @graph $q AS d]', *params, 'SORTBY', 'd', 'NOCONTENT')
+            flat = pair.call(*reader, 'FT.SEARCH', 'catalog', '(@kind:{rare})=>[KNN 5 @point $q AS d]', *params, 'SORTBY', 'd', 'NOCONTENT')
+            self.assertEqual(graph, flat)
 
     def test_held_expiry_is_filtered_without_reaping_foreign_data(self):
         _, c = self.server('labels')

@@ -345,6 +345,57 @@ hnsw_emit :: proc(h: ^Hnsw_Source, found: []hnsw.Candidate, out: ^[dynamic]Vecto
 	return .None
 }
 
+HNSW_EXACT_FACTOR :: 2
+
+hnsw_exact_cheaper :: proc "contextless" (listed, ef, vectors: int) -> bool {
+	return f64(listed) * f64(listed) <= HNSW_EXACT_FACTOR * f64(ef) * f64(vectors)
+}
+
+hnsw_exact :: proc(h: ^Hnsw_Source, s: ^hnsw.Scratch, q: ^Vector_Query, want: int, out: []hnsw.Candidate) -> (int, hnsw.Error) {
+	hnsw.max_heap_clear(&s.results)
+	slots: [HNSW_QUERY_BATCH]u32 = ---
+	dists: [HNSW_QUERY_BATCH]f32 = ---
+	for start := 0; start < len(q.ids); start += HNSW_QUERY_BATCH {
+		if q.stop != nil && q.stop(q.stop_ctx) {
+			return 0, .None
+		}
+		count := 0
+		for id in q.ids[start:min(start + HNSW_QUERY_BATCH, len(q.ids))] {
+			if slot, found := h.doc_slot[id]; found {
+				slots[count] = slot
+				count += 1
+			}
+		}
+		hnsw_query_distances(h, slots[:count], dists[:count])
+		for i in 0 ..< count {
+			c := hnsw.Candidate{dists[i], slots[i]}
+			if hnsw.max_heap_len(&s.results) >= want && !hnsw.closer(c, hnsw.max_heap_top(&s.results)) {
+				continue
+			}
+			if hnsw_accept(h, c.id) {
+				hnsw.push_result(s, c, want)
+			}
+		}
+	}
+	n := hnsw.results_take(s, want, out)
+	if s.oom {
+		s.oom = false
+		return n, .Out_Of_Memory
+	}
+	return n, .None
+}
+
+hnsw_restricted :: proc(h: ^Hnsw_Source, s: ^hnsw.Scratch, q: ^Vector_Query, want, ef: int, out: []hnsw.Candidate) -> (int, hnsw.Error) {
+	budget := len(q.ids)
+	if !hnsw_exact_cheaper(budget, ef, len(h.doc_slot)) {
+		n, inspected, err := hnsw.search_filtered(&h.graph, s, hnsw_query_distance, h, want, ef, hnsw_accept, h, budget, out, hnsw_query_distances)
+		if err != .None || n >= want && inspected < budget {
+			return n, err
+		}
+	}
+	return hnsw_exact(h, s, q, want, out)
+}
+
 hnsw_source_nearest :: proc(ctx: rawptr, q: ^Vector_Query, out: ^[dynamic]Vector_Hit) -> Error {
 	h := (^Hnsw_Source)(ctx)
 	if q.k <= 0 || len(h.doc_slot) == 0 {
@@ -354,6 +405,7 @@ hnsw_source_nearest :: proc(ctx: rawptr, q: ^Vector_Query, out: ^[dynamic]Vector
 	if !hnsw_encode(h, q) {
 		return .Vector_Source
 	}
+	vector_query_plan(q)
 	want := q.k
 	if q.accept != nil && q.accepted >= 0 {
 		want = min(want, q.accepted)
@@ -374,6 +426,8 @@ hnsw_source_nearest :: proc(ctx: rawptr, q: ^Vector_Query, out: ^[dynamic]Vector
 		n, err = hnsw.search(&h.graph, scratch, hnsw_query_distance, h, want, ef, candidates, hnsw_query_distances)
 	} else if q.policy == .Adhoc_Bf {
 		n, err = hnsw.brute_force(&h.graph, scratch, hnsw_query_distance, h, want, candidates, hnsw_accept, h, hnsw_query_distances)
+	} else if q.policy == .Auto && q.restricted {
+		n, err = hnsw_restricted(h, scratch, q, want, ef, candidates)
 	} else {
 		n, _, err = hnsw.search_filtered(&h.graph, scratch, hnsw_query_distance, h, want, ef, hnsw_accept, h, 0, candidates, hnsw_query_distances)
 		if err == .None && n < want {
