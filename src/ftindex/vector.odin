@@ -117,7 +117,7 @@ default_factory :: proc(ctx: rawptr, field: ^Field, allocator: runtime.Allocator
 }
 
 Hnsw_Source :: struct {
-	arena:      vmath.Arena,
+	vectors:    Vector_Segments,
 	graph:      hnsw.Index,
 	scratch:    hnsw.Scratch,
 	slot_doc:   [dynamic]u32,
@@ -134,12 +134,12 @@ Hnsw_Source :: struct {
 
 hnsw_distance :: proc(ctx: rawptr, a, b: u32) -> f32 {
 	h := (^Hnsw_Source)(ctx)
-	return vmath.arena_distance(&h.arena, h.slot_arena[a], h.slot_arena[b])
+	return segments_distance(&h.vectors, h.slot_arena[a], h.slot_arena[b])
 }
 
 hnsw_query_distance :: proc(ctx: rawptr, slot: u32) -> f32 {
 	h := (^Hnsw_Source)(ctx)
-	return vmath.arena_query_distance(&h.arena, h.encoded, h.slot_arena[slot])
+	return segments_query_distance(&h.vectors, h.encoded, h.slot_arena[slot])
 }
 
 HNSW_QUERY_BATCH :: 64
@@ -155,7 +155,7 @@ hnsw_query_distances :: proc(ctx: rawptr, slots: []u32, out: []f32) {
 		for i in 0 ..< count {
 			mapped[i] = h.slot_arena[slots[start + i]]
 		}
-		vmath.arena_query_distances(&h.arena, &h.encoded, mapped[:count], out[start:start + count])
+		segments_query_distances(&h.vectors, &h.encoded, mapped[:count], out[start:start + count])
 	}
 }
 
@@ -217,7 +217,7 @@ hnsw_source_make :: proc(field: ^Field, allocator: runtime.Allocator) -> (Vector
 	}
 	h.allocator = allocator
 	v := field.vector
-	if vmath.arena_init(&h.arena, v.elem, v.metric, v.dim, allocator, 0, .Search) != nil {
+	if !segments_init(&h.vectors, v.elem, v.metric, v.dim, allocator) {
 		free(h, allocator)
 		return {}, .Invalid_Definition
 	}
@@ -226,7 +226,7 @@ hnsw_source_make :: proc(field: ^Field, allocator: runtime.Allocator) -> (Vector
 	p.ef_construction = v.ef_construction if v.ef_construction > 0 else HNSW_EF_CONSTRUCTION_DEFAULT
 	p.level_law = .Inverse_Log_M
 	if hnsw.init(&h.graph, p, hnsw_distance, h, allocator) != .None {
-		vmath.arena_destroy(&h.arena)
+		segments_destroy(&h.vectors)
 		free(h, allocator)
 		return {}, .Invalid_Definition
 	}
@@ -234,7 +234,7 @@ hnsw_source_make :: proc(field: ^Field, allocator: runtime.Allocator) -> (Vector
 	h.slot_doc = make([dynamic]u32, allocator)
 	h.slot_arena = make([dynamic]u32, allocator)
 	id_map_init(&h.docs, allocator)
-	q, qe := vmath.query_alloc(&h.arena, allocator)
+	q, qe := vmath.query_alloc(&h.vectors.base, allocator)
 	if qe != nil {
 		hnsw_source_destroy(h)
 		return {}, .Out_Of_Memory
@@ -260,7 +260,7 @@ hnsw_source_destroy :: proc(h: ^Hnsw_Source) {
 	a := h.allocator
 	hnsw.destroy(&h.graph)
 	hnsw.scratch_destroy(&h.scratch)
-	vmath.arena_destroy(&h.arena)
+	segments_destroy(&h.vectors)
 	delete(h.slot_doc)
 	delete(h.slot_arena)
 	id_map_destroy(&h.docs)
@@ -279,13 +279,13 @@ hnsw_source_add :: proc(ctx: rawptr, id: u32, blob: []u8) -> Error {
 	if !id_map_reserve(&h.docs) {
 		return .Out_Of_Memory
 	}
-	aslot, ae := vmath.arena_insert_blob(&h.arena, blob)
-	if ae != nil {
+	aslot, stored := segments_insert(&h.vectors, blob)
+	if !stored {
 		return .Vector_Source
 	}
 	slot, re := hnsw.reserve(&h.graph)
 	if re != .None {
-		vmath.arena_free(&h.arena, aslot)
+		segments_free(&h.vectors, aslot)
 		return .Out_Of_Memory
 	}
 	for int(slot) >= len(h.slot_doc) {
@@ -295,19 +295,19 @@ hnsw_source_add :: proc(ctx: rawptr, id: u32, blob: []u8) -> Error {
 			resize(&h.slot_doc, min(len(h.slot_doc), len(h.slot_arena)))
 			resize(&h.slot_arena, len(h.slot_doc))
 			hnsw.release(&h.graph, slot)
-			vmath.arena_free(&h.arena, aslot)
+			segments_free(&h.vectors, aslot)
 			return .Out_Of_Memory
 		}
 	}
 	h.slot_doc[slot] = id
 	h.slot_arena[slot] = aslot
-	h.encoded = vmath.Query{data = raw_data(vmath.arena_bytes(&h.arena, aslot)), aux = vmath.arena_aux(&h.arena, aslot)}
+	h.encoded = segments_query(&h.vectors, aslot)
 	inserted := hnsw.insert(&h.graph, &h.scratch, slot, 0, hnsw_query_distance, h, hnsw_query_distances)
 	h.encoded = {}
 	if inserted != .None {
 		h.slot_doc[slot] = 0
 		if hnsw.release(&h.graph, slot) == .None {
-			vmath.arena_free(&h.arena, aslot)
+			segments_free(&h.vectors, aslot)
 			h.slot_arena[slot] = vmath.NIL_SLOT
 		} else if !hnsw_unlink(h, slot) {
 			h.stranded += 1
@@ -322,7 +322,7 @@ hnsw_unlink :: proc(h: ^Hnsw_Source, slot: u32) -> bool {
 	if hnsw.remove(&h.graph, &h.scratch, slot) != .None && hnsw.is_live(&h.graph, slot) {
 		return false
 	}
-	vmath.arena_free(&h.arena, h.slot_arena[slot])
+	segments_free(&h.vectors, h.slot_arena[slot])
 	h.slot_arena[slot] = vmath.NIL_SLOT
 	return true
 }
@@ -353,7 +353,7 @@ hnsw_source_count :: proc(ctx: rawptr) -> int {
 }
 
 hnsw_encode :: proc(h: ^Hnsw_Source, q: ^Vector_Query) -> bool {
-	encoded, ok := vmath.query_encode_blob(&h.arena, q.blob, h.query)
+	encoded, ok := vmath.query_encode_blob(&h.vectors.base, q.blob, h.query)
 	h.encoded = encoded
 	h.user = q
 	return ok
@@ -366,7 +366,7 @@ hnsw_emit :: proc(h: ^Hnsw_Source, found: []hnsw.Candidate, out: ^[dynamic]Vecto
 		if doc == 0 {
 			continue
 		}
-		d := vmath.arena_query_score(&h.arena, h.encoded, h.slot_arena[c.id])
+		d := segments_query_score(&h.vectors, h.encoded, h.slot_arena[c.id])
 		if radius >= 0 && !(d <= radius) {
 			continue
 		}
