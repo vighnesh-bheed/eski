@@ -176,7 +176,7 @@ ran_tests() {
 driver() {
 	local label="$1" script="$2" log="$3" tests
 	shift 3
-	if python3 -I "$script" "$@" >"$log" 2>&1; then
+	if python3 -B -I "$script" "$@" >"$log" 2>&1; then
 		tests="$(ran_tests "$log")"
 		printf 'pass  %-14s %s%s\n' "$label" "$script" "${tests:+ ($tests tests)}"
 		return 0
@@ -200,7 +200,7 @@ sanitized_driver() {
 	if [ "$script" != test/compatibility/diagnostics.py ]; then
 		options="$options:log_path=$reports/report"
 	fi
-	env "$variable=$options" python3 -I "$script" "$@" >"$log" 2>&1 || status=$?
+	env "$variable=$options" python3 -B -I "$script" "$@" >"$log" 2>&1 || status=$?
 	shopt -s nullglob
 	found=("$reports"/report.*)
 	shopt -u nullglob

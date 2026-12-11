@@ -1,6 +1,7 @@
 package aofwork
 
 import "base:runtime"
+import "core:os"
 import "core:strings"
 import "core:sys/linux"
 import "core:testing"
@@ -13,6 +14,14 @@ env_root: string
 env_log_fd: linux.Fd = -1
 
 env_saved_log_fd: linux.Fd = 1
+
+temp_root :: proc() -> string {
+	dir, _ := os.temp_directory(context.temp_allocator)
+	if dir == "" {
+		return "/tmp"
+	}
+	return dir
+}
 
 env_init :: proc(t: ^testing.T) {
 	if !env_ready {
@@ -27,7 +36,7 @@ env_init :: proc(t: ^testing.T) {
 		return
 	}
 	pid := linux.getpid()
-	root := strings.concatenate({"/tmp/eski-aofwork-", int_text(i64(pid))}, runtime.heap_allocator())
+	root := strings.concatenate({temp_root(), "/eski-aofwork-", int_text(i64(pid))}, runtime.heap_allocator())
 	remove_tree(root)
 	make_dir(root)
 	env_root = root
