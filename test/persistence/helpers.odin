@@ -5,12 +5,20 @@ import "core:strings"
 import "core:sys/linux"
 import j "../../src"
 
+temp_root :: proc() -> string {
+	dir, _ := os.temp_directory(context.temp_allocator)
+	if dir == "" {
+		return "/tmp"
+	}
+	return dir
+}
+
 test_dir :: proc() -> string {
 	@(static) counter: int
 	counter += 1
 	buf: [64]u8
 	pid := i64(linux.getpid())
-	name := strings.concatenate({"/tmp/eski-persistence-test-", itoa(buf[:32], pid), "-", itoa(buf[32:], i64(counter))})
+	name := strings.concatenate({temp_root(), "/eski-persistence-test-", itoa(buf[:32], pid), "-", itoa(buf[32:], i64(counter))})
 	cbuf: [256]u8
 	linux.mkdir(cstr_into(name, cbuf[:]), {.IRUSR, .IWUSR, .IXUSR})
 	return name

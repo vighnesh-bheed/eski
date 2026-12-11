@@ -1011,7 +1011,7 @@ def main():
     parser.add_argument('--ports')
     parser.add_argument('rest', nargs='*')
     args = parser.parse_args()
-    BINARY = Path(args.server)
+    BINARY = Path(args.server).resolve()
     THREADS = args.keyspace_threads
     if args.ports:
         sl.use_ports(args.ports)

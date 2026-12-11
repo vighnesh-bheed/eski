@@ -103,7 +103,7 @@ enter_dir :: proc(dir: string) {
 }
 
 leave_dir :: proc() {
-	linux.chdir("/tmp")
+	linux.chdir(cstr(temp_root()))
 }
 
 write_file :: proc(path: string, data: []u8) -> bool {

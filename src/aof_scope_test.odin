@@ -1,6 +1,7 @@
 package main
 
 import "base:runtime"
+import "core:os"
 import "core:sys/linux"
 import "core:testing"
 import lb "label"
@@ -382,11 +383,16 @@ the_forget_counts_only_once_the_files_it_unlinks_are_gone :: proc(t: ^testing.T)
 	scope_fixture_open(t, true)
 	defer scope_fixture_close()
 	saved_dir, saved_seq, saved_in, saved_confirmed := aof.dirname, access_forget_seq, access_forget_in_aof, access_forget_aof_confirmed
+	temp, _ := os.temp_directory(context.temp_allocator)
+	if temp == "" {
+		temp = "/tmp"
+	}
 	digits: [24]u8
 	n := format_i64(&digits[0], i64(linux.getpid()))
 	path: [dynamic]u8
 	defer delete(path)
-	append(&path, "/tmp/eski-forget-confirm-")
+	append(&path, temp)
+	append(&path, "/eski-forget-confirm-")
 	append(&path, ..digits[:n])
 	dbuf: [PERSIST_PATH_MAX]u8
 	testing.expect_value(t, linux.mkdir(persist_cstr(string(path[:]), dbuf[:]), {.IRUSR, .IWUSR, .IXUSR}), linux.Errno.NONE)

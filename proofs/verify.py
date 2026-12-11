@@ -10,6 +10,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PROOFS = Path(__file__).resolve().parent
+sys.dont_write_bytecode = True
 sys.path.insert(0, str(PROOFS))
 from kernel_audit import project_modules
 
@@ -188,7 +189,7 @@ def main():
         child_receipt.unlink(missing_ok=True)
         if args.clean:
             clean_project(project, args.lean_bin, env)
-        command = [sys.executable, '-I', str(project / 'verify.py'), '--output', str(output)]
+        command = [sys.executable, '-B', '-I', str(project / 'verify.py'), '--output', str(output)]
         if args.lean_bin is not None:
             command.extend(['--lean-bin', str(args.lean_bin)])
         if args.odin is not None and PROJECTS[name].get('odin_option'):

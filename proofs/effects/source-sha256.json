@@ -8,7 +8,7 @@
   "src/algorithm_registry_test.odin": "b3f9f5e537cb4e91a54bb997241f269aed26377c1404f2c731cda9de7baa0bfe",
   "src/aof.odin": "c57254263e6495ddc556484f4aab9956ad73dddaec4053dd6193ac20556a185b",
   "src/aof_retry_test.odin": "20b464f59ca1b781131be49f399d9ac91a0d000a89c31d18858cbd1aae3ba45e",
-  "src/aof_scope_test.odin": "47d054b87ae9f3db6b31e6bbda8e143f0a09372da6cadee9bee65d3665594910",
+  "src/aof_scope_test.odin": "a666b8c8ddc3159c1a1373951d0cd1bb2f385f088555caf4bb747440a2897460",
   "src/batch_prefetch.odin": "e10903cce8a9a50f53147379c15b4d8044d6a5c370b3a08b4a30d06169bbf63a",
   "src/batch_prefetch_test.odin": "3ed33c23bc964bb10fa12ef2c12788506543c68e33d122a61464c28aab66841a",
   "src/bitmap/alloc.odin": "e38decdc3d114793e174d1e82267f05cabba696b2d05cf04e911a15251b3bcb2",

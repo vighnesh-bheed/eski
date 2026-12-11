@@ -1,5 +1,6 @@
 package transactions
 
+import "core:os"
 import "core:strings"
 import "core:sys/linux"
 import "core:testing"
@@ -301,7 +302,14 @@ aof_staging_wraps_multiple_writes :: proc(t: ^testing.T) {
 	a := open_client()
 	defer close_client(a)
 	reset_server(a)
-	fd, open_err := linux.open("/tmp/transactions-feed.aof", {.WRONLY, .CREAT, .TRUNC, .APPEND, .CLOEXEC}, {.IRUSR, .IWUSR})
+	temp, _ := os.temp_directory(context.temp_allocator)
+	if temp == "" {
+		temp = "/tmp"
+	}
+	digits: [24]u8
+	n := j.format_i64(&digits[0], i64(linux.getpid()))
+	feed_path := strings.clone_to_cstring(strings.concatenate({temp, "/transactions-feed-", string(digits[:n]), ".aof"}, context.temp_allocator), context.temp_allocator)
+	fd, open_err := linux.open(feed_path, {.WRONLY, .CREAT, .TRUNC, .APPEND, .CLOEXEC}, {.IRUSR, .IWUSR})
 	testing.expect(t, open_err == .NONE)
 	saved_state := j.aof.state
 	j.aof.fd = fd
@@ -316,7 +324,7 @@ aof_staging_wraps_multiple_writes :: proc(t: ^testing.T) {
 	j.aof_update_feed()
 	defer {
 		linux.close(fd)
-		linux.unlink("/tmp/transactions-feed.aof")
+		linux.unlink(feed_path)
 		j.aof.fd = -1
 		j.aof.state = saved_state
 		clear(&j.aof.buf)
