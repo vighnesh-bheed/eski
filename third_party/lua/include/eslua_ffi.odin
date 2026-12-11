@@ -59,11 +59,11 @@ Options :: struct {
 	finalizer_scope: u64,
 }
 
-Command_Fn :: #type proc "c" (opaque: rawptr, resp: i32, argc: c.size_t, args: [^]Arg, stats: ^Stats) -> Result
+Command_Fn :: #type proc "c" (opaque: rawptr, resp: i32, argc: c.size_t, args: [^]Arg, stats: ^Stats, converting: c.size_t) -> Result
 Busy_Fn :: #type proc "c" (opaque: rawptr, wrote: i32, stats: ^Stats) -> i32
 Log_Fn :: #type proc "c" (opaque: rawptr, level: i32, argc: c.size_t, args: [^]Arg)
 
-ACL_Fn :: #type proc "c" (opaque: rawptr, argc: c.size_t, args: [^]Arg) -> Result
+ACL_Fn :: #type proc "c" (opaque: rawptr, argc: c.size_t, args: [^]Arg, converting: c.size_t) -> Result
 Propagation_Fn :: #type proc "c" (opaque: rawptr, mask: i32) -> i32
 
 Library_Load_Result :: struct {

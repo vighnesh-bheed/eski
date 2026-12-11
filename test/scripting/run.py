@@ -22,6 +22,35 @@ BINARY = ROOT/'bin/eski'
 KEYSPACE_THREADS = 0
 COMPUTE_THREADS = 0
 REFERENCE_PORT = None
+REENTRY_BODY = '''redis.setresp(tonumber(args[1]))
+local function probe()
+  local list=redis.call('LRANGE',keys[1],0,-1)
+  local denied=redis.pcall('SET',keys[3],'changed')
+  return table.concat({redis.call('GET',keys[3]),tostring(redis.acl_check_cmd('get',keys[3])),tostring(redis.acl_check_cmd('set',keys[3],'x')),denied.err,#list,list[1],list[#list]},'|')
+end
+local seen,depth,deepest={},0,0
+collectgarbage('collect')
+for i=1,tonumber(args[3]) do
+  local p=newproxy(true)
+  getmetatable(p).__gc=function()
+    depth=depth+1
+    deepest=math.max(deepest,depth)
+    local r=probe()
+    depth=depth-1
+    seen[#seen+1]=r
+  end
+end
+local outer
+if args[2]=='HGETALL' then outer=redis.call('HGETALL',keys[2]) else outer=redis.call('LRANGE',keys[1],0,-1) end
+local during=#seen
+local direct=probe()
+local differ=0
+for _,r in ipairs(seen) do if r~=direct then differ=differ+1 end end
+return {outer,during,deepest,differ,direct}
+'''
+REENTRY_ARM = ("local failed=false collectgarbage('collect') for i=1,16 do local p=newproxy(true) "
+               "getmetatable(p).__gc=function() local l=redis.call('LRANGE',KEYS[1],0,-1) "
+               "if not failed then failed=true %s end end end ")
 
 
 def unpack_message(data):
@@ -781,6 +810,88 @@ class Integration(Fixture):
         self.assertEqual(client.call('SCRIPT', 'LOAD', source), digest.encode())
         for command in (('EVALSHA', digest, 0), ('EVAL', source, 0), ('EVALSHA', digest, 0)):
             self.assertEqual(client.call(*command), b'table')
+        self.healthy(client)
+
+    def reentry_server(self):
+        server = self.new_server(('--lua-enable-deprecated-api', 'yes'))
+        client = server.client()
+        items = [b'%05d-' % i + b'r'*44 for i in range(5000)]
+        for start in range(0, len(items), 1000):
+            chunk = items[start:start+1000]
+            client.call('RPUSH', 'reentry:list', *chunk)
+            client.call('HSET', 'reentry:hash', *[part for item in chunk for part in (b'f'+item, item)])
+        client.call('SET', 'reentry:value', 'kept')
+        return server, client, items
+
+    def test_finalizer_calls_during_reply_conversion_match_the_same_direct_calls(self):
+        server, admin, items = self.reentry_server()
+        admin.call('FUNCTION', 'LOAD', '#!lua name=reentry\nredis.register_function("reentry",function(keys,args)\n'+REENTRY_BODY+'end)')
+        admin.call('ACL', 'SETUSER', 'reentry', 'on', '>reentry', '~*', '+@all', '-set')
+        client = server.client()
+        self.assertEqual(client.call('AUTH', 'reentry', 'reentry'), 'OK')
+        keys = ('reentry:list', 'reentry:hash', 'reentry:value')
+        fields = {b'f'+item: item for item in items}
+        for protocol in (2, 3):
+            client.call('HELLO', protocol)
+            for resp, outer in ((2, 'LRANGE'), (3, 'HGETALL')):
+                for command in (('EVAL', 'local keys,args=KEYS,ARGV\n'+REENTRY_BODY), ('FCALL', 'reentry')):
+                    with self.subTest(protocol=protocol, resp=resp, outer=outer, command=command[0]):
+                        reply, during, deepest, differ, direct = client.call(*command, 3, *keys, resp, outer, 32)
+                        if outer == 'HGETALL':
+                            self.assertEqual(reply if isinstance(reply, dict) else dict(zip(reply[::2], reply[1::2])), fields)
+                        else:
+                            self.assertEqual(reply, items)
+                        self.assertGreater(during, 0)
+                        self.assertGreater(deepest, 1)
+                        self.assertEqual(differ, 0)
+                        self.assertTrue(direct.startswith(b'kept|true|false|'))
+                        self.assertTrue(direct.endswith(b'|5000|'+items[0]+b'|'+items[-1]))
+        self.assertEqual(admin.call('GET', 'reentry:value'), b'kept')
+        self.healthy(admin)
+
+    def test_errors_limits_and_kills_around_reentrant_finalizers_keep_the_server_healthy(self):
+        server, client, items = self.reentry_server()
+        settle = client.call('SCRIPT', 'LOAD', "collectgarbage('collect') return #redis.call('LRANGE',KEYS[1],0,-1)")
+        after = "local l=redis.call('LRANGE',KEYS[1],0,-1) return {ok and 1 or 0,tostring(e),#l,l[#l]}"
+        for failure, catch, expected in (
+            ("error('finalizer stop')", "local ok,e=pcall(redis.call,'LRANGE',KEYS[1],0,-1) ", b'finalizer stop'),
+            ("redis.call('GET',KEYS[2])", "local ok,e=pcall(redis.call,'LRANGE',KEYS[1],0,-1) ", b'WRONGTYPE'),
+            ("error('finalizer stop')", "local ok,e=coroutine.resume(coroutine.create(function() return redis.call('LRANGE',KEYS[1],0,-1) end)) ", b'finalizer stop'),
+        ):
+            with self.subTest(failure=failure, catch=catch):
+                ok, error, count, last = client.call('EVAL', REENTRY_ARM % failure + catch + after, 2, 'reentry:list', 'reentry:hash')
+                self.assertEqual((ok, count, last), (0, 5000, items[-1]))
+                self.assertIn(expected, error)
+        for name, value, failure, outer, expected in (
+            ('lua-max-output', 256*1024, "redis.call('PING')", 2999, 'command bridge failed'),
+            ('lua-max-memory', 4*1024*1024, "local keep={} for j=1,200 do keep[j]=redis.call('LRANGE',KEYS[1],0,-1) end", 4999, 'memory'),
+        ):
+            with self.subTest(limit=name):
+                old = client.call('CONFIG', 'GET', name)[1]
+                client.call('CONFIG', 'SET', name, value)
+                self.error(('EVAL', REENTRY_ARM % failure + "return #redis.call('LRANGE',KEYS[1],0,%d)" % outer, 2, 'reentry:list', 'reentry:hash'), expected, client)
+                client.call('CONFIG', 'SET', name, old)
+                self.assertEqual(client.call('EVALSHA', settle, 1, 'reentry:list'), 5000)
+                self.healthy(client)
+        client.call('CONFIG', 'SET', 'busy-reply-threshold', 1)
+        client.call('FUNCTION', 'LOAD', "#!lua name=reentry_busy\nredis.register_function('reentry_busy',function(KEYS) "+REENTRY_ARM % "redis.call('PING')"+" while true do end end)")
+        for command, kill in ((('EVAL', REENTRY_ARM % "redis.call('PING')" + 'while true do end'), 'SCRIPT'), (('FCALL', 'reentry_busy'), 'FUNCTION')):
+            with self.subTest(kill=kill):
+                client.send(*command, 2, 'reentry:list', 'reentry:hash')
+                control = server.client(timeout=5)
+
+                def busy():
+                    control.send('PING')
+                    reply = control.reply()
+                    return isinstance(reply, ServerError) and str(reply).startswith('BUSY ')
+                wait_for(busy, timeout=5, label='script BUSY threshold')
+                self.assertEqual(control.call(kill, 'KILL'), 'OK')
+                result = client.reply()
+                self.assertIsInstance(result, ServerError)
+                self.assertIn('kill', str(result).casefold())
+                self.assertEqual(client.call('EVALSHA', settle, 1, 'reentry:list'), 5000)
+        self.assertEqual(client.call('FUNCTION', 'FLUSH', 'SYNC'), 'OK')
+        self.assertEqual(client.call('LLEN', 'reentry:list'), 5000)
         self.healthy(client)
 
     def test_large_argument_vectors_and_invalid_inner_values_are_atomic(self):

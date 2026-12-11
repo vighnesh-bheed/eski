@@ -210,7 +210,9 @@ static void es_hook(lua_State *L, lua_Debug *debug) {
 static int es_pcall(lua_State *L) {
     int n = lua_gettop(L);
     luaL_checkany(L, 1);
+    int converting = es_context_of(L)->converting;
     int status = lua_pcall(L, n - 1, LUA_MULTRET, 0);
+    es_context_of(L)->converting = converting;
     es_context_of(L)->host_error_origin = 0;
     es_check_abort(L);
     lua_pushboolean(L, status == LUA_OK);
@@ -239,7 +241,9 @@ static int es_xpcall(lua_State *L) {
     lua_pushcclosure(L, es_xpcall_error, 1);
     lua_remove(L, 2);
     lua_insert(L, 1);
+    int converting = es_context_of(L)->converting;
     int status = lua_pcall(L, n - 2, LUA_MULTRET, 1);
+    es_context_of(L)->converting = converting;
     es_context_of(L)->host_error_origin = 0;
     lua_remove(L, 1);
     es_check_abort(L);
@@ -293,7 +297,7 @@ static int es_command(lua_State *L, int catch_error) {
     eslua_arg *args = es_arguments(L, 1, &n);
     es_snapshot(ctx);
     es_debug_command(L, n, args);
-    eslua_result result = ctx->callbacks.command(ctx->callbacks.opaque, ctx->script_resp, (size_t)n, args, &ctx->stats);
+    eslua_result result = ctx->callbacks.command(ctx->callbacks.opaque, ctx->script_resp, (size_t)n, args, &ctx->stats, (size_t)ctx->converting);
     if (result.write_effect) ctx->wrote = 1;
     es_debug_reply(L, &result);
     es_release(ctx, args);
@@ -301,7 +305,9 @@ static int es_command(lua_State *L, int catch_error) {
     if (result.status != ESLUA_OK) return es_fail(L, ESLUA_BRIDGE, "command bridge failed");
     if (!result.data || result.len == 0 || result.len > ctx->options.output_limit)
         return es_fail(L, ESLUA_BRIDGE, "invalid command bridge response");
+    ctx->converting++;
     es_parse_response(L, result.data, result.len);
+    ctx->converting--;
     if (!catch_error && lua_type(L, -1) == LUA_TTABLE) {
         lua_pushliteral(L, "err"); lua_rawget(L, -2);
         if (lua_type(L, -1) == LUA_TSTRING) {
@@ -361,7 +367,7 @@ static int es_acl_check(lua_State *L) {
     int count;
     eslua_arg *args = es_arguments(L, 1, &count);
     if (!ctx->callbacks.acl_check) return luaL_error(L, "ACL check is unavailable");
-    eslua_result result = ctx->callbacks.acl_check(ctx->callbacks.opaque, (size_t)count, args);
+    eslua_result result = ctx->callbacks.acl_check(ctx->callbacks.opaque, (size_t)count, args, (size_t)ctx->converting);
     es_release(ctx, args);
     if (result.status) return es_fail(L, result.status, "ACL check failed");
     if (result.len && result.data[0] == '-') {
@@ -958,7 +964,7 @@ static eslua_result es_library_invoke(eslua_library *library) {
     eslua_result result = {0};
     ctx->started = es_clock(); ctx->stats.instructions = 0; ctx->stats.elapsed_ns = 0;
     ctx->stats.peak_bytes = ctx->stats.current_bytes;
-    ctx->sticky = ctx->wrote = ctx->host_error_origin = ctx->error_passthrough = ctx->forwarded_error = 0; ctx->failure = NULL;
+    ctx->sticky = ctx->wrote = ctx->host_error_origin = ctx->error_passthrough = ctx->forwarded_error = ctx->converting = 0; ctx->failure = NULL;
     ctx->script_resp = 2;
     ctx->compile_failed = 0;
     ctx->load_plain = 0;
@@ -992,7 +998,7 @@ static eslua_result es_library_invoke(eslua_library *library) {
     lua_settop(ctx->L, 0);
     while (ctx->temporaries) es_release(ctx, ctx->temporaries+1);
     es_snapshot(ctx); result.stats = ctx->stats; result.write_effect = ctx->wrote;
-    ctx->debug = NULL;
+    ctx->debug = NULL; ctx->failure = NULL;
     ctx->callbacks = (eslua_callbacks){0}; ctx->keys = ctx->args = NULL; ctx->numkeys = ctx->argc = 0;
     result.forwarded_error = ctx->forwarded_error;
     return result;

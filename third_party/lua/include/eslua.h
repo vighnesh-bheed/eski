@@ -66,11 +66,11 @@ typedef struct eslua_options {
 } eslua_options;
 
 typedef eslua_result (*eslua_command_fn)(void *opaque, int32_t resp, size_t argc,
-                                        const eslua_arg *args, const eslua_stats *stats);
+                                        const eslua_arg *args, const eslua_stats *stats, size_t converting);
 typedef int32_t (*eslua_busy_fn)(void *opaque, int32_t wrote, const eslua_stats *stats);
 typedef void (*eslua_log_fn)(void *opaque, int32_t level, size_t argc, const eslua_arg *args);
 
-typedef eslua_result (*eslua_acl_fn)(void *opaque, size_t argc, const eslua_arg *args);
+typedef eslua_result (*eslua_acl_fn)(void *opaque, size_t argc, const eslua_arg *args, size_t converting);
 typedef int32_t (*eslua_propagation_fn)(void *opaque, int32_t mask);
 
 typedef size_t (*eslua_number_fn)(double value, int32_t argument, unsigned char *out, size_t capacity);
