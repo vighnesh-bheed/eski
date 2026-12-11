@@ -5,11 +5,15 @@ import "core:slice"
 
 MULTI_VECTOR_IDS_SHARE :: 4
 
+Multi_Vector_Entry :: struct {
+	doc:      u32,
+	previous: u32,
+}
+
 Multi_Vector_Source :: struct {
 	source: Vector_Source,
-	documents: map[u32]u32,
-	heads: map[u32]u32,
-	previous: map[u32]u32,
+	entries: Id_Map(Multi_Vector_Entry),
+	heads: Id_Map(u32),
 	last: u32,
 	allocator: runtime.Allocator,
 }
@@ -25,9 +29,8 @@ multi_vector_factory :: proc(ctx: rawptr, field: ^Field, allocator: runtime.Allo
 		return {}, .Out_Of_Memory
 	}
 	m.source, m.allocator = source, allocator
-	m.documents = make(map[u32]u32, allocator)
-	m.heads = make(map[u32]u32, allocator)
-	m.previous = make(map[u32]u32, allocator)
+	id_map_init(&m.entries, allocator)
+	id_map_init(&m.heads, allocator)
 	return {
 		ctx = m,
 		add = multi_vector_add,
@@ -45,46 +48,44 @@ multi_vector_add :: proc(ctx: rawptr, doc: u32, blob: []u8) -> Error {
 		return .Ids_Exhausted
 	}
 	id := m.last + 1
+	if doc == 0 {
+		return .Vector_Source
+	}
+	if !id_map_reserve(&m.entries) || !id_map_reserve(&m.heads) {
+		return .Out_Of_Memory
+	}
 	if err := m.source.add(m.source.ctx, id, blob); err != .None {
 		return err
 	}
 	m.last = id
-	m.documents[id] = doc
-	m.previous[id] = m.heads[doc]
-	m.heads[doc] = id
+	head, _ := id_map_get(&m.heads, doc)
+	id_map_set(&m.entries, id, Multi_Vector_Entry{doc, head})
+	id_map_set(&m.heads, doc, id)
 	return .None
 }
 
 multi_vector_remove :: proc(ctx: rawptr, doc: u32) {
 	m := cast(^Multi_Vector_Source)ctx
-	for id := m.heads[doc]; id != 0; {
-		previous := m.previous[id]
+	head, _ := id_map_get(&m.heads, doc)
+	for id := head; id != 0; {
+		entry, _ := id_map_get(&m.entries, id)
 		m.source.remove(m.source.ctx, id)
-		delete_key(&m.documents, id)
-		delete_key(&m.previous, id)
-		id = previous
+		id_map_remove(&m.entries, id)
+		id = entry.previous
 	}
-	delete_key(&m.heads, doc)
-	if len(m.documents) * 4 < cap(m.documents) {
-		shrink(&m.documents)
-		shrink(&m.previous)
-	}
-	if len(m.heads) * 4 < cap(m.heads) {
-		shrink(&m.heads)
-	}
+	id_map_remove(&m.heads, doc)
 }
 
 multi_vector_count :: proc(ctx: rawptr) -> int {
 	m := cast(^Multi_Vector_Source)ctx
-	return len(m.documents)
+	return m.entries.count
 }
 
 multi_vector_destroy :: proc(ctx: rawptr) {
 	m := cast(^Multi_Vector_Source)ctx
 	m.source.destroy(m.source.ctx)
-	delete(m.documents)
-	delete(m.heads)
-	delete(m.previous)
+	id_map_destroy(&m.entries)
+	id_map_destroy(&m.heads)
 	free(m, m.allocator)
 }
 
@@ -95,7 +96,8 @@ Multi_Vector_Filter :: struct {
 
 multi_vector_accept :: proc(ctx: rawptr, id: u32) -> bool {
 	filter := cast(^Multi_Vector_Filter)ctx
-	return filter.query.accept(filter.query.accept_ctx, filter.source.documents[id])
+	entry, _ := id_map_get(&filter.source.entries, id)
+	return filter.query.accept(filter.query.accept_ctx, entry.doc)
 }
 
 multi_vector_narrow :: proc(m: ^Multi_Vector_Source, q: ^Vector_Query, inner: ^Vector_Query, filter: ^Multi_Vector_Filter) {
@@ -106,7 +108,7 @@ multi_vector_narrow :: proc(m: ^Multi_Vector_Source, q: ^Vector_Query, inner: ^V
 		return
 	}
 	inner.accept, inner.accept_ctx, inner.accepted = multi_vector_accept, filter, -1
-	if !q.restricted || len(q.ids) * MULTI_VECTOR_IDS_SHARE > len(m.heads) {
+	if !q.restricted || len(q.ids) * MULTI_VECTOR_IDS_SHARE > m.heads.count {
 		return
 	}
 	ids, err := make([dynamic]u32, 0, len(q.ids), context.temp_allocator)
@@ -114,10 +116,13 @@ multi_vector_narrow :: proc(m: ^Multi_Vector_Source, q: ^Vector_Query, inner: ^V
 		return
 	}
 	for doc in q.ids {
-		for id := m.heads[doc]; id != 0; id = m.previous[id] {
+		head, _ := id_map_get(&m.heads, doc)
+		for id := head; id != 0; {
 			if _, e := append(&ids, id); e != nil {
 				return
 			}
+			entry, _ := id_map_get(&m.entries, id)
+			id = entry.previous
 		}
 	}
 	slice.sort(ids[:])
@@ -128,7 +133,8 @@ multi_vector_document_hits :: proc(m: ^Multi_Vector_Source, hits: []Vector_Hit, 
 	start := len(out)
 	seen := make(map[u32]bool, context.temp_allocator)
 	for hit in hits {
-		id := m.documents[hit.doc]
+		entry, _ := id_map_get(&m.entries, hit.doc)
+		id := entry.doc
 		if id != 0 && id not_in seen {
 			seen[id] = true
 			if _, err := append(out, Vector_Hit{id, hit.distance}); err != nil {
@@ -143,7 +149,7 @@ multi_vector_document_hits :: proc(m: ^Multi_Vector_Source, hits: []Vector_Hit, 
 
 multi_vector_nearest :: proc(ctx: rawptr, q: ^Vector_Query, out: ^[dynamic]Vector_Hit) -> Error {
 	m := cast(^Multi_Vector_Source)ctx
-	want := min(q.k, len(m.heads))
+	want := min(q.k, m.heads.count)
 	if q.accept != nil && q.accepted >= 0 {
 		want = min(want, q.accepted)
 	}
@@ -156,7 +162,7 @@ multi_vector_nearest :: proc(ctx: rawptr, q: ^Vector_Query, out: ^[dynamic]Vecto
 	start := len(out)
 	hits := make([dynamic]Vector_Hit, context.temp_allocator)
 	for count := want; ; count *= 2 {
-		query.k = min(count, len(m.documents))
+		query.k = min(count, m.entries.count)
 		clear(&hits)
 		if err := m.source.nearest(m.source.ctx, &query, &hits); err != .None {
 			return err
@@ -165,7 +171,7 @@ multi_vector_nearest :: proc(ctx: rawptr, q: ^Vector_Query, out: ^[dynamic]Vecto
 		if err := multi_vector_document_hits(m, hits[:], out, want); err != .None {
 			return err
 		}
-		if len(out) - start >= want || len(hits) < query.k || query.k == len(m.documents) {
+		if len(out) - start >= want || len(hits) < query.k || query.k == m.entries.count {
 			break
 		}
 	}

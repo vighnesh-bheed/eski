@@ -122,7 +122,8 @@ Hnsw_Source :: struct {
 	scratch:    hnsw.Scratch,
 	slot_doc:   [dynamic]u32,
 	slot_arena: [dynamic]u32,
-	doc_slot:   map[u32]u32,
+	docs:       Id_Map(u32),
+	stranded:   int,
 	query:      []u8,
 	ef_runtime: int,
 	epsilon:    f64,
@@ -232,7 +233,7 @@ hnsw_source_make :: proc(field: ^Field, allocator: runtime.Allocator) -> (Vector
 	hnsw.scratch_init(&h.scratch, allocator)
 	h.slot_doc = make([dynamic]u32, allocator)
 	h.slot_arena = make([dynamic]u32, allocator)
-	h.doc_slot = make(map[u32]u32, 16, allocator)
+	id_map_init(&h.docs, allocator)
 	q, qe := vmath.query_alloc(&h.arena, allocator)
 	if qe != nil {
 		hnsw_source_destroy(h)
@@ -262,7 +263,7 @@ hnsw_source_destroy :: proc(h: ^Hnsw_Source) {
 	vmath.arena_destroy(&h.arena)
 	delete(h.slot_doc)
 	delete(h.slot_arena)
-	delete(h.doc_slot)
+	id_map_destroy(&h.docs)
 	if h.query != nil {
 		runtime.mem_free(raw_data(h.query), a)
 	}
@@ -271,8 +272,12 @@ hnsw_source_destroy :: proc(h: ^Hnsw_Source) {
 
 hnsw_source_add :: proc(ctx: rawptr, id: u32, blob: []u8) -> Error {
 	h := (^Hnsw_Source)(ctx)
-	if _, had := h.doc_slot[id]; had {
-		hnsw_source_remove(ctx, id)
+	if id == 0 {
+		return .Vector_Source
+	}
+	hnsw_source_remove(ctx, id)
+	if !id_map_reserve(&h.docs) {
+		return .Out_Of_Memory
 	}
 	aslot, ae := vmath.arena_insert_blob(&h.arena, blob)
 	if ae != nil {
@@ -284,8 +289,15 @@ hnsw_source_add :: proc(ctx: rawptr, id: u32, blob: []u8) -> Error {
 		return .Out_Of_Memory
 	}
 	for int(slot) >= len(h.slot_doc) {
-		append(&h.slot_doc, 0)
-		append(&h.slot_arena, vmath.NIL_SLOT)
+		_, de := append(&h.slot_doc, 0)
+		_, se := append(&h.slot_arena, vmath.NIL_SLOT)
+		if de != nil || se != nil {
+			resize(&h.slot_doc, min(len(h.slot_doc), len(h.slot_arena)))
+			resize(&h.slot_arena, len(h.slot_doc))
+			hnsw.release(&h.graph, slot)
+			vmath.arena_free(&h.arena, aslot)
+			return .Out_Of_Memory
+		}
 	}
 	h.slot_doc[slot] = id
 	h.slot_arena[slot] = aslot
@@ -293,30 +305,51 @@ hnsw_source_add :: proc(ctx: rawptr, id: u32, blob: []u8) -> Error {
 	inserted := hnsw.insert(&h.graph, &h.scratch, slot, 0, hnsw_query_distance, h, hnsw_query_distances)
 	h.encoded = {}
 	if inserted != .None {
-		hnsw.release(&h.graph, slot)
-		vmath.arena_free(&h.arena, aslot)
 		h.slot_doc[slot] = 0
+		if hnsw.release(&h.graph, slot) == .None {
+			vmath.arena_free(&h.arena, aslot)
+			h.slot_arena[slot] = vmath.NIL_SLOT
+		} else if !hnsw_unlink(h, slot) {
+			h.stranded += 1
+		}
 		return .Out_Of_Memory
 	}
-	h.doc_slot[id] = slot
+	id_map_set(&h.docs, id, slot)
 	return .None
+}
+
+hnsw_unlink :: proc(h: ^Hnsw_Source, slot: u32) -> bool {
+	if hnsw.remove(&h.graph, &h.scratch, slot) != .None && hnsw.is_live(&h.graph, slot) {
+		return false
+	}
+	vmath.arena_free(&h.arena, h.slot_arena[slot])
+	h.slot_arena[slot] = vmath.NIL_SLOT
+	return true
 }
 
 hnsw_source_remove :: proc(ctx: rawptr, id: u32) {
 	h := (^Hnsw_Source)(ctx)
-	slot, had := h.doc_slot[id]
+	for i := 0; h.stranded > 0 && i < len(h.slot_doc); i += 1 {
+		if h.slot_doc[i] == 0 && h.slot_arena[i] != vmath.NIL_SLOT && hnsw.is_live(&h.graph, u32(i)) {
+			if !hnsw_unlink(h, u32(i)) {
+				break
+			}
+			h.stranded -= 1
+		}
+	}
+	slot, had := id_map_get(&h.docs, id)
 	if !had {
 		return
 	}
-	hnsw.remove(&h.graph, &h.scratch, slot)
-	vmath.arena_free(&h.arena, h.slot_arena[slot])
+	id_map_remove(&h.docs, id)
 	h.slot_doc[slot] = 0
-	h.slot_arena[slot] = vmath.NIL_SLOT
-	delete_key(&h.doc_slot, id)
+	if !hnsw_unlink(h, slot) {
+		h.stranded += 1
+	}
 }
 
 hnsw_source_count :: proc(ctx: rawptr) -> int {
-	return len((^Hnsw_Source)(ctx).doc_slot)
+	return (^Hnsw_Source)(ctx).docs.count
 }
 
 hnsw_encode :: proc(h: ^Hnsw_Source, q: ^Vector_Query) -> bool {
@@ -361,7 +394,7 @@ hnsw_exact :: proc(h: ^Hnsw_Source, s: ^hnsw.Scratch, q: ^Vector_Query, want: in
 		}
 		count := 0
 		for id in q.ids[start:min(start + HNSW_QUERY_BATCH, len(q.ids))] {
-			if slot, found := h.doc_slot[id]; found {
+			if slot, found := id_map_get(&h.docs, id); found {
 				slots[count] = slot
 				count += 1
 			}
@@ -387,7 +420,7 @@ hnsw_exact :: proc(h: ^Hnsw_Source, s: ^hnsw.Scratch, q: ^Vector_Query, want: in
 
 hnsw_restricted :: proc(h: ^Hnsw_Source, s: ^hnsw.Scratch, q: ^Vector_Query, want, ef: int, out: []hnsw.Candidate) -> (int, hnsw.Error) {
 	budget := len(q.ids)
-	if !hnsw_exact_cheaper(budget, ef, len(h.doc_slot)) {
+	if !hnsw_exact_cheaper(budget, ef, h.docs.count) {
 		n, inspected, err := hnsw.search_filtered(&h.graph, s, hnsw_query_distance, h, want, ef, hnsw_accept, h, budget, out, hnsw_query_distances)
 		if err != .None || n >= want && inspected < budget {
 			return n, err
@@ -398,7 +431,7 @@ hnsw_restricted :: proc(h: ^Hnsw_Source, s: ^hnsw.Scratch, q: ^Vector_Query, wan
 
 hnsw_source_nearest :: proc(ctx: rawptr, q: ^Vector_Query, out: ^[dynamic]Vector_Hit) -> Error {
 	h := (^Hnsw_Source)(ctx)
-	if q.k <= 0 || len(h.doc_slot) == 0 {
+	if q.k <= 0 || h.docs.count == 0 {
 		return .None
 	}
 	defer h.user = nil
@@ -410,7 +443,7 @@ hnsw_source_nearest :: proc(ctx: rawptr, q: ^Vector_Query, out: ^[dynamic]Vector
 	if q.accept != nil && q.accepted >= 0 {
 		want = min(want, q.accepted)
 	}
-	want = min(want, len(h.doc_slot))
+	want = min(want, h.docs.count)
 	if want <= 0 {
 		return .None
 	}
@@ -422,7 +455,7 @@ hnsw_source_nearest :: proc(ctx: rawptr, q: ^Vector_Query, out: ^[dynamic]Vector
 	ef := max(q.ef_runtime if q.ef_runtime > 0 else h.ef_runtime, want)
 	n: int
 	err: hnsw.Error
-	if q.accept == nil {
+	if q.accept == nil && h.stranded == 0 {
 		n, err = hnsw.search(&h.graph, scratch, hnsw_query_distance, h, want, ef, candidates, hnsw_query_distances)
 	} else if q.policy == .Adhoc_Bf {
 		n, err = hnsw.brute_force(&h.graph, scratch, hnsw_query_distance, h, want, candidates, hnsw_accept, h, hnsw_query_distances)
@@ -442,7 +475,7 @@ hnsw_source_nearest :: proc(ctx: rawptr, q: ^Vector_Query, out: ^[dynamic]Vector
 
 hnsw_source_within :: proc(ctx: rawptr, q: ^Vector_Query, out: ^[dynamic]Vector_Hit) -> Error {
 	h := (^Hnsw_Source)(ctx)
-	if len(h.doc_slot) == 0 {
+	if h.docs.count == 0 {
 		return .None
 	}
 	defer h.user = nil
