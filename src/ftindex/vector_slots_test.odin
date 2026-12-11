@@ -67,7 +67,7 @@ graph_consistent :: proc(t: ^testing.T, h: ^Hnsw_Source) -> bool {
 		}
 		live += 1
 		a := h.slot_arena[slot]
-		if !testing.expectf(t, a != vmath.NIL_SLOT && vmath.arena_is_live(&h.arena, a), "graph slot %d is live without a vector", slot) {
+		if !testing.expectf(t, a != vmath.NIL_SLOT && segments_live(&h.vectors, a), "graph slot %d is live without a vector", slot) {
 			return false
 		}
 		if doc != 0 {
@@ -77,7 +77,7 @@ graph_consistent :: proc(t: ^testing.T, h: ^Hnsw_Source) -> bool {
 			}
 		}
 	}
-	return testing.expectf(t, live == h.docs.count + h.stranded && int(h.arena.live) == live, "graph %d, documents %d, stranded %d, arena %d", live, h.docs.count, h.stranded, h.arena.live) && map_consistent(t, &h.docs)
+	return testing.expectf(t, live == h.docs.count + h.stranded && h.vectors.live == live, "graph %d, documents %d, stranded %d, arena %d", live, h.docs.count, h.stranded, h.vectors.live) && map_consistent(t, &h.docs)
 }
 
 @(test)

@@ -14,21 +14,12 @@ POLICY_K :: 10
 policy_kernel: vmath.Distance_Proc
 
 @(thread_local, private = "file")
-policy_batch: vmath.Batch_Proc
-
-@(thread_local, private = "file")
 policy_distances: int
 
 @(private = "file")
 policy_counted :: proc "contextless" (a: [^]u8, aux_a: f32, b: [^]u8, aux_b: f32, dim: int) -> f32 {
 	policy_distances += 1
 	return policy_kernel(a, aux_a, b, aux_b, dim)
-}
-
-@(private = "file")
-policy_counted_batch :: proc "contextless" (a: ^vmath.Arena, q: ^vmath.Query, slots: []u32, out: []f32) {
-	policy_distances += min(len(slots), len(out))
-	policy_batch(a, q, slots, out)
 }
 
 @(private = "file")
@@ -100,8 +91,8 @@ policy_source :: proc(t: ^testing.T, d: ^Policy_Data, multi: bool) -> (src: Vect
 		testing.expect_value(t, src.add(src.ctx, u32(i + 1), ([^]u8)(&v)[:size_of(v)]), Error.None)
 	}
 	h = (^Hnsw_Source)((^Multi_Vector_Source)(src.ctx).source.ctx) if multi else (^Hnsw_Source)(src.ctx)
-	policy_kernel, policy_batch = h.arena.distance, h.arena.batch
-	h.arena.distance, h.arena.batch = policy_counted, policy_counted_batch
+	policy_kernel = h.vectors.base.distance
+	h.vectors.base.distance = policy_counted
 	return
 }
 
@@ -133,12 +124,12 @@ policy_nearest :: proc(t: ^testing.T, src: Vector_Source, v: ^[POLICY_DIM]f32, f
 
 @(private = "file")
 policy_exact :: proc(h: ^Hnsw_Source, v: ^[POLICY_DIM]f32, f: ^Policy_Filter) -> []u32 {
-	encoded, _ := vmath.query_encode_blob(&h.arena, ([^]u8)(v)[:size_of(v^)], h.query)
+	encoded, _ := vmath.query_encode_blob(&h.vectors.base, ([^]u8)(v)[:size_of(v^)], h.query)
 	found := make([dynamic]hnsw.Candidate, context.temp_allocator)
 	for doc, slot in h.slot_doc {
 		if doc != 0 && (f.all || slice.contains(f.docs, doc)) {
-			a := h.slot_arena[slot]
-			append(&found, hnsw.Candidate{policy_kernel(encoded.data, encoded.aux, raw_data(vmath.arena_bytes(&h.arena, a)), vmath.arena_aux(&h.arena, a), POLICY_DIM), u32(slot)})
+			b := segments_query(&h.vectors, h.slot_arena[slot])
+			append(&found, hnsw.Candidate{policy_kernel(encoded.data, encoded.aux, b.data, b.aux, POLICY_DIM), u32(slot)})
 		}
 	}
 	slice.sort_by(found[:], hnsw.candidate_less)
