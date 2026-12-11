@@ -56,7 +56,7 @@ native_fixed :: proc(frame: string, status: i32 = OK, wrote: i32 = 0) -> Result 
 	return Result{data = raw_data(transmute([]u8)frame), len = c.size_t(len(frame)), status = status, write_effect = wrote}
 }
 
-native_command :: proc "c" (opaque: rawptr, resp: i32, argc: c.size_t, args: [^]Arg, stats: ^Stats) -> Result {
+native_command :: proc "c" (opaque: rawptr, resp: i32, argc: c.size_t, args: [^]Arg, stats: ^Stats, converting: c.size_t) -> Result {
 	context = runtime.default_context()
 	state := cast(^Native_Test_State)opaque
 	native_state_close(state)
@@ -637,7 +637,7 @@ ffi_debugger_disconnect_preserves_sync_and_stops_forked :: proc(t: ^testing.T) {
 	}
 }
 
-native_debug_command :: proc "c" (opaque: rawptr, resp: i32, argc: c.size_t, args: [^]Arg, stats: ^Stats) -> Result {
+native_debug_command :: proc "c" (opaque: rawptr, resp: i32, argc: c.size_t, args: [^]Arg, stats: ^Stats, converting: c.size_t) -> Result {
 	context = runtime.default_context()
 	state := cast(^Native_Debug_State)opaque
 	state.command_calls += 1
@@ -1183,7 +1183,7 @@ ffi_forgotten_cached_function_is_reclaimed_by_the_collector :: proc(t: ^testing.
 	native_finish(t, &result, OK, ":4\r\n")
 }
 
-native_reentrant :: proc "c" (opaque: rawptr, resp: i32, argc: c.size_t, args: [^]Arg, stats: ^Stats) -> Result {
+native_reentrant :: proc "c" (opaque: rawptr, resp: i32, argc: c.size_t, args: [^]Arg, stats: ^Stats, converting: c.size_t) -> Result {
 	context = runtime.default_context()
 	state := cast(^Native_Test_State)opaque
 	state.calls += 1
@@ -1243,4 +1243,70 @@ ffi_cached_eval_allocation_failures_stay_protected :: proc(t: ^testing.T) {
 	testing.expect_value(t, eval_stats().current_bytes, c.size_t(0))
 	fresh := native_eval("return 17")
 	native_finish(t, &fresh, OK, ":17\r\n")
+}
+
+NATIVE_ROWS :: 3000
+
+Native_Converting_State :: struct {
+	held: [dynamic][^]u8,
+	calls: int,
+	deepest: c.size_t,
+	valid: bool,
+}
+
+native_converting_release :: proc(state: ^Native_Converting_State, converting: c.size_t) {
+	state.valid = state.valid && converting <= c.size_t(len(state.held))
+	state.deepest = max(state.deepest, converting)
+	for c.size_t(len(state.held)) > converting {
+		runtime.heap_free(pop(&state.held))
+	}
+}
+
+native_converting_command :: proc "c" (opaque: rawptr, resp: i32, argc: c.size_t, args: [^]Arg, stats: ^Stats, converting: c.size_t) -> Result {
+	context = runtime.default_context()
+	state := cast(^Native_Converting_State)opaque
+	native_converting_release(state, converting)
+	state.calls += 1
+	size := 7+NATIVE_ROWS*14
+	data := cast([^]u8)runtime.heap_alloc(size, false)
+	if data == nil {
+		return native_fixed("-ERR native callback allocation failed\r\n", MEMORY)
+	}
+	copy(data[:7], "*3000\r\n")
+	for row in 0..<NATIVE_ROWS {
+		item := data[7+row*14:][:14]
+		copy(item, "$8\r\n00000000\r\n")
+		call, index := state.calls, row
+		for digit in 0..<4 {
+			item[7-digit] = u8('0'+call%10)
+			item[11-digit] = u8('0'+index%10)
+			call /= 10
+			index /= 10
+		}
+	}
+	append(&state.held, data)
+	return Result{data = data, len = c.size_t(size)}
+}
+
+native_converting_acl :: proc "c" (opaque: rawptr, argc: c.size_t, args: [^]Arg, converting: c.size_t) -> Result {
+	context = runtime.default_context()
+	native_converting_release(cast(^Native_Converting_State)opaque, converting)
+	return native_fixed(":1\r\n")
+}
+
+@(test)
+ffi_finalizer_calls_during_reply_conversion_report_the_replies_still_converting :: proc(t: ^testing.T) {
+	state := Native_Converting_State{valid = true}
+	defer delete(state.held)
+	callbacks := Callbacks{command = native_converting_command, acl_check = native_converting_acl, opaque = &state}
+	options := native_options()
+	options.enable_deprecated_api = 1
+	options.memory_limit = 64*1024*1024
+	options.output_limit = 1024*1024
+	source := "local n=0 collectgarbage('collect') for i=1,32 do local p=newproxy(true) getmetatable(p).__gc=function() local r=redis.call('ROWS') n=n+#r if redis.acl_check_cmd('ROWS') then n=n+1 end end end local outer=redis.call('ROWS') return {#outer,outer[1],outer[#outer],n>0}"
+	result := native_eval(source, options = &options, callbacks = &callbacks)
+	native_finish(t, &result, OK, "*4\r\n:3000\r\n$8\r\n00010000\r\n$8\r\n00012999\r\n:1\r\n")
+	testing.expect(t, state.valid && state.deepest >= 1 && state.calls > 1)
+	native_converting_release(&state, 0)
+	testing.expect_value(t, len(state.held), 0)
 }

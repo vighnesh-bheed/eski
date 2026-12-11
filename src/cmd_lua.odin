@@ -47,6 +47,12 @@ lua_active: ^Lua_Invocation
 lua_vm_peak: int
 lua_deny_scripts_disabled: bool
 
+@(private = "file")
+lua_held: [dynamic][]u8
+
+@(private = "file")
+lua_held_bytes: int
+
 lua_options :: proc() -> lr.Options {
 	return lr.Options{
 		memory_limit = c.size_t(lua_max_memory),
@@ -187,7 +193,7 @@ lua_memory_used :: proc "contextless" () -> int {
 lua_host_memory_used :: #force_inline proc "contextless" () -> int {
 	total := lua_cache_bytes + lua_retired_bytes + lua_scope_bytes + lua_library_host_memory()
 	if run := lua_active; run != nil {
-		total += size_of(Lua_Invocation) + run.host_bytes + run.temporary_bytes + run.capture.wcap + lua_busy_memory(&run.busy) + cap(run.debug.input) + cap(run.debug.frame) + len(run.debug.parser.args)*size_of([]u8)
+		total += size_of(Lua_Invocation) + run.host_bytes + lua_held_bytes + cap(lua_held)*size_of([]u8) + run.temporary_bytes + run.capture.wcap + lua_busy_memory(&run.busy) + cap(run.debug.input) + cap(run.debug.frame) + len(run.debug.parser.args)*size_of([]u8)
 	}
 	return total
 }
@@ -475,15 +481,37 @@ lua_inner :: proc(run: ^Lua_Invocation, argv: [][]u8) {
 	}
 }
 
-lua_command_callback :: proc "c" (opaque: rawptr, resp: i32, count: c.size_t, arguments: [^]lr.Arg, stats: ^lr.Stats) -> lr.Result {
+@(private = "file")
+lua_reply_release :: proc(run: ^Lua_Invocation, converting: c.size_t) -> bool {
+	live := int(min(converting, c.size_t(max(int))))
+	if live > len(lua_held) {
+		if _, err := append(&lua_held, run.retained); err != nil {
+			return false
+		}
+		lua_held_bytes += len(run.retained)
+	} else {
+		mem_free(raw_data(run.retained))
+	}
+	run.retained, run.host_bytes = nil, 0
+	for len(lua_held) > live {
+		reply := pop(&lua_held)
+		lua_held_bytes -= len(reply)
+		mem_free(raw_data(reply))
+	}
+	return true
+}
+
+lua_command_callback :: proc "c" (opaque: rawptr, resp: i32, count: c.size_t, arguments: [^]lr.Arg, stats: ^lr.Stats, converting: c.size_t) -> lr.Result {
 	context = runtime.default_context()
 	run := cast(^Lua_Invocation)opaque
 	saved_stat := stat_cur
 	stat_cur = nil
 	defer stat_cur = saved_stat
 	lua_note_runtime(run, stats)
-	mem_free(raw_data(run.retained))
-	run.retained, run.host_bytes = nil, 0
+	if !lua_reply_release(run, converting) {
+		run.capture_failed = true
+		return lua_fixed("-ERR Script bridge memory limit exceeded\r\n", lr.LIMIT, run.wrote)
+	}
 	if run.killed || run.capture_failed {
 		return lua_fixed("-ERR Script aborted\r\n", lr.KILLED, run.wrote)
 	}
@@ -529,11 +557,12 @@ lua_command_callback :: proc "c" (opaque: rawptr, resp: i32, count: c.size_t, ar
 	return result
 }
 
-lua_acl_callback :: proc "c" (opaque: rawptr, count: c.size_t, arguments: [^]lr.Arg) -> lr.Result {
+lua_acl_callback :: proc "c" (opaque: rawptr, count: c.size_t, arguments: [^]lr.Arg, converting: c.size_t) -> lr.Result {
 	context = runtime.default_context()
 	run := cast(^Lua_Invocation)opaque
-	mem_free(raw_data(run.retained))
-	run.retained, run.host_bytes = nil, 0
+	if !lua_reply_release(run, converting) {
+		return lua_fixed("-ERR Script bridge memory limit exceeded\r\n", lr.LIMIT, run.wrote)
+	}
 	if count == 0 || count > LUA_MAX_CALL_ARGS {
 		return lua_fixed("-ERR Invalid command passed to redis.acl_check_cmd()\r\n")
 	}
@@ -722,7 +751,9 @@ lua_invoke :: proc(client: ^Conn, argv: [][]u8, numkeys: int, text: []u8, readon
 		lua_active = nil
 		stat_cur, db_cur, store_no_touch, ps_exec, deny_blocking = saved_stat, saved_db, saved_touch, saved_ps, saved_deny
 		pst.dirty_explicit = true
-		mem_free(raw_data(run.retained))
+		lua_reply_release(&run, 0)
+		delete(lua_held)
+		lua_held = nil
 		lua_busy_destroy(&run.busy)
 		lua_debug_destroy(&run.debug)
 	}
