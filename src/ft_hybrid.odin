@@ -91,6 +91,9 @@ cmd_ft_hybrid :: proc(c: ^Conn, argv: [][]u8) {
 	if !labels_on && !req.pipeline.cursor.enabled && !fi.scorer_needs(exec.scorer_kind, .Normalised) {
 		exec.limit = req.fusion.window
 	}
+	when ODIN_TEST {
+		search_route_note(c, &view, exec.scorer_kind, parsed, req.vector.filter, req.vector.field)
+	}
 	text_docs, _, warn, good := search_collect(c, &view, parsed, exec, nil)
 	if !good {
 		return

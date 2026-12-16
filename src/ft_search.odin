@@ -247,6 +247,9 @@ search_run :: proc(c: ^Conn, index: ^Search_Index, reader: ow.Scope, query: stri
 	picking := knn == nil && !(sort.kind == .Score && fi.scorer_needs(options.scorer_kind, .Normalised))
 	scored := options
 	search_plain_options(&options, &view, index, parsed, request, &sort, knn != nil, window)
+	when ODIN_TEST {
+		search_route_note(c, &view, options.scorer_kind, parsed)
+	}
 	rows, total, truncated, good := search_collect(c, &view, parsed, options, knn, sort.kind == .Id && knn == nil, &pick if picking else nil)
 	if good && view.state.refused {
 		view.state.refused = false
