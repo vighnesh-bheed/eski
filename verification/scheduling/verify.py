@@ -129,7 +129,7 @@ def actual(output, args, identities):
     control['expected_race_detected'] = True
     checks = {'instrumentation_control': control}
     expected_lines = {
-        'POOL': 10, 'COORDINATOR': 7, 'SNAPSHOT': 4,
+        'POOL': 10, 'COORDINATOR': 7, 'SNAPSHOT': 6,
     }
     for label in ('harness', 'harness-tsan'):
         result, text = invoke([output / label], output, label + '.log', environment, timeout=15)

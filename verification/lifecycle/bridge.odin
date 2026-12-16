@@ -119,6 +119,10 @@ lifecycle_pool_check :: proc() {
 
 lifecycle_fork_check :: proc() {
 	assert(pthread_atfork(lifecycle_prepare, lifecycle_parent, lifecycle_child) == 0)
+	change_log_dir = string(runtime_getenv("ESKI_LIFECYCLE_CHANGE_LOG"))
+	assert(change_log_dir != "")
+	change_log_startup()
+	assert(lifecycle_change_log_held())
 	parent_tid := i32(linux.gettid())
 	assert(linux.rt_sigprocmask(.SIG_SETMASK, nil, &lifecycle_original_mask) == .NONE)
 	for mask_class in 0 ..< 4 {
@@ -147,19 +151,21 @@ lifecycle_fork_check :: proc() {
 			assert(diagnostic_timer == -1 && diagnostic_report_guard == 0 && diagnostic_assert_tid == 0)
 			assert(diagnostic_working == 0 && diagnostic_deadline == 0)
 			assert(lifecycle_lazy_reset() && lifecycle_bio_reset())
+			assert(lifecycle_change_log_reset())
 			linux.exit_group(0)
 		}
 		assert(lifecycle_hooks == [3]i32{1, 1, 0})
 		assert(lifecycle_alarm_blocked)
 		assert(diagnostic_main_tid == parent_tid && diagnostic_timer == 123)
 		assert(lazy_efd == parent_lazy_fd)
+		assert(lifecycle_change_log_held())
 		status: u32
 		waited, wait_problem := linux.wait4(pid, &status, {}, nil)
 		assert(wait_problem == .NONE && waited == pid && status == 0)
 	}
 	assert(linux.rt_sigprocmask(.SIG_SETMASK, &lifecycle_original_mask, nil) == .NONE)
 	diagnostic_timer = -1
-	fmt.println("FORK|libc_atfork|four_exact_masks|child_tid_and_state_reset|parent_state_retained")
+	fmt.println("FORK|libc_atfork|four_exact_masks|child_tid_and_state_reset|change_log_detached|parent_state_retained")
 }
 
 lifecycle_original_mask: linux.Sig_Set
