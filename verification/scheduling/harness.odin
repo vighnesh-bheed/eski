@@ -139,7 +139,7 @@ harness_coordinator :: proc() {
 	srv.now_ms = 1000
 	assert(ks.init(&keyspace_pool, 2, 1 << 20))
 	keyspace_initialized = true
-	st := Cmd_Hot{limit_ticks = max(u64)}
+	st := Cmd_Hot{limit_ticks = STAT_SMALL * mono_ticks_per_us}
 	command := Command{name = "incr", handler = harness_retry_handler, arity = 2}
 	args: [3][2][]u8
 	ids := [3][1]u8{{'0'}, {'1'}, {'2'}}
@@ -212,6 +212,9 @@ harness_snapshot :: proc() {
 	keyspace_pool = ks.Pool{initialized = true, configured = 2, paused = true, memory_limit = 1 << 20, fd = -1}
 	a := ks.record_new(&keyspace_pool, 0, harness_bytes("a"), 0, true, harness_bytes("old-a"), 71)
 	b := ks.record_new(&keyspace_pool, 0, harness_bytes("b"), 1, true, harness_bytes("old-b"), 72)
+	gone := ks.record_new(&keyspace_pool, 0, harness_bytes("c"), 1, false, nil, 73)
+	assert(a != nil && b != nil && gone != nil)
+	b.changed = true
 	records := []^ks.Record{a, b, a}
 	argv := [][]u8{harness_bytes("MSET"), harness_bytes("a"), harness_bytes("x"), harness_bytes("b"), harness_bytes("y"), harness_bytes("a"), harness_bytes("z")}
 	values: [3]^ks.Value
@@ -227,14 +230,27 @@ harness_snapshot :: proc() {
 	ks.release_external(&keyspace_pool, reservation)
 	assert(task.failed && task.rolled_back && job.abort)
 	assert(string(ks.value_data(a.value)) == "old-a" && string(ks.value_data(b.value)) == "old-b")
-	assert(a.clock == 71 && b.clock == 72 && !a.changed && !b.changed)
+	assert(a.clock == 71 && b.clock == 72 && !a.changed && b.changed)
 	assert(task.dirty == 0 && len(task.events) == 0 && len(task.poststates) == 0)
 	for value in task.values { ks.value_release(value) }
 	for value in task.results { ks.value_release(value) }
-	assert(ks.record_free(&keyspace_pool, a) && ks.record_free(&keyspace_pool, b))
+	gone.changed = true
+	removal_argv := [][]u8{harness_bytes("DEL"), harness_bytes("a"), harness_bytes("c")}
+	removal_records := []^ks.Record{a, gone}
+	removal_values: [2]^ks.Value
+	removal_results: [2]^ks.Value
+	removal_events: [32]Keyspace_Event
+	removal_poststates: [8]Keyspace_Poststate
+	removal := Keyspace_Task{op = .Del, argv = removal_argv, records = removal_records, values = removal_values[:], results = removal_results[:], capture_poststate = true, event_storage = removal_events[:], poststate_storage = removal_poststates[:], now = 1000, limit = 1 << 20}
+	removal_job := ks.Job{data = &removal}
+	keyspace_capture_execute(&removal_job)
+	assert(!removal.failed && !removal.rolled_back && !removal_job.abort && removal.integer == 1 && removal.dirty == 1)
+	assert(!a.exists && a.changed && !gone.exists && gone.changed && a.clock == 71)
+	assert(len(removal.poststates) == 1 && string(removal.poststates[0].key) == "a" && !removal.poststates[0].exists && removal.poststates[0].payload == nil)
+	assert(ks.record_free(&keyspace_pool, a) && ks.record_free(&keyspace_pool, b) && ks.record_free(&keyspace_pool, gone))
 	assert(ks.memory_used(&keyspace_pool) == 0)
 	keyspace_pool = {}
-	fmt.println("SNAPSHOT|actual_mutation_rollback|duplicate_aliases|unpublished_effects_discarded|balanced")
+	fmt.println("SNAPSHOT|actual_mutation_rollback|duplicate_aliases|unpublished_effects_discarded|prior_change_restored|unchanged_record_keeps_change_without_poststate|balanced")
 }
 
 main :: proc() {

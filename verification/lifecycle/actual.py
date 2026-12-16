@@ -39,7 +39,8 @@ def build_probe(output):
         path.unlink()
     shutil.copyfile(PACKAGE / 'bridge.odin', overlay / 'src/lifecycle_bridge.odin')
     additions = {'src/lazyfree.odin': PACKAGE / 'lazy_adapter.odin.inc',
-                 'src/aof.odin': PACKAGE / 'bio_adapter.odin.inc'}
+                 'src/aof.odin': PACKAGE / 'bio_adapter.odin.inc',
+                 'src/change_log.odin': PACKAGE / 'change_log_adapter.odin.inc'}
     for name, adapter in additions.items():
         original = (ROOT / name).read_bytes()
         (overlay / name).write_bytes(original + adapter.read_bytes())
@@ -89,10 +90,16 @@ def build_probe(output):
 def probe_check(output):
     record = output / 'probe-syslog.txt'
     record.unlink(missing_ok=True)
-    env = dict(os.environ, LD_PRELOAD=str(output / 'record-operations.so'), ESKI_TEST_SYSLOG_RECORD=str(record))
+    journal = output / 'probe-change-log'
+    if journal.exists():
+        shutil.rmtree(journal)
+    journal.mkdir(mode=0o700)
+    journal.chmod(0o700)
+    env = dict(os.environ, LD_PRELOAD=str(output / 'record-operations.so'), ESKI_TEST_SYSLOG_RECORD=str(record),
+               ESKI_LIFECYCLE_CHANGE_LOG=str(journal))
     result = run([output / 'lifecycle_probe'], output, 'actual-probe', timeout=30, env=env)
     required = ['POOL|parked_callbacks_alive|joined_before_free|resume_hooks|accepted_completed',
-                'FORK|libc_atfork|four_exact_masks|child_tid_and_state_reset|parent_state_retained',
+                'FORK|libc_atfork|four_exact_masks|child_tid_and_state_reset|change_log_detached|parent_state_retained',
                 'SHUTDOWN|queued_zero_active_one|blocked_until_release|logger_after_callback', 'LIFECYCLE|PASS']
     if not all(line in result['stdout'].splitlines() for line in required):
         raise AssertionError('actual lifecycle probe did not complete all cases')
