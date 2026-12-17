@@ -61,6 +61,7 @@ FT_Direct_Work :: enum {
 	Quick,
 }
 
+@(thread_local)
 ft_direct_work: [FT_Direct_Work]int
 
 ft_direct_note :: #force_inline proc "contextless" (kind: FT_Direct_Work, n := 1) {

@@ -90,7 +90,7 @@ flat_source_nearest :: proc(ctx: rawptr, q: ^Vector_Query, out: ^[dynamic]Vector
 		return .None
 	}
 	qy: flatindex.Query
-	if e := flatindex.query_for(&qy, &f.index, q.blob, f.allocator); e != .None {
+	if e := flatindex.query_for(&qy, &f.index, q.blob, context.temp_allocator); e != .None {
 		return flat_error(e)
 	}
 	defer flatindex.query_destroy(&qy)
@@ -107,7 +107,7 @@ flat_source_within :: proc(ctx: rawptr, q: ^Vector_Query, out: ^[dynamic]Vector_
 		return .None
 	}
 	qy: flatindex.Query
-	if e := flatindex.query_for(&qy, &f.index, q.blob, f.allocator); e != .None {
+	if e := flatindex.query_for(&qy, &f.index, q.blob, context.temp_allocator); e != .None {
 		return flat_error(e)
 	}
 	defer flatindex.query_destroy(&qy)

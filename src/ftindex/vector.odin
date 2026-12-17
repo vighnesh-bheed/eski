@@ -124,11 +124,9 @@ Hnsw_Source :: struct {
 	slot_arena: [dynamic]u32,
 	docs:       Id_Map(u32),
 	stranded:   int,
-	query:      []u8,
 	ef_runtime: int,
 	epsilon:    f64,
 	encoded:    vmath.Query,
-	user:       ^Vector_Query,
 	allocator:  runtime.Allocator,
 }
 
@@ -137,7 +135,7 @@ hnsw_distance :: proc(ctx: rawptr, a, b: u32) -> f32 {
 	return segments_distance(&h.vectors, h.slot_arena[a], h.slot_arena[b])
 }
 
-hnsw_query_distance :: proc(ctx: rawptr, slot: u32) -> f32 {
+hnsw_insert_distance :: proc(ctx: rawptr, slot: u32) -> f32 {
 	h := (^Hnsw_Source)(ctx)
 	return segments_query_distance(&h.vectors, h.encoded, h.slot_arena[slot])
 }
@@ -146,8 +144,13 @@ HNSW_QUERY_BATCH :: 64
 
 HNSW_QUERY_SCRATCH_KEEP :: 8 << 20
 
-hnsw_query_distances :: proc(ctx: rawptr, slots: []u32, out: []f32) {
+hnsw_insert_distances :: proc(ctx: rawptr, slots: []u32, out: []f32) {
 	h := (^Hnsw_Source)(ctx)
+	hnsw_slot_distances(h, &h.encoded, slots, out)
+}
+
+@(private = "file")
+hnsw_slot_distances :: proc(h: ^Hnsw_Source, q: ^vmath.Query, slots: []u32, out: []f32) {
 	n := min(len(slots), len(out))
 	mapped: [HNSW_QUERY_BATCH]u32 = ---
 	for start := 0; start < n; start += HNSW_QUERY_BATCH {
@@ -155,8 +158,56 @@ hnsw_query_distances :: proc(ctx: rawptr, slots: []u32, out: []f32) {
 		for i in 0 ..< count {
 			mapped[i] = h.slot_arena[slots[start + i]]
 		}
-		segments_query_distances(&h.vectors, &h.encoded, mapped[:count], out[start:start + count])
+		segments_query_distances(&h.vectors, q, mapped[:count], out[start:start + count])
 	}
+}
+
+Hnsw_Probe :: struct {
+	source:  ^Hnsw_Source,
+	user:    ^Vector_Query,
+	encoded: vmath.Query,
+	held:    Hnsw_Query_Scratch,
+}
+
+hnsw_probe_open :: proc(p: ^Hnsw_Probe, h: ^Hnsw_Source, q: ^Vector_Query) -> Error {
+	p.source, p.user = h, q
+	hnsw_query_scratch_take(&p.held)
+	buffer := hnsw_query_scratch_bytes(&p.held, max(vmath.query_bytes(&h.vectors.base), 1))
+	if buffer == nil {
+		return .Out_Of_Memory
+	}
+	encoded, ok := vmath.query_encode_blob(&h.vectors.base, q.blob, buffer)
+	if !ok {
+		return .Vector_Source
+	}
+	p.encoded = encoded
+	return .None
+}
+
+hnsw_probe_close :: proc(p: ^Hnsw_Probe) {
+	if p.held.scratch != nil {
+		hnsw_query_scratch_give(&p.held)
+	}
+}
+
+hnsw_probe_distance :: proc(ctx: rawptr, slot: u32) -> f32 {
+	p := (^Hnsw_Probe)(ctx)
+	return segments_query_distance(&p.source.vectors, p.encoded, p.source.slot_arena[slot])
+}
+
+hnsw_probe_distances :: proc(ctx: rawptr, slots: []u32, out: []f32) {
+	p := (^Hnsw_Probe)(ctx)
+	hnsw_slot_distances(p.source, &p.encoded, slots, out)
+}
+
+hnsw_probe_accept :: proc(ctx: rawptr, slot: u32) -> bool {
+	p := (^Hnsw_Probe)(ctx)
+	h := p.source
+	if int(slot) >= len(h.slot_doc) || h.slot_doc[slot] == 0 {
+		return false
+	}
+	q := p.user
+	return q.accept == nil || q.accept(q.accept_ctx, h.slot_doc[slot])
 }
 
 @(thread_local)
@@ -167,6 +218,9 @@ hnsw_query_scratch_ready: bool
 
 @(thread_local)
 hnsw_query_scratch_busy: bool
+
+@(thread_local)
+hnsw_query_buffer: []u8
 
 Hnsw_Query_Scratch :: struct {
 	scratch: ^hnsw.Scratch,
@@ -201,13 +255,43 @@ hnsw_query_scratch_give :: proc(q: ^Hnsw_Query_Scratch) {
 	}
 }
 
-hnsw_accept :: proc(ctx: rawptr, slot: u32) -> bool {
-	h := (^Hnsw_Source)(ctx)
-	q := h.user
-	if int(slot) >= len(h.slot_doc) || h.slot_doc[slot] == 0 {
-		return false
+hnsw_query_scratch_bytes :: proc(q: ^Hnsw_Query_Scratch, size: int) -> []u8 {
+	if q.shared {
+		if len(hnsw_query_buffer) >= size {
+			return hnsw_query_buffer[:size]
+		}
+		if grown, err := runtime.mem_alloc_non_zeroed(size, vmath.ARENA_ALIGN, runtime.heap_allocator()); err == nil {
+			if hnsw_query_buffer != nil {
+				delete(hnsw_query_buffer, runtime.heap_allocator())
+			}
+			hnsw_query_buffer = grown
+			return grown
+		}
 	}
-	return q.accept == nil || q.accept(q.accept_ctx, h.slot_doc[slot])
+	bytes, err := runtime.mem_alloc_non_zeroed(size, vmath.ARENA_ALIGN, context.temp_allocator)
+	if err != nil {
+		return nil
+	}
+	return bytes
+}
+
+hnsw_query_scratch_release :: proc() {
+	if hnsw_query_scratch_busy {
+		return
+	}
+	if hnsw_query_scratch_ready {
+		hnsw.scratch_destroy(&hnsw_query_scratch)
+		hnsw_query_scratch_ready = false
+	}
+	if hnsw_query_buffer != nil {
+		delete(hnsw_query_buffer, runtime.heap_allocator())
+		hnsw_query_buffer = nil
+	}
+}
+
+@(init, private = "file")
+hnsw_query_scratch_cleaner :: proc "contextless" () {
+	runtime.add_thread_local_cleaner(hnsw_query_scratch_release)
 }
 
 hnsw_source_make :: proc(field: ^Field, allocator: runtime.Allocator) -> (Vector_Source, Error) {
@@ -234,12 +318,6 @@ hnsw_source_make :: proc(field: ^Field, allocator: runtime.Allocator) -> (Vector
 	h.slot_doc = make([dynamic]u32, allocator)
 	h.slot_arena = make([dynamic]u32, allocator)
 	id_map_init(&h.docs, allocator)
-	q, qe := vmath.query_alloc(&h.vectors.base, allocator)
-	if qe != nil {
-		hnsw_source_destroy(h)
-		return {}, .Out_Of_Memory
-	}
-	h.query = q
 	h.ef_runtime = v.ef_runtime if v.ef_runtime > 0 else HNSW_EF_RUNTIME_DEFAULT
 	h.epsilon = v.epsilon if v.epsilon > 0 else HNSW_EPSILON_DEFAULT
 	return Vector_Source {
@@ -264,9 +342,6 @@ hnsw_source_destroy :: proc(h: ^Hnsw_Source) {
 	delete(h.slot_doc)
 	delete(h.slot_arena)
 	id_map_destroy(&h.docs)
-	if h.query != nil {
-		runtime.mem_free(raw_data(h.query), a)
-	}
 	free(h, a)
 }
 
@@ -302,7 +377,7 @@ hnsw_source_add :: proc(ctx: rawptr, id: u32, blob: []u8) -> Error {
 	h.slot_doc[slot] = id
 	h.slot_arena[slot] = aslot
 	h.encoded = segments_query(&h.vectors, aslot)
-	inserted := hnsw.insert(&h.graph, &h.scratch, slot, 0, hnsw_query_distance, h, hnsw_query_distances)
+	inserted := hnsw.insert(&h.graph, &h.scratch, slot, 0, hnsw_insert_distance, h, hnsw_insert_distances)
 	h.encoded = {}
 	if inserted != .None {
 		h.slot_doc[slot] = 0
@@ -352,21 +427,15 @@ hnsw_source_count :: proc(ctx: rawptr) -> int {
 	return (^Hnsw_Source)(ctx).docs.count
 }
 
-hnsw_encode :: proc(h: ^Hnsw_Source, q: ^Vector_Query) -> bool {
-	encoded, ok := vmath.query_encode_blob(&h.vectors.base, q.blob, h.query)
-	h.encoded = encoded
-	h.user = q
-	return ok
-}
-
-hnsw_emit :: proc(h: ^Hnsw_Source, found: []hnsw.Candidate, out: ^[dynamic]Vector_Hit, radius := -1.0) -> Error {
+hnsw_emit :: proc(p: ^Hnsw_Probe, found: []hnsw.Candidate, out: ^[dynamic]Vector_Hit, radius := -1.0) -> Error {
+	h := p.source
 	start := len(out)
 	for c in found {
 		doc := h.slot_doc[c.id]
 		if doc == 0 {
 			continue
 		}
-		d := segments_query_score(&h.vectors, h.encoded, h.slot_arena[c.id])
+		d := segments_query_score(&h.vectors, p.encoded, h.slot_arena[c.id])
 		if radius >= 0 && !(d <= radius) {
 			continue
 		}
@@ -384,7 +453,8 @@ hnsw_exact_cheaper :: proc "contextless" (listed, ef, vectors: int) -> bool {
 	return f64(listed) * f64(listed) <= HNSW_EXACT_FACTOR * f64(ef) * f64(vectors)
 }
 
-hnsw_exact :: proc(h: ^Hnsw_Source, s: ^hnsw.Scratch, q: ^Vector_Query, want: int, out: []hnsw.Candidate) -> (int, hnsw.Error) {
+hnsw_exact :: proc(p: ^Hnsw_Probe, s: ^hnsw.Scratch, want: int, out: []hnsw.Candidate) -> (int, hnsw.Error) {
+	h, q := p.source, p.user
 	hnsw.max_heap_clear(&s.results)
 	slots: [HNSW_QUERY_BATCH]u32 = ---
 	dists: [HNSW_QUERY_BATCH]f32 = ---
@@ -399,13 +469,13 @@ hnsw_exact :: proc(h: ^Hnsw_Source, s: ^hnsw.Scratch, q: ^Vector_Query, want: in
 				count += 1
 			}
 		}
-		hnsw_query_distances(h, slots[:count], dists[:count])
+		hnsw_probe_distances(p, slots[:count], dists[:count])
 		for i in 0 ..< count {
 			c := hnsw.Candidate{dists[i], slots[i]}
 			if hnsw.max_heap_len(&s.results) >= want && !hnsw.closer(c, hnsw.max_heap_top(&s.results)) {
 				continue
 			}
-			if hnsw_accept(h, c.id) {
+			if hnsw_probe_accept(p, c.id) {
 				hnsw.push_result(s, c, want)
 			}
 		}
@@ -418,15 +488,16 @@ hnsw_exact :: proc(h: ^Hnsw_Source, s: ^hnsw.Scratch, q: ^Vector_Query, want: in
 	return n, .None
 }
 
-hnsw_restricted :: proc(h: ^Hnsw_Source, s: ^hnsw.Scratch, q: ^Vector_Query, want, ef: int, out: []hnsw.Candidate) -> (int, hnsw.Error) {
-	budget := len(q.ids)
+hnsw_restricted :: proc(p: ^Hnsw_Probe, s: ^hnsw.Scratch, want, ef: int, out: []hnsw.Candidate) -> (int, hnsw.Error) {
+	h := p.source
+	budget := len(p.user.ids)
 	if !hnsw_exact_cheaper(budget, ef, h.docs.count) {
-		n, inspected, err := hnsw.search_filtered(&h.graph, s, hnsw_query_distance, h, want, ef, hnsw_accept, h, budget, out, hnsw_query_distances)
+		n, inspected, err := hnsw.search_filtered(&h.graph, s, hnsw_probe_distance, p, want, ef, hnsw_probe_accept, p, budget, out, hnsw_probe_distances)
 		if err != .None || n >= want && inspected < budget {
 			return n, err
 		}
 	}
-	return hnsw_exact(h, s, q, want, out)
+	return hnsw_exact(p, s, want, out)
 }
 
 hnsw_source_nearest :: proc(ctx: rawptr, q: ^Vector_Query, out: ^[dynamic]Vector_Hit) -> Error {
@@ -434,9 +505,10 @@ hnsw_source_nearest :: proc(ctx: rawptr, q: ^Vector_Query, out: ^[dynamic]Vector
 	if q.k <= 0 || h.docs.count == 0 {
 		return .None
 	}
-	defer h.user = nil
-	if !hnsw_encode(h, q) {
-		return .Vector_Source
+	p: Hnsw_Probe
+	defer hnsw_probe_close(&p)
+	if e := hnsw_probe_open(&p, h, q); e != .None {
+		return e
 	}
 	vector_query_plan(q)
 	want := q.k
@@ -448,29 +520,26 @@ hnsw_source_nearest :: proc(ctx: rawptr, q: ^Vector_Query, out: ^[dynamic]Vector
 		return .None
 	}
 	candidates := make([]hnsw.Candidate, want, context.temp_allocator)
-	held: Hnsw_Query_Scratch
-	hnsw_query_scratch_take(&held)
-	defer hnsw_query_scratch_give(&held)
-	scratch := held.scratch
+	scratch := p.held.scratch
 	ef := max(q.ef_runtime if q.ef_runtime > 0 else h.ef_runtime, want)
 	n: int
 	err: hnsw.Error
 	if q.accept == nil && h.stranded == 0 {
-		n, err = hnsw.search(&h.graph, scratch, hnsw_query_distance, h, want, ef, candidates, hnsw_query_distances)
+		n, err = hnsw.search(&h.graph, scratch, hnsw_probe_distance, &p, want, ef, candidates, hnsw_probe_distances)
 	} else if q.policy == .Adhoc_Bf {
-		n, err = hnsw.brute_force(&h.graph, scratch, hnsw_query_distance, h, want, candidates, hnsw_accept, h, hnsw_query_distances)
+		n, err = hnsw.brute_force(&h.graph, scratch, hnsw_probe_distance, &p, want, candidates, hnsw_probe_accept, &p, hnsw_probe_distances)
 	} else if q.policy == .Auto && q.restricted {
-		n, err = hnsw_restricted(h, scratch, q, want, ef, candidates)
+		n, err = hnsw_restricted(&p, scratch, want, ef, candidates)
 	} else {
-		n, _, err = hnsw.search_filtered(&h.graph, scratch, hnsw_query_distance, h, want, ef, hnsw_accept, h, 0, candidates, hnsw_query_distances)
+		n, _, err = hnsw.search_filtered(&h.graph, scratch, hnsw_probe_distance, &p, want, ef, hnsw_probe_accept, &p, 0, candidates, hnsw_probe_distances)
 		if err == .None && n < want {
-			n, err = hnsw.brute_force(&h.graph, scratch, hnsw_query_distance, h, want, candidates, hnsw_accept, h, hnsw_query_distances)
+			n, err = hnsw.brute_force(&h.graph, scratch, hnsw_probe_distance, &p, want, candidates, hnsw_probe_accept, &p, hnsw_probe_distances)
 		}
 	}
 	if err != .None {
 		return .Out_Of_Memory
 	}
-	return hnsw_emit(h, candidates[:n], out)
+	return hnsw_emit(&p, candidates[:n], out)
 }
 
 hnsw_source_within :: proc(ctx: rawptr, q: ^Vector_Query, out: ^[dynamic]Vector_Hit) -> Error {
@@ -478,9 +547,10 @@ hnsw_source_within :: proc(ctx: rawptr, q: ^Vector_Query, out: ^[dynamic]Vector_
 	if h.docs.count == 0 {
 		return .None
 	}
-	defer h.user = nil
-	if !hnsw_encode(h, q) {
-		return .Vector_Source
+	p: Hnsw_Probe
+	defer hnsw_probe_close(&p)
+	if e := hnsw_probe_open(&p, h, q); e != .None {
+		return e
 	}
 	epsilon := q.epsilon if q.epsilon > 0 else h.epsilon
 	radius := f32(q.radius)
@@ -489,14 +559,11 @@ hnsw_source_within :: proc(ctx: rawptr, q: ^Vector_Query, out: ^[dynamic]Vector_
 	}
 	r := hnsw.Range{radius = radius, epsilon = f32(epsilon), inclusive = true}
 	found := make([dynamic]hnsw.Candidate, context.temp_allocator)
-	held: Hnsw_Query_Scratch
-	hnsw_query_scratch_take(&held)
-	defer hnsw_query_scratch_give(&held)
-	accept: hnsw.Accept_Proc = hnsw_accept if q.accept != nil else nil
+	accept: hnsw.Accept_Proc = hnsw_probe_accept if q.accept != nil else nil
 	ef := q.ef_runtime if q.ef_runtime > 0 else h.ef_runtime
-	_, err := hnsw.search_range(&h.graph, held.scratch, hnsw_query_distance, h, r, max(ef, 1), &found, accept, h, hnsw_query_distances)
+	_, err := hnsw.search_range(&h.graph, p.held.scratch, hnsw_probe_distance, &p, r, max(ef, 1), &found, accept, &p, hnsw_probe_distances)
 	if err != .None {
 		return .Out_Of_Memory
 	}
-	return hnsw_emit(h, found[:], out, q.radius)
+	return hnsw_emit(&p, found[:], out, q.radius)
 }

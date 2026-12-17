@@ -1,5 +1,6 @@
 package ftindex
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:strings"
 import ftq "../ftquery"
@@ -182,7 +183,23 @@ Index :: struct {
 	work:         Work,
 	sorted:       ^Sorted,
 	allocator:    runtime.Allocator,
+	serial:       u64,
+	version:      u64,
 }
+
+Write_Hook :: #type proc(ix: ^Index)
+
+write_hook: Write_Hook
+
+write_fence :: #force_inline proc(ix: ^Index) {
+	if write_hook != nil {
+		write_hook(ix)
+	}
+	ix.version += 1
+}
+
+@(private = "file")
+index_serials: u64
 
 Info :: struct {
 	num_docs:               int,
@@ -281,7 +298,7 @@ init :: proc(ix: ^Index, def: Definition, factory: Vector_Factory = nil, factory
 	if !valid_definition(&d) {
 		return .Invalid_Definition
 	}
-	ix^ = Index{allocator = allocator}
+	ix^ = Index{allocator = allocator, serial = intrinsics.atomic_add_explicit(&index_serials, 1, .Relaxed) + 1}
 	roaring.init(&ix.dirty, allocator)
 	roaring.init(&ix.sweep.docs, allocator)
 	ix.dead_terms = make([dynamic]u32, 0, 0, allocator)
@@ -373,6 +390,7 @@ init :: proc(ix: ^Index, def: Definition, factory: Vector_Factory = nil, factory
 }
 
 destroy :: proc(ix: ^Index) {
+	write_fence(ix)
 	a := ix.allocator
 	sorted_destroy(ix)
 	for page in ix.docs.pages {

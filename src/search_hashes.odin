@@ -387,7 +387,12 @@ SEARCH_PARTITION_WITHOUT_PATHS :: (int(offset_of(Search_Partition, json_paths)) 
 
 #assert(size_of(Search_Partition) == (int(offset_of(Search_Partition, json_paths)) + size_of(rawptr) + align_of(Search_Partition) - 1) &~ (align_of(Search_Partition) - 1))
 
-SEARCH_PARTITION_ADDED :: size_of(vt.Charge) + size_of(rawptr) + (size_of(fi.Sweep) - SEARCH_SWEEP_WITHOUT_ROWS) + (size_of(Search_Partition) - SEARCH_PARTITION_WITHOUT_PATHS)
+SEARCH_INDEX_WITHOUT_IDENTITY :: (int(offset_of(fi.Index, serial)) + align_of(fi.Index) - 1) &~ (align_of(fi.Index) - 1)
+
+#assert(offset_of(fi.Index, version) == offset_of(fi.Index, serial) + size_of(u64))
+#assert(size_of(fi.Index) == (int(offset_of(fi.Index, version)) + size_of(u64) + align_of(fi.Index) - 1) &~ (align_of(fi.Index) - 1))
+
+SEARCH_PARTITION_ADDED :: size_of(vt.Charge) + size_of(rawptr) + (size_of(fi.Sweep) - SEARCH_SWEEP_WITHOUT_ROWS) + (size_of(Search_Partition) - SEARCH_PARTITION_WITHOUT_PATHS) + (size_of(fi.Index) - SEARCH_INDEX_WITHOUT_IDENTITY)
 
 @(private = "file")
 search_part_added := -1

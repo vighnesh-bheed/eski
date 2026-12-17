@@ -10,6 +10,7 @@ import "core:strconv"
 import "core:strings"
 import ftq "../ftquery"
 import "../doctable"
+import "../flatindex"
 import "../label"
 import "../numindex"
 import "../postings"
@@ -75,11 +76,33 @@ Execute_Work :: enum {
 	Sorted,
 }
 
+@(thread_local)
 execute_work: [Execute_Work]int
 
 execute_note :: #force_inline proc "contextless" (kind: Execute_Work, n := 1) {
 	when ODIN_TEST {
 		execute_work[kind] += n
+	}
+}
+
+Walk_Work :: struct {
+	execute: [Execute_Work]int,
+	flat:    [flatindex.Work_Kind]int,
+}
+
+walk_work_take :: proc "contextless" () -> (taken: Walk_Work) {
+	taken = Walk_Work{execute_work, flatindex.work}
+	execute_work = {}
+	flatindex.work = {}
+	return
+}
+
+walk_work_carry :: proc "contextless" (w: Walk_Work) {
+	for n, kind in w.execute {
+		execute_work[kind] += n
+	}
+	for n, kind in w.flat {
+		flatindex.work[kind] += n
 	}
 }
 
@@ -197,7 +220,7 @@ term_built :: proc(b: ^Builder, id: termdict.Id, mask: ftq.Field_Mask, weight: f
 }
 
 term_lookup :: proc(b: ^Builder, s: string, mask: ftq.Field_Mask, weight: f64) -> Built {
-	id, found := termdict.lookup(&b.ix.terms, s)
+	id, found := termdict.lookup_shared(&b.ix.terms, s)
 	if !found {
 		return NONE_BUILT
 	}
@@ -365,7 +388,7 @@ tag_node :: proc(b: ^Builder, n: ^ftq.Node) -> Built {
 				continue
 			}
 
-			_, vid, found := tagindex.lookup(&t.values, value)
+			vid, found := termdict.lookup_shared(&t.values.values, value)
 			if !found {
 				continue
 			}

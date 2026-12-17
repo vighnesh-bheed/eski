@@ -115,6 +115,7 @@ work_destroy :: proc(w: ^Work) {
 }
 
 release_work :: proc(ix: ^Index) {
+	write_fence(ix)
 	work_destroy(&ix.work)
 	work_init(&ix.work, ix.allocator)
 	text.analyzer_destroy(&ix.analyzer)
@@ -603,6 +604,7 @@ settle :: proc(ix: ^Index) {
 }
 
 add :: proc(ix: ^Index, key: string, values: []Value, doc_label := label.BOTTOM_ID, measure := false, field_limit := max(int), inputs: []Field_Input = nil) -> (result: Added, err: Error) {
+	write_fence(ix)
 	result, err = add_document(ix, key, values, doc_label, measure, field_limit, inputs)
 	if ix.tracked {
 		if result.outcome == .Indexed && result.id != 0 && !forward_store(ix, result.id, ix.work.forward[:]) && err == .None {
@@ -849,16 +851,20 @@ drop_key :: proc(ix: ^Index, key: string) -> u32 {
 }
 
 remove :: proc(ix: ^Index, key: string) -> (id: u32, found: bool) {
+	write_fence(ix)
 	id = drop_key(ix, key)
 	return id, id != 0
 }
 
 reject :: proc(ix: ^Index, key: string) -> (id: u32, found: bool) {
+	write_fence(ix)
 	ix.errors.failures += 1
-	return remove(ix, key)
+	id = drop_key(ix, key)
+	return id, id != 0
 }
 
 rename :: proc(ix: ^Index, from, to: string) -> (id: u32, found: bool) {
+	write_fence(ix)
 	rid, replaced, err := doctable.rename(&ix.docs, from, to)
 	if err == .None && replaced != 0 {
 		forget_document(ix, replaced)
@@ -891,12 +897,13 @@ Collect_Context :: struct {
 }
 
 collect :: proc(ix: ^Index) -> (removed: int, err: Error) {
+	write_fence(ix)
 	deleted := &ix.docs.deleted
 	if roaring.is_empty(deleted) {
 		return 0, .None
 	}
 	if ix.tracked {
-		return collect_dirty(ix)
+		return sweep_whole(ix)
 	}
 	ix.upkeep.collections += 1
 	for l, tid in ix.lists {
@@ -958,6 +965,7 @@ collect :: proc(ix: ^Index) -> (removed: int, err: Error) {
 }
 
 trim :: proc(ix: ^Index) {
+	write_fence(ix)
 	for l in ix.lists {
 		if l != nil {
 			postings.trim(l)
@@ -971,6 +979,12 @@ trim :: proc(ix: ^Index) {
 }
 
 collect_dirty :: proc(ix: ^Index) -> (removed: int, err: Error) {
+	write_fence(ix)
+	return sweep_whole(ix)
+}
+
+@(private = "file")
+sweep_whole :: proc(ix: ^Index) -> (removed: int, err: Error) {
 	for ix.sweep.active || !roaring.is_empty(&ix.docs.deleted) {
 		if !ix.sweep.active {
 			collect_begin(ix) or_return
@@ -982,6 +996,7 @@ collect_dirty :: proc(ix: ^Index) -> (removed: int, err: Error) {
 }
 
 upkeep :: proc(ix: ^Index) -> (worked: bool, err: Error) {
+	write_fence(ix)
 	if !ix.sweep.active {
 		if !collect_due(ix) {
 			return false, .None
