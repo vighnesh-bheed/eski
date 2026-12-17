@@ -72,6 +72,9 @@ cmd_ft_aggregate :: proc(c: ^Conn, argv: [][]u8) {
 			search_plain_note(.Unscored)
 		}
 	}
+	when ODIN_TEST {
+		search_route_note(c, &view, options.scorer_kind, parsed)
+	}
 	single := len(view.view.indexes) == 1 && !labels_on
 	result: FT_Pipeline_Result
 	truncated: bool
