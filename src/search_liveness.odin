@@ -27,6 +27,7 @@ Search_Live_Work :: enum {
 	Allocated,
 }
 
+@(thread_local)
 search_live_work: [Search_Live_Work]int
 
 search_live_whole: bool

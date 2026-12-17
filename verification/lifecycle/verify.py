@@ -10,9 +10,9 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = Path(__file__).resolve().parent
-QUALIFIED_SOURCE = 'd6362d455ff362c21daa5fa6257721fce5928e8c7fb1e4d9f399b561851a4b2c'
-QUALIFIED_SERVER = 'd279cb33070f05f0dcc2b1e728268d486c578c6d72bb823a29ebd26c30dccebc'
-QUALIFIED_TSAN_SERVER = '1042d86dcdd0309d50483596bcf73323afd71e04beea3622414332aa2f22d6bc'
+QUALIFIED_SOURCE = '4908a08640a6e95248ed197bbb1d7f0a643043e8e4edb79d8b6eb741bd1701d0'
+QUALIFIED_SERVER = 'b868c82f632bb247b47c478a7d9e6f0f1a035beb4bed8683844a50fd842130c1'
+QUALIFIED_TSAN_SERVER = '74a1fe7527fc9e826338142f13bb6d9d7f9830cc72e59c5d2b63488e6058af5a'
 INVARIANTS = ['callback_lifetime_requires_join_not_park', 'no_fork_snapshot_with_live_worker_owners',
               'accepted_mutations_and_effects_reconciled_before_snapshot',
               'snapshot_contains_all_accepted_mutations', 'ordinary_libc_fork_runs_registered_hooks',

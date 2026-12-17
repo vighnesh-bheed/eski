@@ -316,6 +316,35 @@ try_insert :: proc "contextless" (r: ^Rax, s: []u8, data: rawptr, old: ^rawptr =
 	return insert_common(r, s, data, old, false)
 }
 
+find_shared :: proc "contextless" (r: ^Rax, s: []u8) -> (value: rawptr, found: bool) {
+	n := r.root
+	if n == nil {
+		return nil, false
+	}
+	buf: Probe_Buffer = ---
+	sp, sl, sroom := probe_prepare(&buf, s)
+	word := intrinsics.atomic_load_explicit(&r.finger, .Relaxed)
+	if word != 0 && (word & MISS_BITS) >> MISS_SHIFT < MISS_LIMIT && intrinsics.atomic_load_explicit(&r.stamp, .Relaxed) == r.version {
+		f := cast(^Node)(word &~ FINGER_TAG)
+		idx, exact, usable := finger_search(f, word & EDGE_BITS, sp, sl, sroom)
+		if usable {
+			if !exact {
+				return nil, false
+			}
+			return entry_ptr(f, idx), true
+		}
+	}
+	for n.level > 0 {
+		ci, _ := node_search(n, sp, sl, sroom, true)
+		n = child_at(n, ci)
+	}
+	idx, exact := node_search(n, sp, sl, sroom, false)
+	if !exact {
+		return nil, false
+	}
+	return entry_ptr(n, idx), true
+}
+
 find :: proc "contextless" (r: ^Rax, s: []u8) -> (value: rawptr, found: bool) {
 	n := r.root
 	if n == nil {

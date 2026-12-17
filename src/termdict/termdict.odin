@@ -80,6 +80,14 @@ lookup :: proc "contextless" (d: ^Dictionary, term: string) -> (Id, bool) {
 	return Id(uintptr(v) - 1), true
 }
 
+lookup_shared :: proc "contextless" (d: ^Dictionary, term: string) -> (Id, bool) {
+	v, found := rax.find_shared(d.tree, key_bytes(term))
+	if !found {
+		return NONE, false
+	}
+	return Id(uintptr(v) - 1), true
+}
+
 insert :: proc(d: ^Dictionary, term: string, listed := true) -> (id: Id, inserted: bool, err: Error) {
 	if existing, found := lookup(d, term); found {
 		return existing, false, .None

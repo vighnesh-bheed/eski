@@ -178,7 +178,7 @@ term_frequency_in_view :: proc(b: ^Builder, field: int, local: Term_Dictionary, 
 		}
 		dictionary := view_dictionary(b.ix, other, field)
 		if dictionary.dict != nil {
-			if other_id, exists := termdict.lookup(dictionary.dict, word); exists {
+			if other_id, exists := termdict.lookup_shared(dictionary.dict, word); exists {
 				count += dictionary_count(dictionary.stats, other_id, visibility)
 			}
 		}

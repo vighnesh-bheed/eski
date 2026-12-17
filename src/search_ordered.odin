@@ -15,6 +15,7 @@ Search_Plain_Work :: enum {
 	Redone,
 }
 
+@(thread_local)
 search_plain_work: [Search_Plain_Work]int
 
 search_plain_note :: #force_inline proc "contextless" (kind: Search_Plain_Work, n := 1) {

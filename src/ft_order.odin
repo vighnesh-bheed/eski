@@ -21,12 +21,46 @@ Search_Work_Kind :: enum {
 	Keyed,
 }
 
+@(thread_local)
 search_work: [Search_Work_Kind]int
 search_work_whole: bool
 
 search_work_note :: #force_inline proc "contextless" (kind: Search_Work_Kind, n := 1) {
 	when ODIN_TEST {
 		search_work[kind] += n
+	}
+}
+
+Search_Walk_Work :: struct {
+	walk:   fi.Walk_Work,
+	search: [Search_Work_Kind]int,
+	plain:  [Search_Plain_Work]int,
+	live:   [Search_Live_Work]int,
+	direct: [FT_Direct_Work]int,
+}
+
+search_walk_work_take :: proc "contextless" () -> (taken: Search_Walk_Work) {
+	taken = Search_Walk_Work{fi.walk_work_take(), search_work, search_plain_work, search_live_work, ft_direct_work}
+	search_work = {}
+	search_plain_work = {}
+	search_live_work = {}
+	ft_direct_work = {}
+	return
+}
+
+search_walk_work_carry :: proc "contextless" (w: Search_Walk_Work) {
+	fi.walk_work_carry(w.walk)
+	for n, kind in w.search {
+		search_work[kind] += n
+	}
+	for n, kind in w.plain {
+		search_plain_work[kind] += n
+	}
+	for n, kind in w.live {
+		search_live_work[kind] += n
+	}
+	for n, kind in w.direct {
+		ft_direct_work[kind] += n
 	}
 }
 
@@ -61,6 +95,7 @@ Search_Deadline_Carry :: struct {
 @(thread_local)
 search_deadline_carry: Search_Deadline_Carry
 
+@(thread_local)
 search_deadline_seen: [2]u64
 
 search_deadline_sampled :: proc(ctx: rawptr) -> bool {

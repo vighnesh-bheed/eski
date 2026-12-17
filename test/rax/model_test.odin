@@ -94,9 +94,15 @@ model_run :: proc(t: ^testing.T, seed: u64, kinds: []Key_Kind, ops: int, check_e
 				ok = false
 			}
 		case:
+			finger, stamp := r.finger, r.stamp
+			seen, saw := rx.find_shared(r, bytes_of(key))
+			if r.finger != finger || r.stamp != stamp {
+				testing.expectf(t, false, "%s: find_shared %s moved the finger", where_, quote(key))
+				ok = false
+			}
 			v, found := rx.find(r, bytes_of(key))
 			want, had := ref_find(&ref, key)
-			if found != had || (had && uintptr(v) != want) {
+			if found != had || (had && uintptr(v) != want) || saw != had || (had && uintptr(seen) != want) {
 				testing.expectf(t, false, "%s: find %s", where_, quote(key))
 				ok = false
 			}

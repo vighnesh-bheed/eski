@@ -124,7 +124,8 @@ policy_nearest :: proc(t: ^testing.T, src: Vector_Source, v: ^[POLICY_DIM]f32, f
 
 @(private = "file")
 policy_exact :: proc(h: ^Hnsw_Source, v: ^[POLICY_DIM]f32, f: ^Policy_Filter) -> []u32 {
-	encoded, _ := vmath.query_encode_blob(&h.vectors.base, ([^]u8)(v)[:size_of(v^)], h.query)
+	buffer, _ := vmath.query_alloc(&h.vectors.base, context.temp_allocator)
+	encoded, _ := vmath.query_encode_blob(&h.vectors.base, ([^]u8)(v)[:size_of(v^)], buffer)
 	found := make([dynamic]hnsw.Candidate, context.temp_allocator)
 	for doc, slot in h.slot_doc {
 		if doc != 0 && (f.all || slice.contains(f.docs, doc)) {
@@ -144,8 +145,9 @@ policy_exact :: proc(h: ^Hnsw_Source, v: ^[POLICY_DIM]f32, f: ^Policy_Filter) ->
 @(private = "file")
 policy_walk_then_scan :: proc(h: ^Hnsw_Source, v: ^[POLICY_DIM]f32, f: ^Policy_Filter) -> []u32 {
 	q := policy_query(v, f, .Batches)
-	hnsw_encode(h, &q)
-	defer h.user = nil
+	p: Hnsw_Probe
+	defer hnsw_probe_close(&p)
+	hnsw_probe_open(&p, h, &q)
 	want := min(POLICY_K, h.docs.count)
 	if !f.all {
 		want = min(want, len(f.docs))
@@ -154,9 +156,9 @@ policy_walk_then_scan :: proc(h: ^Hnsw_Source, v: ^[POLICY_DIM]f32, f: ^Policy_F
 	hnsw.scratch_init(&s, context.allocator)
 	defer hnsw.scratch_destroy(&s)
 	out := make([]hnsw.Candidate, want, context.temp_allocator)
-	n, _, _ := hnsw.search_filtered(&h.graph, &s, hnsw_query_distance, h, want, max(h.ef_runtime, want), hnsw_accept, h, 0, out, hnsw_query_distances)
+	n, _, _ := hnsw.search_filtered(&h.graph, &s, hnsw_probe_distance, &p, want, max(h.ef_runtime, want), hnsw_probe_accept, &p, 0, out, hnsw_probe_distances)
 	if n < want {
-		n, _ = hnsw.brute_force(&h.graph, &s, hnsw_query_distance, h, want, out, hnsw_accept, h, hnsw_query_distances)
+		n, _ = hnsw.brute_force(&h.graph, &s, hnsw_probe_distance, &p, want, out, hnsw_probe_accept, &p, hnsw_probe_distances)
 	}
 	docs := make([]u32, n, context.temp_allocator)
 	for &doc, i in docs {
