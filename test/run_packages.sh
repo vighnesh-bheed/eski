@@ -370,6 +370,7 @@ driver_items() {
 	script_item "datatype-workers" "test/threading/full_keyspace.py" --server "$driver_binary"
 	script_item "worker-features" "test/threading/features.py" --server "$driver_binary"
 	script_item "search-workers" "test/threading/search.py" --server "$driver_binary"
+	script_item "search-scoped-replies" "test/search/scoped_capture.py" --server "$driver_binary"
 	script_item "memory-frontend" "test/compatibility/memory_threading.py" --server "$driver_binary"
 	script_item "transport" "test/compatibility/transport.py" --server "$driver_binary"
 	script_item "aof-manifest" "test/compatibility/aof_manifest.py" --server "$driver_binary"

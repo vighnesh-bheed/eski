@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = Path(__file__).resolve().parent
 QUALIFIED_SOURCE = '27fb2299b9f6351cd3d84e67af7f9a39b2c629846f2dd8b38630eb715d18754f'
 QUALIFIED_SERVER = 'b868c82f632bb247b47c478a7d9e6f0f1a035beb4bed8683844a50fd842130c1'
-QUALIFIED_TSAN_SERVER = '8541eedd5e207f0bc8c6b2d1a21a63d95f2795d9e2b67ac4bf3cbbe480c606fe'
+QUALIFIED_TSAN_SERVER = '86f173c23dfdda00da49eb4e564b14ba958c05259c8ebee4bfa29af64f9ebc84'
 INVARIANTS = ['callback_lifetime_requires_join_not_park', 'no_fork_snapshot_with_live_worker_owners',
               'accepted_mutations_and_effects_reconciled_before_snapshot',
               'snapshot_contains_all_accepted_mutations', 'ordinary_libc_fork_runs_registered_hooks',
