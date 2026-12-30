@@ -16,7 +16,6 @@ import ow "owner"
 @(private = "file")
 JOB_DOCUMENTS :: SEARCH_THREAD_MIN_DOCUMENTS + 32
 
-@(private = "file")
 JOB_GATE_SAMPLE :: 20
 
 @(private = "file")
@@ -25,7 +24,6 @@ job_words := [?]string{"alpha", "alpha beta", "beta gamma", "gamma alpha delta"}
 @(private = "file")
 job_query := [?]string{"FT.SEARCH", "job", "alpha", "WITHSCORES", "LIMIT", "0", "10", "TIMEOUT", "0"}
 
-@(private = "file")
 Job_Command :: enum {
 	Search,
 	Aggregate,
@@ -39,7 +37,6 @@ job_names := [Job_Command]string{
 	.Hybrid    = "FT.HYBRID",
 }
 
-@(private = "file")
 Job_Side :: enum {
 	Asker,
 	Holder,
@@ -66,7 +63,6 @@ Job_Change :: enum {
 	Alias,
 }
 
-@(private = "file")
 Job_Counts :: struct {
 	submitted: i64,
 	completed: i64,
@@ -80,7 +76,6 @@ Job_Counts :: struct {
 	calls:     i64,
 }
 
-@(private = "file")
 Job_Kept :: struct {
 	conns:     [dynamic]^Conn,
 	count:     int,
@@ -93,7 +88,6 @@ Job_Kept :: struct {
 	stats:     [Job_Command]^Cmd_Hot,
 }
 
-@(private = "file")
 Job_Test :: struct {
 	conns:  [Job_Side]^Conn,
 	peers:  [Job_Side]linux.Fd,
@@ -149,7 +143,6 @@ search_test_publish :: proc(c: ^Conn) -> string {
 	return strings.clone(string(c.wbuf[:c.wlen]), context.temp_allocator)
 }
 
-@(private = "file")
 job_vector :: proc(i: int) -> string {
 	v := [4]f32{f32(i % 7) / 7, f32(i % 5) / 5, f32(i % 3) / 3, f32(i % 11) / 11}
 	return strings.clone(string(([^]u8)(&v)[:16]), context.temp_allocator)
@@ -193,7 +186,6 @@ job_inline :: proc(j: ^Job_Test, args: []string) -> string {
 	return reply
 }
 
-@(private = "file")
 job_connect :: proc(j: ^Job_Test, side: Job_Side) -> bool {
 	pair: [2]linux.Fd
 	if linux.pipe2(&pair, {.NONBLOCK, .CLOEXEC}) != .NONE {
@@ -216,7 +208,6 @@ job_create :: proc(t: ^testing.T, j: ^Job_Test) {
 	testing.expect_value(t, job_run(j, "FT.CREATE", "job", "PREFIX", "1", "job:", "SCHEMA", "t", "TEXT", "g", "TAG", "SORTABLE", "p", "TAG", "SORTABLE", "n", "NUMERIC", "SORTABLE", "flat", "VECTOR", "FLAT", "6", "TYPE", "FLOAT32", "DIM", "4", "DISTANCE_METRIC", "L2", "graph", "VECTOR", "HNSW", "6", "TYPE", "FLOAT32", "DIM", "4", "DISTANCE_METRIC", "L2"), "+OK\r\n")
 }
 
-@(private = "file")
 job_counts :: proc(j: ^Job_Test) -> Job_Counts {
 	calls: i64
 	for &hot in j.hot {
@@ -236,8 +227,7 @@ job_counts :: proc(j: ^Job_Test) -> Job_Counts {
 	}
 }
 
-@(private = "file")
-job_open :: proc(t: ^testing.T, j: ^Job_Test, documents := JOB_DOCUMENTS) -> bool {
+job_begin :: proc(t: ^testing.T, j: ^Job_Test) -> bool {
 	if len(dbs) == 0 {
 		db_init()
 	}
@@ -263,6 +253,14 @@ job_open :: proc(t: ^testing.T, j: ^Job_Test, documents := JOB_DOCUMENTS) -> boo
 			return false
 		}
 	}
+	return true
+}
+
+@(private = "file")
+job_open :: proc(t: ^testing.T, j: ^Job_Test, documents := JOB_DOCUMENTS) -> bool {
+	if !job_begin(t, j) {
+		return false
+	}
 	job_create(t, j)
 	testing.expect_value(t, job_run(j, "FT.CREATE", "hold", "PREFIX", "1", "hold:", "SCHEMA", "t", "TEXT"), "+OK\r\n")
 	for i in 0 ..< documents {
@@ -276,7 +274,6 @@ job_open :: proc(t: ^testing.T, j: ^Job_Test, documents := JOB_DOCUMENTS) -> boo
 	return testing.expect(t, cp.init(&compute_pool, 1, vset_worker_enter, vset_worker_leave), "the pool did not start")
 }
 
-@(private = "file")
 job_close :: proc(j: ^Job_Test) {
 	job_release(j)
 	compute_threads = 1
@@ -325,7 +322,6 @@ job_send :: proc(j: ^Job_Test, side: Job_Side, args: []string) {
 	}
 }
 
-@(private = "file")
 job_task :: proc(j: ^Job_Test, side := Job_Side.Asker) -> ^Search_Task {
 	return cast(^Search_Task)j.conns[side].compute
 }
@@ -335,18 +331,15 @@ job_state :: proc(task: ^Search_Task) -> cp.Job_State {
 	return intrinsics.atomic_load_explicit(&task.job.state, .Acquire)
 }
 
-@(private = "file")
 job_gate :: proc(j: ^Job_Test, at: int) {
 	j.gate = {at = at}
 	intrinsics.atomic_store_explicit(&search_gate, &j.gate, .Release)
 }
 
-@(private = "file")
 job_release :: proc(j: ^Job_Test) {
 	intrinsics.atomic_store_explicit(&j.gate.release, 1, .Release)
 }
 
-@(private = "file")
 job_held :: proc(j: ^Job_Test, task: ^Search_Task) -> bool {
 	if task == nil {
 		return false
@@ -357,7 +350,6 @@ job_held :: proc(j: ^Job_Test, task: ^Search_Task) -> bool {
 	return intrinsics.atomic_load_explicit(&j.gate.entered, .Acquire) == 1 && intrinsics.atomic_load_explicit(&j.gate.release, .Acquire) == 0 && job_state(task) == .Running
 }
 
-@(private = "file")
 job_heard :: proc(peer: linux.Fd) -> string {
 	out := make([dynamic]u8, context.temp_allocator)
 	buffer: [4096]u8
@@ -374,7 +366,6 @@ job_heard :: proc(peer: linux.Fd) -> string {
 	return string(out[:])
 }
 
-@(private = "file")
 job_answer :: proc(j: ^Job_Test, side := Job_Side.Asker) -> string {
 	c := j.conns[side]
 	for c.compute != nil {
@@ -404,7 +395,6 @@ job_cursors :: proc(reply: string) -> (ids: []string, shown: string) {
 	return found[:], strings.join(lines, "\r\n", context.temp_allocator)
 }
 
-@(private = "file")
 job_shown :: proc(args: []string, reply: string) -> string {
 	for arg in args {
 		if arg == "WITHCURSOR" {
@@ -511,7 +501,6 @@ job_slot :: proc(data: ^fi.Index) -> ^u32 {
 	return nil
 }
 
-@(private = "file")
 job_waited :: proc(j: ^Job_Test) -> i64 {
 	return clamp(job_counts(j).waited - j.counts.waited, 0, 1)
 }
@@ -870,7 +859,7 @@ every_worker_allocation_comes_from_the_reserved_arena :: proc(t: ^testing.T) {
 		testing.expectf(t, search_memory.bytes == charged, "%v charged an index for a walk", form)
 		testing.expectf(t, task.reserved == compute_reserved && task.arena.limit == task.reserved - len(task.region), "%v reserved %d bytes for an arena of %d", form, task.reserved, task.arena.limit)
 		testing.expectf(t, !task.arena.spent && task.arena.held <= task.arena.limit, "%v held %d bytes of %d", form, task.arena.held, task.arena.limit)
-		testing.expectf(t, job_owns(task, raw_data(task.memos)) && job_owns(task, raw_data(task.plan.walks)) && job_owns(task, raw_data(task.view.indexes)), "%v: the plan is not the job's own memory", form)
+		testing.expectf(t, job_owns(task, raw_data(task.memos)) && job_owns(task, raw_data(task.plan.parts)) && job_owns(task, raw_data(task.plan.walks)) && job_owns(task, raw_data(task.view.indexes)), "%v: the plan is not the job's own memory", form)
 		for memo, i in task.memos {
 			walk := &task.plan.walks[i]
 			testing.expectf(t, (memo.ready || walk.optional) && job_owns(task, walk.parsed), "%v: walk %d has no answer", form, i)
@@ -1099,7 +1088,7 @@ the_fence_reaches_only_reading_jobs :: proc(t: ^testing.T) {
 	testing.expect_value(t, job_run(&j, "HSET", "hold:3", "t", "gamma"), ":0\r\n")
 	testing.expect(t, job_held(&j, task) && !cp.cancelled(&task.job) && task.reading, "a write to another index reached the query")
 	testing.expect(t, search_foreign_refusal() != "", "a write off the coordinator was not refused during a walk")
-	data := task.plan.walks[0].parts[0].data
+	data := task.plan.parts[0].data
 	data.version += 1
 	testing.expect(t, search_pin_intact(task) != ODIN_DEBUG, "a debug build did not see the partition change under a reader")
 	data.version -= 1
@@ -1444,4 +1433,59 @@ an_audited_walk_must_agree_in_every_part :: proc(t: ^testing.T) {
 	testing.expect(t, search_memo_same(&c, &d))
 	resize(&d.vectors, 4)
 	testing.expect(t, !search_memo_same(&c, &d))
+}
+
+@(private = "file")
+job_late :: proc(ctx: rawptr) -> bool {
+	return (^bool)(ctx)^
+}
+
+@(test)
+a_recorded_walk_with_a_problem_hands_out_no_match :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	defer free_all(context.temp_allocator)
+	j: Job_Test
+	defer job_close(&j)
+	if !job_open(t, &j) {
+		return
+	}
+	arena: cp.Arena
+	defer cp.arena_destroy(&arena)
+	data := job_data()
+	parsed, refused := fi.parse(data, "alpha", {dialect = 2})
+	defer fq.parsed_destroy(parsed)
+	testing.expect(t, refused.code == .None)
+	field, _ := fi.field_index(data, "flat")
+	vector := fi.Hybrid_Vector{field = field, blob = transmute([]u8)job_vector(3), k = 5}
+	cases := []struct {
+		problem: fi.Error,
+		late:    bool,
+		want:    fi.Error,
+	}{
+		{.None, false, .None},
+		{.Timeout, false, .Timeout},
+		{.None, true, .Timeout},
+	}
+	for example in cases {
+		late := false
+		indexes := [1]^fi.Index{data}
+		view := fi.Execution_View{indexes = indexes[:], ctx = &late, timed_out = job_late, screened = true}
+		options := fi.Execute_Options{view = &view}
+		memo: Search_Memo
+		memo.result, memo.problem, _ = fi.execute(data, parsed, options, cp.arena_allocator(&arena))
+		memo.vectors = make([dynamic]fi.Vector_Hit, cp.arena_allocator(&arena))
+		near_problem, _ := fi.vector_branch(data, &vector, &options, &memo.vectors)
+		matched, near := len(memo.result.hits), len(memo.vectors)
+		testing.expect(t, memo.problem == .None && near_problem == .None && matched > 0 && near == 5, "the walks found nothing")
+		if example.want != .None {
+			matched, near = 0, 0
+		}
+		late, memo.problem = example.late, example.problem
+		result, problem, _ := search_memo_take(&memo, data, parsed, options)
+		testing.expectf(t, problem == example.want && len(result.hits) == matched && result.total == matched, "%v: %v with %d matches of %d", example, problem, len(result.hits), result.total)
+		memo.problem = example.problem
+		out := make([dynamic]fi.Vector_Hit, context.temp_allocator)
+		problem, _ = search_memo_take_vector(&memo, data, &vector, &options, &out)
+		testing.expectf(t, problem == example.want && len(out) == near, "%v: %v with %d vectors", example, problem, len(out))
+	}
 }

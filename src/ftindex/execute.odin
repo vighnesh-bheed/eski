@@ -140,6 +140,12 @@ result_destroy :: proc(r: ^Result) {
 	r^ = {}
 }
 
+result_settle :: proc(r: ^Result) {
+	if len(r.yields) == 0 && len(r.matches) == 0 && len(r.explanations) == 0 {
+		mem.dynamic_arena_free_all(&r.arena)
+	}
+}
+
 Built :: struct {
 	cursor:     ^retrieve.Cursor,
 	positional: bool,

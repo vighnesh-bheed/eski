@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:fmt"
 import "core:strings"
 import "core:testing"
+import cp "compute"
 import fi "ftindex"
 import ht "hashtype"
 import lb "label"
@@ -17,6 +18,15 @@ WALK_SCOPED_DOCUMENTS :: 12
 
 @(private = "file")
 WALK_VISIBLE_PARTITIONS :: 2
+
+@(private = "file")
+WALK_MANY_PARTITIONS :: 100
+
+@(private = "file")
+WALK_COMPARTMENTS :: 8
+
+@(private = "file")
+walk_compartments := [WALK_COMPARTMENTS]string{"A", "B", "D", "E", "F", "G", "H", "I"}
 
 @(private = "file")
 walk_words := [?]string{"alpha", "alpha beta", "beta gamma", "gamma alpha delta", "delta beta"}
@@ -132,6 +142,21 @@ walk_label :: proc(t: ^testing.T, text: string) -> lb.Id {
 	id, interned := access_intern(marking)
 	testing.expectf(t, interned, "%s was not interned", text)
 	return id
+}
+
+@(private = "file")
+walk_marking :: proc(level: string, compartments: int) -> string {
+	out := strings.builder_make(context.temp_allocator)
+	strings.write_string(&out, level)
+	separator := "//"
+	for name, i in walk_compartments {
+		if compartments & (1 << uint(i)) != 0 {
+			strings.write_string(&out, separator)
+			strings.write_string(&out, name)
+			separator = "/"
+		}
+	}
+	return strings.to_string(out)
 }
 
 @(private = "file")
@@ -352,20 +377,23 @@ walk_matches :: proc(t: ^testing.T, w: ^Walk_Setup, name: []string, plan: ^Searc
 }
 
 @(private = "file")
-walk_visible :: proc(t: ^testing.T, w: ^Walk_Setup, name: []string, walks: []Search_Walk_Request) {
-	for &walk in walks {
-		for part in walk.parts {
-			for hidden in w.hidden {
-				testing.expectf(t, part.data != hidden, "%v %v: a %v walk names a hidden partition", w.mode, name, walk.kind)
-			}
-			seen := false
-			for scope, held in w.index.partitions {
-				if &held.data == part.data {
-					seen = w.mode == .Plain || scope_sees(w.reader, scope)
-				}
-			}
-			testing.expectf(t, seen, "%v %v: a %v walk names a partition the reader cannot see", w.mode, name, walk.kind)
+walk_visible :: proc(t: ^testing.T, w: ^Walk_Setup, name: []string, plan: ^Search_Walk_Plan) {
+	visible := 1 if w.mode == .Plain else WALK_VISIBLE_PARTITIONS
+	testing.expectf(t, len(plan.parts) == visible, "%v %v: the plan lists %d partitions of %d", w.mode, name, len(plan.parts), visible)
+	for part in plan.parts {
+		for hidden in w.hidden {
+			testing.expectf(t, part.data != hidden, "%v %v: the plan names a hidden partition", w.mode, name)
 		}
+		seen := false
+		for scope, held in w.index.partitions {
+			if &held.data == part.data {
+				seen = w.mode == .Plain || scope_sees(w.reader, scope)
+			}
+		}
+		testing.expectf(t, seen, "%v %v: the plan names a partition the reader cannot see", w.mode, name)
+	}
+	for walk in plan.walks {
+		testing.expectf(t, walk.ordinal >= 0 && walk.ordinal < len(plan.parts), "%v %v: a %v walk reads partition %d of %d", w.mode, name, walk.kind, walk.ordinal, len(plan.parts))
 	}
 }
 
@@ -387,8 +415,7 @@ walk_issue :: proc(t: ^testing.T, w: ^Walk_Setup, form: Walk_Form) {
 	walk_matches(t, w, name, &plan, walker.walks[:])
 	issued, expected := walk_letters(walker.walks[:]), walk_expected(w, form)
 	testing.expectf(t, issued == expected, "%v %v issued the walks %q, expected %q", w.mode, name, issued, expected)
-	walk_visible(t, w, name, plan.walks[:])
-	walk_visible(t, w, name, walker.walks[:])
+	walk_visible(t, w, name, &plan)
 }
 
 @(test)
@@ -410,7 +437,7 @@ two_prepares_of_one_request_plan_the_same_walks :: proc(t: ^testing.T) {
 				testing.expectf(t, w.c.wlen == 0, "%v %v: a successful prepare wrote a reply", mode, name)
 				testing.expectf(t, len(first.walks) > 0 && first.index == w.index, "%v %v planned no walk of the index", mode, name)
 				testing.expectf(t, search_walk_plans_same(&first, &second), "%v %v: two prepares planned different walks", mode, name)
-				walk_visible(t, &w, name, first.walks[:])
+				walk_visible(t, &w, name, &first)
 			}
 			taken := search_walk_work_take()
 			testing.expectf(t, taken.walk == fi.Walk_Work{}, "%v: preparing walked an index: %v", mode, taken.walk)
@@ -468,5 +495,44 @@ the_planned_walks_are_the_walks_finish_issues :: proc(t: ^testing.T) {
 			}
 		}
 		walk_setup_close(&w)
+	}
+}
+
+@(test)
+a_plan_over_many_partitions_grows_with_their_number_and_keeps_their_order :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	defer free_all(context.temp_allocator)
+	w: Walk_Setup
+	defer walk_setup_close(&w)
+	if !walk_setup_open(t, &w, .Labels) {
+		return
+	}
+	for name in walk_compartments {
+		testing.expect_value(t, lb.config_add_compartment(&label_scheme, name), lb.Config_Error.None)
+	}
+	access_scheme_changed()
+	reader := walk_label(t, walk_marking("C", 1 << WALK_COMPARTMENTS - 1))
+	held: [3]int
+	arenas: [3]cp.Arena
+	plans: [3]Search_Walk_Plan
+	for &plan, step in plans {
+		for i in 1 ..= WALK_MANY_PARTITIONS {
+			level, at := "C", i + step * WALK_MANY_PARTITIONS
+			if step == 2 {
+				level, at = "S", i
+			}
+			walk_document({walk_label(t, walk_marking(level, at)), ow.SHARED}, fmt.tprintf("sw:%d:%d", step, i), i)
+		}
+		access = Access{id = reader, vis = access_visibility(reader), owner = ow.SHARED}
+		context.temp_allocator = cp.arena_allocator(&arenas[step])
+		testing.expect(t, walk_prepare(&w.c, walk_args("FT.SEARCH", "sw", "alpha"), &plan), "the query was refused")
+		held[step] = arenas[step].held
+	}
+	visible := WALK_VISIBLE_PARTITIONS + WALK_MANY_PARTITIONS
+	testing.expect(t, len(plans[0].parts) == visible && len(plans[1].parts) == visible + WALK_MANY_PARTITIONS && len(plans[1].walks) == len(plans[1].parts), "the plans do not name every visible partition once")
+	testing.expectf(t, 2 * held[1] <= 5 * held[0], "a plan holds %d bytes for %d partitions and %d bytes for %d", held[0], len(plans[0].parts), held[1], len(plans[1].parts))
+	testing.expect(t, len(w.index.partitions) == visible + 1 + 2 * WALK_MANY_PARTITIONS && search_walk_plans_same(&plans[1], &plans[2]), "partitions the reader cannot see changed the plan")
+	for &arena in arenas {
+		cp.arena_destroy(&arena)
 	}
 }

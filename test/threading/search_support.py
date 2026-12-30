@@ -31,6 +31,7 @@ COUNTS = (('FT.SEARCH', 'cap', '@title:memory', 'LIMIT', 0, 0),
           ('FT.AGGREGATE', 'cap', '@title:memory', 'GROUPBY', 0, 'REDUCE', 'COUNT', 0, 'AS', 'n'),
           ('FT.HYBRID', 'cap', 'SEARCH', '@title:memory', 'VSIM', '@flat', '$q', 'COMBINE', 'LINEAR', 6,
            'ALPHA', 0.7, 'BETA', 0.3, 'WINDOW', 300, 'PARAMS', 2, 'q', PROBE))
+GRAPH = ('knn-graph', 'graph-range', 'hybrid-linear')
 
 
 def layout(mode):
@@ -225,8 +226,8 @@ def now(client):
     return int(seconds) * 1000 + int(micros) // 1000
 
 
-def exchange(client, commands, wrapped=False):
-    session = Session(client, (), wrapped)
+def exchange(client, commands, wrapped=False, prefix=()):
+    session = Session(client, prefix, wrapped)
     return [steady(session.send(*command)) for command in commands]
 
 

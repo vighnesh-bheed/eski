@@ -128,7 +128,7 @@ ft_aggregate_prepare :: proc(c: ^Conn, argv: [][]u8, p: ^FT_Aggregate_Prepared, 
 
 @(private = "file")
 ft_aggregate_plan :: proc(p: ^FT_Aggregate_Prepared, plan: ^Search_Walk_Plan) {
-	search_walk_plan_begin(plan, p.index, &p.pipeline.search.query_options)
+	search_walk_plan_begin(plan, p.index, &p.view, &p.pipeline.search.query_options)
 	walked := search_collect_options(&p.view, p.options)
 	if !p.planned {
 		for data, i in p.view.view.indexes {

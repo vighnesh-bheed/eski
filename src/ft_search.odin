@@ -298,7 +298,7 @@ ft_search_prepare :: proc(c: ^Conn, argv: [][]u8, p: ^FT_Search_Prepared, plan: 
 		search_route_note(c, view, options.scorer_kind, parsed)
 	}
 	if plan != nil {
-		search_walk_plan_begin(plan, index, &request.query_options)
+		search_walk_plan_begin(plan, index, view, &request.query_options)
 		walked := search_collect_options(view, options^)
 		for data, i in indexes {
 			search_walk_plan_add(plan, .Query, i, view, parsed, walked, search_knn_k(data, knn))
@@ -378,8 +378,8 @@ search_collect :: proc(c: ^Conn, view: ^Search_Query_View, parsed: ^fq.Parsed, o
 	found := make([dynamic]Search_Row, context.temp_allocator)
 	normalised := fi.scorer_needs(opts.scorer_kind, .Normalised)
 	maximum := 0.0
-	for data in view.view.indexes {
-		result, problem, query_error := search_execute_partition(walker, view, data, parsed, opts, knn)
+	for data, ordinal in view.view.indexes {
+		result, problem, query_error := search_execute_partition(walker, view, ordinal, parsed, opts, knn)
 		if problem == .None && search_deadline_reached(&view.state) {
 			problem = .Timeout
 		}
@@ -670,18 +670,17 @@ search_knn_k :: proc(data: ^fi.Index, knn: ^fq.Vector_Query) -> u64 {
 }
 
 @(private = "file")
-search_execute_partition :: proc(walker: ^Search_Walker, view: ^Search_Query_View, data: ^fi.Index, parsed: ^fq.Parsed, options: fi.Execute_Options, knn: ^fq.Vector_Query) -> (fi.Result, fi.Error, fq.Error) {
-	k, widened := search_knn_widen(data, knn)
+search_execute_partition :: proc(walker: ^Search_Walker, view: ^Search_Query_View, ordinal: int, parsed: ^fq.Parsed, options: fi.Execute_Options, knn: ^fq.Vector_Query) -> (fi.Result, fi.Error, fq.Error) {
+	k, widened := search_knn_widen(view.view.indexes[ordinal], knn)
 	if !widened {
-		return search_walk_query(walker, .Query, view, data, parsed, options)
+		return search_walk_query(walker, .Query, view, ordinal, parsed, options)
 	}
 	prior := knn.k
 	knn.k = k
 	defer knn.k = prior
-	return search_walk_query(walker, .Query, view, data, parsed, options)
+	return search_walk_query(walker, .Query, view, ordinal, parsed, options)
 }
 
-@(private = "file")
 search_yield_value :: proc(hits: []fi.Vector_Hit, id: u32) -> (f64, bool) {
 	lo, hi := 0, len(hits)
 	for lo < hi {

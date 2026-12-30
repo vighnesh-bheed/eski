@@ -8,6 +8,7 @@ import "core:strings"
 import dt "doctable"
 import fi "ftindex"
 import ht "hashtype"
+import lb "label"
 import lp "listpack"
 import ow "owner"
 import vt "vsettype"
@@ -112,6 +113,24 @@ search_document_live :: proc(value: rawptr, on_json: bool, now: u64) -> bool {
 	return search_hash_live(ht.Hash(value), now)
 }
 
+@(private = "file")
+search_partition_before :: proc(a, b: ^Search_Partition) -> bool {
+	if a.scope.owner != b.scope.owner {
+		return a.scope.owner < b.scope.owner
+	}
+	left, _ := access_label_of(a.scope.label)
+	right, _ := access_label_of(b.scope.label)
+	if order := lb.resolution_compare(left, right); order != 0 {
+		return order < 0
+	}
+	for word, i in left.compartments {
+		if word != right.compartments[i] {
+			return word < right.compartments[i]
+		}
+	}
+	return false
+}
+
 search_partitions :: proc(index: ^Search_Index, reader: ow.Scope) -> [dynamic]^Search_Partition {
 	parts := make([dynamic]^Search_Partition, context.temp_allocator)
 	for scope, part in index.partitions {
@@ -119,7 +138,23 @@ search_partitions :: proc(index: ^Search_Index, reader: ow.Scope) -> [dynamic]^S
 			append(&parts, part)
 		}
 	}
+	if labels_on {
+		slice.sort_by(parts[:], search_partition_before)
+	}
 	return parts
+}
+
+search_documents :: proc(index: ^Search_Index, reader: ow.Scope) -> (count: int) {
+	if !labels_on {
+		part := index.partitions[reader]
+		return dt.count(&part.data.docs) if part != nil else 0
+	}
+	for scope, part in index.partitions {
+		if scope_sees(reader, scope) {
+			count += dt.count(&part.data.docs)
+		}
+	}
+	return
 }
 
 search_prefix_matches :: proc "contextless" (index: ^Search_Index, name: string) -> bool {

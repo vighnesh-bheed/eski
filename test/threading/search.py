@@ -25,12 +25,18 @@ RESP3_ONLY = ('json-expand',)
 SWEEP_OFF = ('DEBUG', 'SET-ACTIVE-EXPIRE', 0)
 SWEEP_ON = ('DEBUG', 'SET-ACTIVE-EXPIRE', 1)
 LINGER = ('DEBUG', 'SLEEP', 0.05)
+NESTED = ('FT.SEARCH', 'cap', '@title:memory @flat:[VECTOR_RANGE 9 $q]', 'NOCONTENT', 'PARAMS', 2, 'q', ss.PROBE, 'DIALECT', 2)
 OPENS = (('FT.AGGREGATE', 'cap', '*', 'LOAD', 2, '@__key', '@title', 'SORTBY', 2, '@__key', 'ASC', 'MAX', 1000, 'WITHCURSOR', 'COUNT', 30),
          ('FT.HYBRID', 'cap', 'SEARCH', 'index', 'VSIM', '@flat', '$q', 'WITHCURSOR', 'COUNT', 3, 'PARAMS', 2, 'q', ss.PROBE))
 
 
 def refused(name, resp):
     return name in NO_JOB or resp == 2 and name in RESP3_ONLY
+
+
+def eligible(mode, *resps):
+    return [name for resp in resps or ss.RESPS for name, unused, unused_args in ss.battery()
+            if not refused(name, resp) and (mode == 'plain' or name not in ss.GRAPH)]
 
 
 class Base(unittest.TestCase):
@@ -47,8 +53,7 @@ class Base(unittest.TestCase):
         s = self.server(mode, workers, **options)
         c = s.client(timeout=120)
         readers = ss.load(c, mode, SEED)
-        if mode == 'plain':
-            c.call('FT.CONFIG', 'SET', 'TIMEOUT', PATIENCE)
+        c.call(*vs.top(mode), 'FT.CONFIG', 'SET', 'TIMEOUT', PATIENCE)
         return s, c, readers
 
     def alive(self, s):
@@ -125,29 +130,29 @@ class Jobs(Base):
 
 
 class Placement(Base):
-    def check(self, mode, jobs=0):
+    def check(self, mode):
         s, c, readers = self.loaded(mode)
         before = vs.compute(c, mode)
+        self.assertEqual(before['compute_threads_configured'], THREADS)
         found = {}
         for resp in ss.RESPS:
             for reader, commands in ss.answered(ss.battery_replies(s, readers, resp)).items():
                 found.setdefault(reader, set()).update(commands)
-        after = vs.compute(c, mode)
-        moved = {'compute_jobs_submitted': jobs, 'compute_jobs_completed': jobs}
-        for name in COUNTED:
-            self.assertEqual(after[name] - before[name], moved.get(name, 0), '%s mode: the search requests moved %s' % (mode, name))
-        self.assertEqual(after['compute_threads_configured'], THREADS)
+        self.assertEqual(self.moved(c, before, mode), self.jobs(len(eligible(mode)) * len(readers)))
         for reader, unused in readers:
             self.assertEqual(found.get(reader, set()), set(ss.COMMANDS), '%s mode: reader %s got no successful reply to one of the search commands' % (mode, reader))
+        before = vs.compute(c, mode)
+        for unused, prefix in readers:
+            self.assertEqual(ss.exchange(c, [NESTED], prefix=prefix)[0][:1], b'*')
+        self.assertEqual(self.moved(c, before, mode), self.jobs(len(readers) if mode == 'plain' else 0))
 
     def test_every_valid_search_form_is_one_job_with_labels_off(self):
-        requests = sum(not refused(name, resp) for resp in ss.RESPS for name, unused, unused_args in ss.battery())
-        self.check('plain', requests if THREADS else 0)
+        self.check('plain')
 
-    def test_every_search_form_runs_inline_with_a_label_scheme(self):
+    def test_every_form_that_acceptance_only_filters_is_one_job_of_every_reader_with_a_label_scheme(self):
         self.check('labels')
 
-    def test_every_search_form_runs_inline_in_owner_mode(self):
+    def test_every_form_that_acceptance_only_filters_is_one_job_of_every_reader_in_owner_mode(self):
         self.check('owners')
 
 
@@ -172,8 +177,10 @@ class Order(Base):
 class Twins(Base):
     def check(self, resp):
         for mode in ss.MODES:
-            threaded, inline = self.loaded(mode), self.loaded(mode, workers=0)
-            left = ss.battery_replies(threaded[0], threaded[2], resp)
+            (s, c, readers), inline = self.loaded(mode), self.loaded(mode, workers=0)
+            before = vs.compute(c, mode)
+            left = ss.battery_replies(s, readers, resp)
+            self.assertEqual(self.moved(c, before, mode), self.jobs(len(eligible(mode, resp)) * len(readers)))
             right = ss.battery_replies(inline[0], inline[2], resp)
             self.assertEqual(ss.differences(left, right), [], '%s mode, RESP%d: a server with %d compute threads answers differently from one without' % (mode, resp, THREADS))
 
@@ -187,12 +194,14 @@ class Twins(Base):
 class Pairs(Base):
     def check(self, mode, **options):
         s, c, readers = self.loaded(mode, **options)
+        before = vs.compute(c, mode)
         with ss.Unindexed(s, mode, SEED) as noise:
             for resp in ss.RESPS:
                 plain = ss.battery_replies(s, readers, resp)
                 wrapped = ss.battery_replies(s, readers, resp, wrapped=True)
                 self.assertEqual(ss.differences(plain, wrapped), [], '%s mode, RESP%d: a request inside MULTI and EXEC answers differently' % (mode, resp))
         self.assertGreater(noise.count, 0)
+        self.assertEqual(self.moved(c, before, mode)[:4], self.jobs(len(eligible(mode)) * len(readers))[:4])
         return c
 
     def test_a_transaction_answers_like_a_plain_request_beside_writes_to_other_keys(self):

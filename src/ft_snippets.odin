@@ -239,8 +239,8 @@ search_snippet_matches :: proc(c: ^Conn, page: ^Search_Page_View, index: ^Search
 	options.track_matches = true
 	options.view = &view.view
 	options.builtin_patterns = true
-	for data in view.view.indexes {
-		result, problem, query_error := search_walk_query(walker, .Highlight, view, data, request.snippet.parsed, options)
+	for data, ordinal in view.view.indexes {
+		result, problem, query_error := search_walk_query(walker, .Highlight, view, ordinal, request.snippet.parsed, options)
 		if problem == .None && search_deadline_reached(&view.state) {
 			problem = .Timeout
 		}

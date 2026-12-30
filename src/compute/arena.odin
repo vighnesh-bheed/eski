@@ -113,8 +113,19 @@ arena_take :: proc "contextless" (a: ^Arena, size, alignment: int, zero: bool) -
 }
 
 @(private = "file")
+arena_holds_apart :: proc "contextless" (a: ^Arena, memory: rawptr) -> bool {
+	wanted := arena_header(memory)
+	for block := a.blocks; block != nil; block = block.next {
+		if block == wanted {
+			return block.size != size_of(Arena_Block) + ARENA_BLOCK
+		}
+	}
+	return false
+}
+
+@(private = "file")
 arena_release :: proc "contextless" (a: ^Arena, memory: rawptr, size: int) {
-	if memory == nil || size < ARENA_APART {
+	if memory == nil || (size < ARENA_APART && (size != 0 || !arena_holds_apart(a, memory))) {
 		return
 	}
 	block := arena_header(memory)
