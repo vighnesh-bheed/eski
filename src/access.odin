@@ -141,10 +141,8 @@ Access_Vis_Slot :: struct {
 	live:   bool,
 }
 
-@(private = "file")
 access_vis_slots: [ACCESS_VIS_SLOTS]Access_Vis_Slot
 
-@(private = "file")
 access_vis_where: [dynamic]u8
 
 @(private = "file")

@@ -454,18 +454,20 @@ ft_direct_counts :: proc(plan: ^FT_Direct, state: ^Search_Query_State) -> (rows:
 	return ft_groups_finish(groups[:], step), "", true
 }
 
-ft_direct_run :: proc(c: ^Conn, index: ^Search_Index, view: ^Search_Query_View, pipeline: ^FT_Pipeline, parsed: ^fq.Parsed, options: fi.Execute_Options, data: ^fi.Index, plan: ^FT_Direct) -> (result: FT_Pipeline_Result, truncated: bool, status: FT_Direct_Status) {
-	opts := options
-	opts.view = &view.view
-	opts.builtin_patterns = true
+ft_direct_probes :: #force_inline proc(plan: ^FT_Direct, parsed: ^fq.Parsed) -> bool {
+	return plan.counting && plan.prefix == 0 && parsed.query.root != fq.NO_NODE && fq.node_get(&parsed.query, parsed.query.root).kind == .Wildcard
+}
+
+ft_direct_run :: proc(c: ^Conn, index: ^Search_Index, view: ^Search_Query_View, pipeline: ^FT_Pipeline, parsed: ^fq.Parsed, options: fi.Execute_Options, data: ^fi.Index, plan: ^FT_Direct, walker: ^Search_Walker) -> (result: FT_Pipeline_Result, truncated: bool, status: FT_Direct_Status) {
+	opts := search_collect_options(view, options)
 	state := &view.state
 	rows: []FT_Row
 	err: string
 	done := false
-	if plan.counting && plan.prefix == 0 && parsed.query.root != fq.NO_NODE && fq.node_get(&parsed.query, parsed.query.root).kind == .Wildcard {
+	if ft_direct_probes(plan, parsed) {
 		probe := opts
 		probe.limit = 0
-		counted, problem, query_error := fi.execute(data, parsed, probe)
+		counted, problem, query_error := search_walk_query(walker, .Probe, view, data, parsed, probe)
 		if problem == .None && search_deadline_reached(state) {
 			problem = .Timeout
 		}
@@ -503,7 +505,7 @@ ft_direct_run :: proc(c: ^Conn, index: ^Search_Index, view: ^Search_Query_View, 
 		}
 	}
 	if !done {
-		found, problem, query_error := fi.execute(data, parsed, opts)
+		found, problem, query_error := search_walk_query(walker, .Direct, view, data, parsed, opts)
 		if problem == .None && search_deadline_reached(state) {
 			problem = .Timeout
 		}

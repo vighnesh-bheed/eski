@@ -13,34 +13,61 @@ FT_Hybrid_Hit :: struct {
 	text_score, vector_score: f64,
 }
 
+FT_Hybrid_Prepared :: struct {
+	view:    Search_Query_View,
+	index:   ^Search_Index,
+	req:     FT_Hybrid_Request,
+	parsed:  ^fq.Parsed,
+	exec:    fi.Execute_Options,
+	started: u64,
+}
+
 cmd_ft_hybrid :: proc(c: ^Conn, argv: [][]u8) {
-	started := mono_posix_ns()
+	ft_hybrid_command(c, argv, nil)
+}
+
+ft_hybrid_command :: proc(c: ^Conn, argv: [][]u8, walker: ^Search_Walker, plan: ^Search_Walk_Plan = nil) {
+	p: FT_Hybrid_Prepared
+	defer ft_hybrid_close(&p)
+	if ft_hybrid_prepare(c, argv, &p, plan) {
+		ft_hybrid_finish(c, &p, walker)
+	}
+}
+
+ft_hybrid_close :: proc(p: ^FT_Hybrid_Prepared) {
+	fq.parsed_destroy(p.req.vector.filter)
+	fq.parsed_destroy(p.parsed)
+	search_query_view_close(&p.view)
+}
+
+ft_hybrid_prepare :: proc(c: ^Conn, argv: [][]u8, p: ^FT_Hybrid_Prepared, plan: ^Search_Walk_Plan = nil) -> bool {
+	p.started = mono_posix_ns()
 	reader := search_scope()
-	index := search_query_index(c, string(argv[1]), reader)
-	if index == nil {
-		return
+	p.index = search_query_index(c, string(argv[1]), reader)
+	if p.index == nil {
+		return false
 	}
-	req: FT_Hybrid_Request
-	if err := ft_hybrid_parse(argv[2:], &req); err != "" {
+	index := p.index
+	req := &p.req
+	if err := ft_hybrid_parse(argv[2:], req); err != "" {
 		reply_error(c, err)
-		return
+		return false
 	}
-	view: Search_Query_View
-	defer search_query_view_close(&view)
-	if !search_query_view_open(&view, index, reader, req.pipeline.search.timeout_ms) {
+	view := &p.view
+	if !search_query_view_open(view, index, reader, req.pipeline.search.timeout_ms) {
 		reply_error(c, SEARCH_OUT_OF_MEMORY)
-		return
+		return false
 	}
 	data := view.view.indexes[0]
 	field, found := fi.field_index(data, req.field)
 	if !found {
 		reply_error(c, ft_error("SEARCH_SYNTAX Unknown field `", req.field, "`"))
-		return
+		return false
 	}
 	vector_field := &data.definition.fields[field]
 	if vector_field.kind != .Vector {
 		reply_error(c, ft_error("SEARCH_SYNTAX Expected a VECTOR field `", req.field, "`"))
-		return
+		return false
 	}
 	opts := req.pipeline.search.query_options
 	found = false
@@ -53,37 +80,37 @@ cmd_ft_hybrid :: proc(c: ^Conn, argv: [][]u8) {
 	}
 	if !found {
 		reply_error(c, ft_error("SEARCH_PARAM_NOT_FOUND Parameter not found `", req.parameter, "`"))
-		return
+		return false
 	}
 	if count, expected := len(req.vector.blob), fi.field_vector_bytes(data, field); count != expected {
 		reply_error(c, fmt.tprintf("SEARCH_QUERY_BAD Error parsing vector similarity query: query vector blob size (%d) does not match index's expected size (%d).", count, expected))
-		return
+		return false
 	}
 	if !fi.vector_query_accepts(vector_field.vector, req.vector.ef_runtime != 0, req.vector.epsilon != 0) {
 		reply_error(c, "SEARCH_OPTION_INVALID Invalid option (Error parsing vector similarity parameters)")
-		return
+		return false
 	}
 	req.vector.field = field
-	parsed, problem := fi.parse(data, req.query, opts)
-	defer fq.parsed_destroy(parsed)
+	problem: fq.Error
+	p.parsed, problem = fi.parse(data, req.query, opts)
 	if problem.code != .None {
 		reply_error(c, fq.error_reply(problem, context.temp_allocator))
-		return
+		return false
 	}
-	if search_knn(parsed) != nil {
+	if search_knn(p.parsed) != nil {
 		reply_error(c, "SEARCH_OPTION_INVALID Query is not supported")
-		return
+		return false
 	}
-	defer fq.parsed_destroy(req.vector.filter)
 	if req.has_filter {
 		req.vector.filter, problem = fi.parse(data, req.filter, opts)
 		if problem.code != .None {
 			reply_error(c, fq.error_reply(problem, context.temp_allocator))
-			return
+			return false
 		}
 	}
 	search_note_dialect(index, opts.dialect)
-	exec := req.pipeline.search.execute_options
+	exec := &p.exec
+	exec^ = req.pipeline.search.execute_options
 	exec.view = &view.view
 	exec.builtin_patterns = true
 	exec.unscored_tags = true
@@ -92,9 +119,28 @@ cmd_ft_hybrid :: proc(c: ^Conn, argv: [][]u8) {
 		exec.limit = req.fusion.window
 	}
 	when ODIN_TEST {
-		search_route_note(c, &view, exec.scorer_kind, parsed, req.vector.filter, req.vector.field)
+		search_route_note(c, view, exec.scorer_kind, p.parsed, req.vector.filter, req.vector.field)
 	}
-	text_docs, _, warn, good := search_collect(c, &view, parsed, exec, nil)
+	if plan != nil {
+		search_walk_plan_begin(plan, index, &req.pipeline.search.query_options)
+		walked := search_collect_options(view, exec^)
+		for _, i in view.view.indexes {
+			search_walk_plan_add(plan, .Query, i, view, p.parsed, walked, 0)
+		}
+		for part, i in view.view.indexes {
+			vector := req.vector
+			ft_hybrid_vector_widen(part, &vector)
+			search_walk_plan_add(plan, .Vector, i, view, vector.filter, exec^, 0, &vector)
+		}
+	}
+	return true
+}
+
+ft_hybrid_finish :: proc(c: ^Conn, p: ^FT_Hybrid_Prepared, walker: ^Search_Walker) {
+	index := p.index
+	req := &p.req
+	view := &p.view
+	text_docs, _, warn, good := search_collect(c, view, p.parsed, p.exec, nil, walker)
 	if !good {
 		return
 	}
@@ -103,23 +149,23 @@ cmd_ft_hybrid :: proc(c: ^Conn, argv: [][]u8) {
 		doc.sort = {true, doc.score, ""}
 	}
 	search_rows_first(text_docs, len(text_docs) if req.pipeline.cursor.enabled else req.fusion.window, &sort)
-	vectors, valid := ft_hybrid_collect_vector(c, &view, &req, exec)
+	vectors, valid := ft_hybrid_collect_vector(c, view, req, p.exec, walker)
 	if !valid {
 		return
 	}
 	if req.pipeline.cursor.enabled {
-		if ft_hybrid_start_cursors(c, index, &req, text_docs, vectors, &view.state, warn) && index.uses < max(i64) {
+		if ft_hybrid_start_cursors(c, index, req, text_docs, vectors, &view.state, warn) && index.uses < max(i64) {
 			index.uses += 1
 		}
 		return
 	}
-	fused := ft_hybrid_fuse(&req, text_docs, vectors)
+	fused := ft_hybrid_fuse(req, text_docs, vectors)
 	ordered := !req.pipeline.no_sort || ft_pipeline_has_limit(&req.pipeline)
 	if ordered {
 		ft_hybrid_sort(fused)
 	}
 	known := make(map[string]bool, context.temp_allocator)
-	rows, err := ft_hybrid_rows(index, &req, fused, &known, view.state.now)
+	rows, err := ft_hybrid_rows(index, req, fused, &known, view.state.now)
 	if err != "" {
 		reply_error(c, err)
 		return
@@ -136,8 +182,8 @@ cmd_ft_hybrid :: proc(c: ^Conn, argv: [][]u8) {
 	if index.uses < max(i64) {
 		index.uses += 1
 	}
-	search_profile_note(c, &parsed.query, min(req.fusion.window, len(text_docs)), len(text_docs), warn, false, result.loaded)
-	elapsed := f64(mono_posix_ns()-started) / 1e6 if !labels_on || access.top else 0
+	search_profile_note(c, &p.parsed.query, min(req.fusion.window, len(text_docs)), len(text_docs), warn, false, result.loaded)
+	elapsed := f64(mono_posix_ns()-p.started) / 1e6 if !labels_on || access.top else 0
 	profile := c.search_profile
 	if c.resp < RESP3 && profile != nil {
 		reply_array(c, 9)
@@ -174,16 +220,20 @@ cmd_ft_hybrid :: proc(c: ^Conn, argv: [][]u8) {
 	}
 }
 
-ft_hybrid_collect_vector :: proc(c: ^Conn, view: ^Search_Query_View, req: ^FT_Hybrid_Request, opts: fi.Execute_Options) -> ([]Search_Row, bool) {
+ft_hybrid_vector_widen :: #force_inline proc(data: ^fi.Index, vector: ^fi.Hybrid_Vector) {
+	if labels_on && !vector.range && fi.vector_has(data.definition.fields[vector.field].vector, .Exhaustive) {
+		vector.k = max(vector.k, fi.vector_count(data, vector.field))
+	}
+}
+
+ft_hybrid_collect_vector :: proc(c: ^Conn, view: ^Search_Query_View, req: ^FT_Hybrid_Request, opts: fi.Execute_Options, walker: ^Search_Walker) -> ([]Search_Row, bool) {
 	local_opts := opts
 	out := make([dynamic]Search_Row, context.temp_allocator)
 	for data in view.view.indexes {
 		found := make([dynamic]fi.Vector_Hit, context.temp_allocator)
 		vector := req.vector
-		if labels_on && !vector.range && fi.vector_has(data.definition.fields[vector.field].vector, .Exhaustive) {
-			vector.k = max(vector.k, fi.vector_count(data, vector.field))
-		}
-		err, problem := fi.vector_branch(data, &vector, &local_opts, &found)
+		ft_hybrid_vector_widen(data, &vector)
+		err, problem := search_walk_vector(walker, view, data, &vector, &local_opts, &found)
 		if err == .None && search_deadline_reached(&view.state) {
 			err = .Timeout
 		}

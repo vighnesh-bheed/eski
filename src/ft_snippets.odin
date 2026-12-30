@@ -139,12 +139,11 @@ search_snippet_defer :: proc(request: ^Search_Request, parsed: ^fq.Parsed, knn: 
 	request.execute_options.track_matches = false
 	request.snippet.deferred = true
 	request.snippet.parsed = parsed
-	search_deadline_carry = {true, 0}
 }
 
-search_snippet_deadline :: proc(request: ^Search_Request) {
-	carried := search_deadline_carry
-	search_deadline_carry = {}
+search_snippet_deadline :: proc(request: ^Search_Request, carry: ^Search_Deadline_Carry) {
+	carried := carry^
+	carry^ = {}
 	request.snippet.deadline = 0
 	timeout := u64(request.timeout_ms.? or_else ft_config_numbers[.Timeout])
 	if timeout == 0 {
@@ -216,7 +215,7 @@ search_page_ids :: proc(page: ^Search_Page_View, rows: []Search_Row) {
 	page.view.view.accept = search_page_accept
 }
 
-search_snippet_matches :: proc(c: ^Conn, page: ^Search_Page_View, index: ^Search_Index, request: ^Search_Request, rows: []Search_Row) -> bool {
+search_snippet_matches :: proc(c: ^Conn, page: ^Search_Page_View, index: ^Search_Index, request: ^Search_Request, rows: []Search_Row, walker: ^Search_Walker = nil) -> bool {
 	a := context.temp_allocator
 	view := &page.view
 	search_work_note(.Second_Passes)
@@ -241,7 +240,7 @@ search_snippet_matches :: proc(c: ^Conn, page: ^Search_Page_View, index: ^Search
 	options.view = &view.view
 	options.builtin_patterns = true
 	for data in view.view.indexes {
-		result, problem, query_error := fi.execute(data, request.snippet.parsed, options)
+		result, problem, query_error := search_walk_query(walker, .Highlight, view, data, request.snippet.parsed, options)
 		if problem == .None && search_deadline_reached(&view.state) {
 			problem = .Timeout
 		}

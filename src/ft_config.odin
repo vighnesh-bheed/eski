@@ -51,6 +51,7 @@ ft_config_numbers := [FT_Config_Option]i64{
 	.Tanh_Factor = 4,
 }
 ft_config_scorer: fi.Scorer_Kind
+ft_config_generation: u64
 
 ft_config_search_options :: proc(out: ^Search_Request) {
 	out.query_options.dialect = int(ft_config_numbers[.Dialect])
@@ -144,6 +145,7 @@ ft_config_set :: proc(option: FT_Config_Option, arg: []u8) -> string {
 			return "SEARCH_VALUE_BAD Invalid default scorer value"
 		}
 		ft_config_scorer = kind
+		ft_config_generation += 1
 		return ""
 	}
 	value, valid := search_number(arg)
@@ -168,6 +170,7 @@ ft_config_set :: proc(option: FT_Config_Option, arg: []u8) -> string {
 	if option == .Max_Expansions || option == .Max_Prefix_Expansions {
 		ft_config_numbers[.Max_Expansions], ft_config_numbers[.Max_Prefix_Expansions] = value, value
 	}
+	ft_config_generation += 1
 	return ""
 }
 

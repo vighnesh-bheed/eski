@@ -93,9 +93,6 @@ Search_Deadline_Carry :: struct {
 }
 
 @(thread_local)
-search_deadline_carry: Search_Deadline_Carry
-
-@(thread_local)
 search_deadline_seen: [2]u64
 
 search_deadline_sampled :: proc(ctx: rawptr) -> bool {
@@ -107,8 +104,8 @@ search_deadline_sampled :: proc(ctx: rawptr) -> bool {
 	due := state.checks % SEARCH_DEADLINE_STRIDE == 0
 	state.checks += 1
 	if due || search_order_whole() {
-		if search_deadline_carry.armed {
-			search_deadline_carry = {false, state.deadline}
+		if state.carry.armed {
+			state.carry = {false, state.deadline}
 			when ODIN_TEST {
 				search_deadline_seen[0] = state.deadline
 			}

@@ -11,7 +11,7 @@ import ow "owner"
 scope_fixture_open :: proc(t: ^testing.T, owners: bool) {
 	access_init()
 	lb.config_destroy(&label_scheme)
-	lb.table_destroy(&label_table)
+	label_table_drop()
 	lb.config_init(&label_scheme)
 	for name in ([]string{"U", "C", "S"}) {
 		testing.expect_value(t, lb.config_add_level(&label_scheme, name), lb.Config_Error.None)
@@ -37,7 +37,7 @@ scope_fixture_close :: proc() {
 	owners_on = false
 	label_scheme_labelled = false
 	lb.config_destroy(&label_scheme)
-	lb.table_destroy(&label_table)
+	label_table_drop()
 	lb.config_default(&label_scheme)
 	lb.table_init(&label_table)
 	access_scheme_changed()

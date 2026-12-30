@@ -464,7 +464,7 @@ acl_static_command_and_category_names_are_borrowed :: proc(t: ^testing.T) {
 at_scheme_open :: proc(t: ^testing.T) {
 	access_init()
 	lb.config_destroy(&label_scheme)
-	lb.table_destroy(&label_table)
+	label_table_drop()
 	lb.config_init(&label_scheme)
 	for name in ([]string{"U", "C", "S"}) {
 		testing.expect_value(t, lb.config_add_level(&label_scheme, name), lb.Config_Error.None)
@@ -483,7 +483,7 @@ at_scheme_close :: proc() {
 	labels_on = false
 	owners_on = false
 	lb.config_destroy(&label_scheme)
-	lb.table_destroy(&label_table)
+	label_table_drop()
 	lb.config_default(&label_scheme)
 	lb.table_init(&label_table)
 	access_scheme_changed()
