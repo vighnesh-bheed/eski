@@ -3,6 +3,7 @@ package main
 import "base:intrinsics"
 import "base:runtime"
 import "core:fmt"
+import "core:strings"
 import "core:sys/linux"
 import "core:thread"
 import cp "compute"
@@ -117,6 +118,82 @@ lifecycle_pool_check :: proc() {
 	fmt.println("POOL|parked_callbacks_alive|joined_before_free|resume_hooks|accepted_completed")
 }
 
+lifecycle_search_client :: proc() -> (c: ^Conn, peer: linux.Fd) {
+	pair: [2]linux.Fd
+	assert(linux.pipe2(&pair, {.NONBLOCK, .CLOEXEC}) == .NONE)
+	c = conn_allocate(pair[1], .Redis)
+	conn_register(c)
+	return c, pair[0]
+}
+
+lifecycle_search_run :: proc(c: ^Conn, args: ..string) -> string {
+	argv := make([][]u8, len(args), context.temp_allocator)
+	for arg, i in args {
+		argv[i] = transmute([]u8)strings.clone(arg, context.temp_allocator)
+	}
+	c.wpos, c.wlen = 0, 0
+	assert(execute_guarded(c, argv))
+	return string(c.wbuf[:c.wlen])
+}
+
+lifecycle_search_check :: proc() {
+	request := [?]string{"FT.SEARCH", "life", "alpha", "NOCONTENT", "LIMIT", "0", "100", "TIMEOUT", "0"}
+	update_clock()
+	db_init()
+	block_init()
+	argv_init()
+	commands_init()
+	acl_startup()
+	srv.conns = make([dynamic]^Conn, 64)
+	epfd, problem := linux.epoll_create1({.FDCLOEXEC})
+	assert(problem == .NONE)
+	srv.epfd = epfd
+	writer, writer_peer := lifecycle_search_client()
+	reader, reader_peer := lifecycle_search_client()
+	assert(lifecycle_search_run(writer, "FT.CREATE", "life", "PREFIX", "1", "life:", "SCHEMA", "t", "TEXT") == "+OK\r\n")
+	for i in 0 ..< 2 * SEARCH_THREAD_MIN_DOCUMENTS {
+		assert(lifecycle_search_run(writer, "HSET", fmt.tprintf("life:%d", i), "t", "alpha" if i % 2 == 0 else "beta") == ":1\r\n")
+	}
+	compute_threads = 1
+	compute_start()
+	assert(cp.active_workers(&compute_pool) == 1)
+	for round in 0 ..< 2 {
+		assert(lifecycle_search_run(reader, ..request[:]) == "")
+		task := cast(^Search_Task)reader.compute
+		assert(task != nil && task.kind == .Search && search_reading == 1)
+		compute_before_fork()
+		assert(cp.active_workers(&compute_pool) == 0 && !cp.reading(&task.job))
+		assert(reader.wlen == 0 && search_reading == 1 && task.memos[0].ready)
+		if round == 1 {
+			assert(lifecycle_search_run(writer, "HSET", "life:0", "t", "beta") == ":0\r\n")
+			assert(search_reading == 0)
+		}
+		compute_threads = 0
+		expected := strings.clone(lifecycle_search_run(writer, ..request[:]), context.temp_allocator)
+		compute_threads = 1
+		assert(strings.contains(expected, "life:0\r\n") == (round == 0) && strings.contains(expected, "life:2\r\n"))
+		compute_tick()
+		assert(cp.active_workers(&compute_pool) == 1 && reader.compute == nil && search_reading == 0)
+		reply: [4096]u8
+		size, unread := linux.read(reader_peer, reply[:])
+		assert(unread == .NONE && string(reply[:size]) == expected)
+		assert(compute_completed == i64(round + 1) && compute_redone == i64(round))
+	}
+	assert(lifecycle_search_run(reader, ..request[:]) == "")
+	assert(reader.compute != nil && search_reading == 1)
+	compute_shutdown()
+	assert(reader.compute == nil && reader.wlen == 0 && search_reading == 0)
+	assert(compute_pending == 0 && compute_reserved == 0 && compute_cancelled == 1 && cp.completion_fd(&compute_pool) == -1)
+	compute_threads = 0
+	conn_close(reader)
+	conn_close(writer)
+	linux.close(reader_peer)
+	linux.close(writer_peer)
+	linux.close(epfd)
+	srv.epfd = 0
+	fmt.println("SEARCH|joined_before_fork|pinned_until_published|repeated_after_a_write|dropped_at_shutdown")
+}
+
 lifecycle_fork_check :: proc() {
 	assert(pthread_atfork(lifecycle_prepare, lifecycle_parent, lifecycle_child) == 0)
 	change_log_dir = string(runtime_getenv("ESKI_LIFECYCLE_CHANGE_LOG"))
@@ -173,6 +250,7 @@ lifecycle_original_mask: linux.Sig_Set
 main :: proc() {
 	config_init()
 	lifecycle_pool_check()
+	lifecycle_search_check()
 	cfg.syslog_enabled = true
 	cfg.syslog_ident = "eski-lifecycle-owned-probe"
 	runtime_operations_init()
