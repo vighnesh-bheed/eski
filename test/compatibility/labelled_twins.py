@@ -830,6 +830,98 @@ class ChargeCheck(Base):
         self.check_mode('both')
 
 
+SEARCH_SCHEMA = ('g', 'TAG', 'SORTABLE', 's', 'TEXT', 'NOSTEM', 'SORTABLE', 'n', 'NUMERIC', 'SORTABLE',
+                 'k', 'NUMERIC', 'SORTABLE', 'NOINDEX', 'u', 'TAG', 'SORTABLE', 'NOINDEX')
+SEARCH_PIPELINES = (
+    ('GROUPBY', 1, '@g', 'REDUCE', 'COUNT', 0, 'AS', 'c', 'REDUCE', 'SUM', 1, '@n', 'AS', 'sum', 'REDUCE', 'TOLIST', 1, '@u', 'AS', 'l'),
+    ('LOAD', 3, '@s', '@k', '@u', 'SORTBY', 4, '@n', 'DESC', '@s', 'ASC', 'MAX', 500),
+    ('APPLY', '@n + @k', 'AS', 'x', 'FILTER', '@x > 5', 'SORTBY', 2, '@x', 'ASC', 'MAX', 500),
+)
+SEARCH_KEYS = 90
+
+
+def search_values(i, word):
+    return ('g', '%s%d' % (word, i % 7), 's', '%s title %d' % (word.title(), i % 11), 'n', i % 13, 'k', i, 'u', '%s-%d' % (word, i))
+
+
+def search_hidden_step(w, hide, i):
+    for k, h in enumerate(hide):
+        keys = ['tw:%d' % i] if k == 0 else []
+        keys.append('tw:hidden%d-%d' % (k, i))
+        for key in keys:
+            w.call(*h, 'HSET', key, *search_values(i * 5 + k, 'hidden%d' % k))
+            w.call(*h, 'HSET', key, *search_values(i * 3 + k, 'again%d' % k))
+        if i % 3 == 0:
+            w.call(*h, 'DEL', keys[-1])
+
+
+def search_hidden(mode):
+    return [scope for scope in HIDDEN[mode] if ('owner', scope[1]) not in QUOTA_FIGURES[mode]]
+
+
+def search_workload(rig, hidden, other=False):
+    mode = rig.mode
+    w = rig.world()
+    w.call(*w.p(VISIBLE[mode][0]), 'FT.CREATE', 'tw', 'PREFIX', 1, 'tw:', 'SCHEMA', *SEARCH_SCHEMA)
+    visible = [sl.at(mode, *scope) for scope in QUOTA_VISIBLE[mode]]
+    hide = [sl.at(mode, *scope) for scope in hidden]
+    for i in range(SEARCH_KEYS):
+        search_hidden_step(w, hide, i)
+        for r in visible:
+            w.call(*r, 'HSET', 'tw:%d' % i, *search_values(i, 'seen'))
+            if i % 4 == 0:
+                w.call(*r, 'HSET', 'tw:%d' % i, *search_values(i + 1, 'seen'))
+    if other:
+        w.call(*visible[0], 'HSET', 'tw:1', 'u', 'a value nothing else holds')
+
+
+def search_figures(rig):
+    p = sl.at(rig.mode, *MEMORY_READER[rig.mode])
+    row = rig.reader.call(*p, 'FT.INFO', 'tw')
+    out = {'info': dict(zip(row[::2], row[1::2])), 'quota': quota_figures(rig)}
+    for i, pipeline in enumerate(SEARCH_PIPELINES):
+        out['reply %d' % i] = rig.reader.call(*p, 'FT.AGGREGATE', 'tw', '*', *pipeline)
+    return out
+
+
+class SearchTwins(Base):
+    def check_mode(self, mode):
+        a, b, c = (Rig(self, name + mode, mode) for name in ('sa-', 'sb-', 'sc-'))
+        search_workload(a, ())
+        search_workload(b, search_hidden(mode))
+        search_workload(c, search_hidden(mode), other=True)
+        rigs = [a, b, c]
+        if search_hidden(mode) != HIDDEN[mode]:
+            rigs.append(Rig(self, 'sd-' + mode, mode))
+            search_workload(rigs[-1], HIDDEN[mode])
+        for what in ('on the running twins', 'after a restart from the log'):
+            seen = search_figures(a)
+            self.assertEqual(seen['info']['num_docs'], SEARCH_KEYS * len(QUOTA_VISIBLE[mode]))
+            self.assertTrue(all(reply[0] for name, reply in seen.items() if name.startswith('reply')))
+            self.same(seen, search_figures(b), 'search replies and figures %s (%s)' % (what, mode))
+            self.same(quota_answers(a, seen['quota']), quota_answers(b, seen['quota']), 'answers at the quota edge %s (%s)' % (what, mode))
+            for rig in rigs[3:]:
+                own = search_figures(rig)
+                self.assertGreater(own.pop('quota'), seen['quota'], what)
+                self.same({name: value for name, value in seen.items() if name != 'quota'}, own, 'search replies and figures beside own hidden documents %s (%s)' % (what, mode))
+            other = search_figures(c)
+            for name in ('quota', 'reply 0', 'reply 1'):
+                self.assertNotEqual(other[name], seen[name], 'a visible value moves nothing in %s %s (%s)' % (name, what, mode))
+            for name in ('doc_table_size_mb', 'total_index_memory_sz_mb'):
+                self.assertGreater(float(other['info'][name]), float(seen['info'][name]), '%s %s (%s)' % (name, what, mode))
+            for rig in rigs:
+                rig.bounce()
+
+    def test_label_only_sortable_values_show_a_reader_nothing_of_hidden_documents(self):
+        self.check_mode('labels')
+
+    def test_owner_only_sortable_values_show_a_user_nothing_of_other_users(self):
+        self.check_mode('owners')
+
+    def test_both_sortable_values_show_a_reader_and_a_user_nothing_of_hidden_documents(self):
+        self.check_mode('both')
+
+
 EXPIRY_FILL_DBS = 4
 EXPIRY_FILL_KEYS = 40000
 EXPIRY_HZ = 500

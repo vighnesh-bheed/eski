@@ -243,6 +243,107 @@ class SearchQuota(unittest.TestCase):
         self.assertEqual(c.call(*LABEL, 'GET', 'key'), b'new')
         self.assertLess(c.call(*LABEL_TOP, 'LABEL', 'QUOTA', 'C')[1], held)
 
+    def sorted_document(self, i, word='own'):
+        return ('g', '%s %d' % (word, i % 9), 'n', i, 'title', '%s Title %d' % (word, i), 'body', 'token')
+
+    def sorted_charge(self, documents):
+        columns = {name: set() for name in ('g', 'title')}
+        for row in documents:
+            for name, value in zip(row[::2], row[1::2]):
+                if name in columns:
+                    columns[name].add(value)
+        return 3 * 16 * len(documents) + sum(256 + 4 * len(value) for values in columns.values() for value in values)
+
+    def test_sortable_values_are_charged_by_content_and_refuse_the_same_write(self):
+        plain = ('g', 'TAG', 'n', 'NUMERIC', 'title', 'TEXT', 'NOSTEM', 'body', 'TEXT', 'NOSTEM')
+        kept = ('g', 'TAG', 'SORTABLE', 'n', 'NUMERIC', 'SORTABLE', 'title', 'TEXT', 'NOSTEM', 'SORTABLE', 'body', 'TEXT', 'NOSTEM')
+        lasting = ('--appendonly', 'yes', '--save', '3600 1', '--enable-debug-command', 'yes')
+        for mode in ('labels', 'both'):
+            with self.subTest(mode=mode):
+                top = sl.top(mode)
+                scope, hidden, shared = ((LABEL, sl.at('labels', 'S'), sl.at('labels', 'U')) if mode == 'labels' else
+                                         (sl.at('both', 'C', 'one'), sl.at('both', 'C', 'two'), sl.at('both', 'U')))
+                quota = (*top, 'LABEL', 'QUOTA', 'C') if mode == 'labels' else (*top, 'OWNERS', 'QUOTA', 'one')
+                nodes = [self.server(mode, lasting) for _ in range(3)]
+                clients = [c for _, c in nodes]
+
+                def used(c):
+                    return c.call(*top, 'LABEL', 'QUOTA', 'C')[1] if mode == 'labels' else mapping(c.call(*top, 'OWNERS', 'INFO', 'one'))[b'bytes']
+
+                for c, schema in zip(clients, (kept, kept, plain)):
+                    self.assertEqual(create(c, scope=shared, schema=schema), 'OK')
+                rows = [self.sorted_document(i) for i in range(40)]
+                for i in range(60):
+                    clients[1].call(*hidden, 'HSET', f'item:h{i}', *self.sorted_document(i, 'hidden'))
+                for c in clients:
+                    for i, row in enumerate(rows):
+                        c.call(*scope, 'HSET', f'item:{i}', *row)
+                for i in reversed(range(40)):
+                    clients[1].call(*scope, 'HSET', f'item:{i}', *self.sorted_document(i + 100))
+                    if i % 3 == 0:
+                        clients[1].call(*scope, 'DEL', f'item:{i}')
+                    clients[1].call(*scope, 'HSET', f'item:{i}', *rows[i])
+                charges = [used(c) for c in clients]
+                self.assertEqual(charges[0], charges[1])
+                self.assertEqual(charges[0] - charges[2], self.sorted_charge(rows))
+                sizes = [byte_total(c, scope) for c in clients]
+                self.assertEqual(sizes[0], sizes[1])
+                self.assertAlmostEqual(sizes[0] - sizes[2], self.sorted_charge(rows), delta=16)
+                self.assertGreater(byte_total(clients[0], top), 0)
+                self.assertLessEqual(byte_total(clients[0], top), sizes[0])
+                refused = []
+                for c in clients[:2]:
+                    self.assertEqual(c.call(*quota, 'LIMIT', charges[0] + 4000), 'OK')
+                    for i in range(40, 80):
+                        try:
+                            c.call(*scope, 'HSET', f'item:{i}', *self.sorted_document(i))
+                        except ServerError as error:
+                            self.assertIn('quota', str(error))
+                            refused.append(i)
+                            break
+                    self.assertEqual(c.call(*quota, 'LIMIT', 0), 'OK')
+                self.assertEqual(len(refused), 2)
+                self.assertEqual(refused[0], refused[1])
+                self.assertGreater(refused[0], 40)
+                for node, c in enumerate(clients[:2]):
+                    before = used(c), byte_total(c, scope)
+                    self.assertEqual(c.call(*top, 'DEBUG', 'RELOAD'), 'OK')
+                    self.assertEqual((used(c), byte_total(c, scope)), before, 'after DEBUG RELOAD')
+                    server = nodes[node][0]
+                    server.stop()
+                    c = self.up(server)
+                    sl.indexed(c, 'items', scope)
+                    self.assertEqual((used(c), byte_total(c, scope)), before, 'after a restart from the append-only file')
+                    server.stop()
+
+    def test_sortable_charges_survive_a_restart_from_a_snapshot(self):
+        for mode, scope, above in (('labels', LABEL, LABEL_TOP), ('both', sl.at('both', 'C', 'one'), sl.at('both', 'S//A/B', 'one'))):
+            with self.subTest(mode=mode):
+                top = sl.top(mode)
+                server, c = self.server(mode, ('--save', '3600 1'))
+                schema = ('g', 'TAG', 'SORTABLE', 'n', 'NUMERIC', 'SORTABLE', 'NOINDEX', 'title', 'TEXT', 'SORTABLE', 'NOINDEX')
+                self.assertEqual(create(c, scope=scope, schema=schema), 'OK')
+                for i in range(300):
+                    c.call(*scope, 'HSET', f'item:{i * 7 % 120}', *self.sorted_document(i))
+                    if i % 5 == 0:
+                        c.call(*scope, 'DEL', f'item:{i * 11 % 120}')
+                before = byte_total(c, scope)
+                self.assertLessEqual(byte_total(c, above), before)
+                self.assertEqual(c.call(*top, 'SAVE'), 'OK')
+                server.kill()
+                c = self.up(server)
+                sl.indexed(c, 'items', scope)
+                self.assertEqual(byte_total(c, scope), before)
+                self.assertLessEqual(byte_total(c, above), before)
+
+    def test_a_scheme_is_refused_while_an_index_exists(self):
+        _, c = self.server()
+        self.assertEqual(create(c, schema=('n', 'NUMERIC', 'SORTABLE')), 'OK')
+        for setting in (('label-levels', 'U,C,S'), ('owners', 'yes')):
+            with self.assertRaisesRegex(ServerError, 'needs a server without keys'):
+                c.call('CONFIG', 'SET', *setting)
+        self.assertEqual(c.call('FT._LIST'), ['items'])
+
     def test_plain_maxmemory_uses_real_allocations_and_leaves_no_definition(self):
         _, c = self.server()
         dim = 1 << 16

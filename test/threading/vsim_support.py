@@ -62,7 +62,7 @@ REPORT_MARKS = ('WARNING: ThreadSanitizer', 'ERROR: AddressSanitizer', 'ERROR: L
                 'a vector set changed while a search read it', 'a vector set write ran on a compute worker',
                 'a vector set was changed off the coordinator', 'a search index write ran on a compute worker',
                 'a search index was changed off the coordinator', 'a search index changed while a search read it',
-                'search job audit:')
+                'search job audit:', 'search store audit:', 'search liveness audit:')
 
 
 class Server(support.Server):

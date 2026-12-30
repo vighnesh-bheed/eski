@@ -78,7 +78,6 @@ order_both :: proc(t: ^testing.T, c: ^Conn, handler: Command_Proc, args: []strin
 	return whole, part
 }
 
-@(private = "file")
 order_cursor_id :: proc(reply: string) -> (string, i64) {
 	at := strings.last_index(reply, ":")
 	if at < 0 {
@@ -1389,7 +1388,6 @@ order_store_setup :: proc(t: ^testing.T, c: ^Conn, n: int) {
 	}
 }
 
-@(private = "file")
 ORDER_STORE_PIPELINES := [?][]string {
 	{"GROUPBY", "1", "@g", "REDUCE", "COUNT", "0", "AS", "c"},
 	{"GROUPBY", "1", "@gu", "REDUCE", "COUNT", "0", "AS", "c", "SORTBY", "2", "@c", "DESC", "MAX", "100"},

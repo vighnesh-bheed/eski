@@ -235,7 +235,7 @@ search_part_init :: proc(part: ^Search_Partition, scope: ow.Scope, index: ^Searc
 		factory = fi.multi_vector_factory
 	}
 	sorted: runtime.Allocator
-	if !part.on_json && !labels_on && fi.sorted_wanted(&index.spec.definition) {
+	if !part.on_json && fi.sorted_wanted(&index.spec.definition) {
 		sorted = allocator
 		if part.real.root != nil {
 			part.sorted.root = part.real.root

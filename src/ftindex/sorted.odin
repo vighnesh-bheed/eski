@@ -24,6 +24,12 @@ SORTED_NUMBER_UNKNOWN :: u64(0x7ff8_0000_0000_00a1)
 
 SORTED_NUMBER_ABSENT :: u64(0x7ff8_0000_0000_00a2)
 
+SORTED_DOCUMENT_CHARGE :: 16
+
+SORTED_VALUE_CHARGE :: 256
+
+SORTED_BYTE_CHARGE :: 4
+
 Sorted_Kind :: enum u8 {
 	None,
 	Number,
@@ -54,10 +60,13 @@ Sorted_Column :: struct {
 }
 
 Sorted :: struct {
-	columns:   []Sorted_Column,
-	fold:      [dynamic]u8,
-	allocator: runtime.Allocator,
+	columns: []Sorted_Column,
+	fold:    [dynamic]u8,
+	wanted:  int,
+	values:  int,
 }
+
+#assert(size_of(Sorted) == 72)
 
 sorted_kind :: proc "contextless" (f: ^Field) -> Sorted_Kind {
 	if !f.sortable {
@@ -89,7 +98,6 @@ sorted_make :: proc(ix: ^Index, allocator: runtime.Allocator) -> Error {
 	if e != nil {
 		return .Out_Of_Memory
 	}
-	s.allocator = allocator
 	columns, ce := make([]Sorted_Column, len(ix.definition.fields), allocator)
 	if ce != nil {
 		free(s, allocator)
@@ -103,6 +111,7 @@ sorted_make :: proc(ix: ^Index, allocator: runtime.Allocator) -> Error {
 		if c.kind == .None {
 			continue
 		}
+		s.wanted += 1
 		c.pages = make([dynamic]Sorted_Page, 0, 0, allocator)
 		if c.kind == .Text {
 			c.table = make(map[string]u32, allocator)
@@ -114,6 +123,18 @@ sorted_make :: proc(ix: ^Index, allocator: runtime.Allocator) -> Error {
 	return .None
 }
 
+sorted_value_charge :: #force_inline proc "contextless" (raw: string) -> int {
+	return SORTED_VALUE_CHARGE + SORTED_BYTE_CHARGE * len(raw)
+}
+
+sorted_charge :: proc "contextless" (ix: ^Index, docs: int) -> int {
+	s := ix.sorted
+	if s == nil {
+		return 0
+	}
+	return s.values + SORTED_DOCUMENT_CHARGE * s.wanted * docs
+}
+
 sorted_width :: #force_inline proc "contextless" (c: ^Sorted_Column) -> int {
 	return 8 if c.kind == .Number else 4
 }
@@ -123,7 +144,7 @@ sorted_destroy :: proc(ix: ^Index) {
 	if s == nil {
 		return
 	}
-	a := s.allocator
+	a := s.fold.allocator
 	for &c in s.columns {
 		if c.kind == .None {
 			continue
@@ -175,7 +196,7 @@ sorted_room :: proc(s: ^Sorted, c: ^Sorted_Column, id: u32) -> (page: ^Sorted_Pa
 		want *= 2
 	}
 	width := sorted_width(c)
-	block, e := mem.alloc_bytes_non_zeroed(int(want) * width, 8, s.allocator)
+	block, e := mem.alloc_bytes_non_zeroed(int(want) * width, 8, s.fold.allocator)
 	if e != nil || len(block) == 0 {
 		return nil, false
 	}
@@ -200,7 +221,7 @@ sorted_room :: proc(s: ^Sorted, c: ^Sorted_Column, id: u32) -> (page: ^Sorted_Pa
 		}
 	}
 	if page.data != nil {
-		mem.free_with_size(page.data, int(page.held) * width, s.allocator)
+		mem.free_with_size(page.data, int(page.held) * width, s.fold.allocator)
 	}
 	page.data = fresh
 	page.held = want
@@ -212,7 +233,7 @@ sorted_intern :: proc(s: ^Sorted, c: ^Sorted_Column, raw: string) -> (at: u32, o
 		c.entries[found].refs += 1
 		return found, true
 	}
-	owned, oe := strings.clone(raw, s.allocator)
+	owned, oe := strings.clone(raw, s.fold.allocator)
 	if oe != nil {
 		return 0, false
 	}
@@ -220,9 +241,9 @@ sorted_intern :: proc(s: ^Sorted, c: ^Sorted_Column, raw: string) -> (at: u32, o
 	clear(&s.fold)
 	text.fold(transmute([]u8)raw, nil, &s.fold)
 	if string(s.fold[:]) != raw {
-		folded, fe := strings.clone(string(s.fold[:]), s.allocator)
+		folded, fe := strings.clone(string(s.fold[:]), s.fold.allocator)
 		if fe != nil {
-			delete(owned, s.allocator)
+			delete(owned, s.fold.allocator)
 			return 0, false
 		}
 		entry.folded, entry.shared = folded, false
@@ -234,13 +255,14 @@ sorted_intern :: proc(s: ^Sorted, c: ^Sorted_Column, raw: string) -> (at: u32, o
 		at = u32(len(c.entries))
 		if _, e := append(&c.entries, entry); e != nil {
 			if !entry.shared {
-				delete(entry.folded, s.allocator)
+				delete(entry.folded, s.fold.allocator)
 			}
-			delete(owned, s.allocator)
+			delete(owned, s.fold.allocator)
 			return 0, false
 		}
 	}
 	c.table[owned] = at
+	s.values += sorted_value_charge(owned)
 	return at, true
 }
 
@@ -250,11 +272,12 @@ sorted_release :: proc(s: ^Sorted, c: ^Sorted_Column, at: u32) {
 		entry.refs -= 1
 		return
 	}
+	s.values -= sorted_value_charge(entry.raw)
 	delete_key(&c.table, entry.raw)
 	if !entry.shared {
-		delete(entry.folded, s.allocator)
+		delete(entry.folded, s.fold.allocator)
 	}
-	delete(entry.raw, s.allocator)
+	delete(entry.raw, s.fold.allocator)
 	entry^ = {}
 	append(&c.free, at)
 }
@@ -348,7 +371,7 @@ sorted_forget :: proc(ix: ^Index, id: u32) {
 		c.known -= 1
 		page.present -= 1
 		if page.present == 0 {
-			mem.free_with_size(page.data, int(page.held) * sorted_width(&c), s.allocator)
+			mem.free_with_size(page.data, int(page.held) * sorted_width(&c), s.fold.allocator)
 			page.data = nil
 			page.held = 0
 		}

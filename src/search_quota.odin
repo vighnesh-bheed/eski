@@ -221,12 +221,11 @@ search_error_bytes :: proc "contextless" (err: fi.Field_Errors) -> int {
 
 search_part_charge_bytes :: proc(part: ^Search_Partition, vector_fields: []int = nil) -> Search_Bytes {
 	bytes := part.base + part.content
-	if docs := dt.count(&part.data.docs); docs > 0 {
+	docs := dt.count(&part.data.docs)
+	if docs > 0 {
 		bytes[.Documents] += ((docs + dt.PAGE_SIZE - 1) / dt.PAGE_SIZE) * (48 << 10)
 	}
-	if !labels_on {
-		bytes[.Documents] += part.sorted.bytes
-	}
+	bytes[.Documents] += fi.sorted_charge(&part.data, docs) if labels_on else part.sorted.bytes
 	bytes[.Overhead] += search_error_bytes(part.data.errors)
 	for &slot, i in part.data.slots {
 		bytes[.Overhead] += search_error_bytes(slot.errors)
