@@ -86,10 +86,15 @@ def load(client, mode, seed=0):
     return readers
 
 
-def asked(index='cap', words='@title:memory', field='@flat'):
-    return [('FT.SEARCH', index, words, 'SORTBY', 'price', 'RETURN', 3, 'title', 'kind', 'price', 'LIMIT', 0, 300),
-            ('FT.AGGREGATE', index, words, 'GROUPBY', 1, '@kind', 'REDUCE', 'COUNT', 0, 'AS', 'n', 'SORTBY', 2, '@kind', 'ASC'),
-            ('FT.HYBRID', index, 'SEARCH', words, 'VSIM', field, '$q', 'COMBINE', 'LINEAR', 6, 'ALPHA', 0.7, 'BETA', 0.3, 'WINDOW', 300,
+def reload(client, mode, seed=0):
+    client.pipeline([(*prefix, 'FLUSHALL') for unused, prefix in layout(mode)[3]])
+    return load(client, mode, seed)
+
+
+def asked(index='cap', words='@title:memory', field='@flat', prefix=()):
+    return [(*prefix, 'FT.SEARCH', index, words, 'SORTBY', 'price', 'RETURN', 3, 'title', 'kind', 'price', 'LIMIT', 0, 300),
+            (*prefix, 'FT.AGGREGATE', index, words, 'GROUPBY', 1, '@kind', 'REDUCE', 'COUNT', 0, 'AS', 'n', 'SORTBY', 2, '@kind', 'ASC'),
+            (*prefix, 'FT.HYBRID', index, 'SEARCH', words, 'VSIM', field, '$q', 'COMBINE', 'LINEAR', 6, 'ALPHA', 0.7, 'BETA', 0.3, 'WINDOW', 300,
              'LIMIT', 0, 300, 'PARAMS', 2, 'q', PROBE)]
 
 
@@ -231,17 +236,17 @@ def exchange(client, commands, wrapped=False, prefix=()):
     return [steady(session.send(*command)) for command in commands]
 
 
+def read_battery(client, prefix=(), wrapped=False):
+    session = Session(client, prefix, wrapped)
+    return [(name, session.step(kind, args)) for name, kind, args in battery()]
+
+
 def battery_replies(server, readers, resp, wrapped=False):
     client = server.client()
     try:
         if resp == 3:
             client.call('HELLO', 3)
-        out = []
-        for reader, prefix in readers:
-            session = Session(client, prefix, wrapped)
-            for name, kind, args in battery():
-                out.append((reader, name, session.step(kind, args)))
-        return out
+        return [(reader, name, frames) for reader, prefix in readers for name, frames in read_battery(client, prefix, wrapped)]
     finally:
         client.close()
 
