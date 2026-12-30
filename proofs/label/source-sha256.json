@@ -13,7 +13,7 @@
   "src/hnsw/scratch.odin": "7cb92f3818cd25f378636abe1f4d5568730c8f0106e3a6e9a160e474da93602c",
   "src/hnsw/heap.odin": "c6e30aeceb58b6e4d6beb54c6c8595f7e26114ef5905bd3e144470f53e87259d",
   "src/vfilter/evaluate.odin": "7b98d9309022dde6000e7b1f6bc9015cd4d570a358ae0e59d3ec45ae55541b85",
-  "src/access.odin": "acbf9e40eded557c99613075172a486df0851083cb9ebfee9245ebee904242ae",
+  "src/access.odin": "5c5aee6b14b03a5094c349c005f064c65b9e2ca1f289519b1a922867d3f3eecc",
   "src/cmd_label.odin": "8c54e620c34bd8d30bfdc4c1bdba13f4e07f73c5f2f4c4526e91397bc08a8707",
   "src/multi.odin": "fd09732f2b707c9a85f82ff542c394b100d8ca2a081f5f4cbf0c892ff772c56d",
   "src/keyspace_labels.odin": "3e0e98fb24d67b6f0596fe464ea408dd6e2f95f5ff00900db88106b6c34038cb",

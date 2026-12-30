@@ -1222,6 +1222,49 @@ class OwnersWithoutLabels(OwnerMode):
         self.assertEqual(events[0], 'owners-on')
         self.assertNotIn('scheme-load', events)
 
+    def test_a_user_reads_nothing_of_what_the_operator_did(self):
+        self.admin.call('ACL', 'SETUSER', 'op', 'on', 'nopass', '+@all', '~*', '&*', 'clearance:*', 'owners:*', 'owner-operator')
+        self.admin.call('ACL', 'SETUSER', 'plain', 'on', 'nopass', '+@all', '~*', '&*')
+        user, plain, op, waiting = self.connect('user'), self.connect('plain'), self.connect('op'), self.connect()
+        self.admin.call('CONFIG', 'SET', 'slowlog-log-slower-than', 0)
+        self.admin.call('SLOWLOG', 'RESET')
+        user.call('ECHO', 'by-the-user')
+        plain.call('ECHO', 'by-a-shared-login')
+        self.admin.call('SET', 'k', 'v')
+        self.admin.call('OWNERS', 'FORGET', 'u2')
+        op.call('LABEL', 'AS', 'OWNER', 'u1', 'OWNERS', 'FORGET', 'u3')
+        self.assertEqual(waiting.call('FLUSHALL', 'SYNC'), 'OK')
+        seen = [entry[3] for entry in user.call('SLOWLOG', 'GET', -1)]
+        self.assertEqual(seen, [[b'ECHO', b'by-a-shared-login'], [b'ECHO', b'by-the-user']])
+        self.assertEqual(user.call('SLOWLOG', 'LEN'), 3)
+        everything = [entry[3] for entry in self.admin.call('SLOWLOG', 'GET', -1)]
+        for command in ([b'OWNERS', b'FORGET', b'u2'], [b'OWNERS', b'FORGET', b'u3'], [b'FLUSHALL', b'SYNC'], [b'ECHO', b'by-the-user']):
+            self.assertIn(command, everything)
+        ids = {name: client.call('CLIENT', 'ID') for name, client in (('user', user), ('plain', plain), ('op', op), ('admin', self.admin), ('waiting', waiting))}
+        self.assertEqual(sorted(client_ids(user.call('CLIENT', 'LIST'))), sorted((ids['user'], ids['plain'])))
+        self.assertIn('connected_clients:2\r\n', user.call('INFO', 'clients').decode())
+        self.assertEqual(user.call('CLIENT', 'LIST', 'ID', ids['admin'], ids['op']), b'')
+        self.assertEqual(user.call('CLIENT', 'KILL', 'ID', ids['admin']), 0)
+        self.assertLessEqual(set(ids.values()), set(client_ids(self.admin.call('CLIENT', 'LIST'))))
+        self.assertLessEqual(set(ids.values()), set(client_ids(op.call('LABEL', 'AS', 'OWNER', 'u1', 'CLIENT', 'LIST'))))
+
+    def test_a_user_finds_no_subscription_of_an_operator(self):
+        self.admin.call('ACL', 'SETUSER', 'plain', 'on', 'nopass', '+@all', '~*', '&*')
+        user, plain, channel, pattern = self.connect('user'), self.connect('plain'), self.connect(), self.connect()
+        channel.call('SUBSCRIBE', 'news')
+        pattern.call('PSUBSCRIBE', 'new*')
+        for client in (user, plain):
+            self.assertEqual(client.call('PUBSUB', 'CHANNELS'), [])
+            self.assertEqual(client.call('PUBSUB', 'NUMSUB', 'news'), [b'news', 0])
+            self.assertEqual(client.call('PUBSUB', 'NUMPAT'), 0)
+        self.assertEqual(plain.call('PUBLISH', 'news', 'first'), 0)
+        self.assertEqual(channel.reply(), [b'message', b'news', b'first'])
+        self.assertEqual(pattern.reply(), [b'pmessage', b'new*', b'news', b'first'])
+        self.assertEqual(self.admin.call('PUBSUB', 'CHANNELS'), [b'news'])
+        self.assertEqual(self.admin.call('PUBSUB', 'NUMSUB', 'news'), [b'news', 1])
+        self.assertEqual(self.admin.call('PUBSUB', 'NUMPAT'), 1)
+        self.assertEqual(self.admin.call('PUBLISH', 'news', 'second'), 2)
+
     def test_a_scheme_is_refused_while_owner_mode_holds_keys(self):
         user = self.connect('user')
         self.assertEqual(user.call('SET', 'k', 'v'), 'OK')

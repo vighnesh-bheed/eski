@@ -583,7 +583,10 @@ access_sees_conn :: proc(other: ^Conn) -> bool {
 	if !lb.dominates(access.label, access_conn_session(other)) {
 		return false
 	}
-	return !owners_on || ow.sees(access_view_owner(), access_conn_owner(other))
+	if !owners_on || access.operator {
+		return true
+	}
+	return !access_is_operator(access_rules(other)) && ow.sees(access.owner, access_conn_owner(other))
 }
 
 access_acl_changed :: proc(self: ^Conn) {
@@ -817,9 +820,9 @@ access_reset_to_bottom :: proc() {
 	access_set({}, nil, false)
 }
 
-access_resume :: proc(s: ow.Scope) {
+access_resume :: proc(s: ow.Scope, operator: bool) {
 	l, known := lb.table_label(&label_table, s.label)
-	if !known || !access_set(l, nil, false) {
+	if !known || !access_set(l, nil, operator) {
 		access_reset_to_bottom()
 		return
 	}
@@ -1136,12 +1139,11 @@ access_subscriber_sees :: #force_inline proc(t: ^Conn, msg: lb.Label, owner: ow.
 	return lb.dominates(access_conn_session(t), msg) && (!owners_on || ow.sees(access_conn_owner(t), owner))
 }
 
-access_counts_subscriber :: #force_inline proc(t: ^Conn) -> bool {
-	return lb.dominates(access.label, access_conn_session(t)) && (!owners_on || ow.sees(access_view_owner(), access_conn_owner(t)))
-}
-
 access_receiver_exact :: #force_inline proc(t: ^Conn) -> bool {
-	return access_conn_session(t) == access.label && (!owners_on || access_conn_owner(t) == access.owner)
+	if access_conn_session(t) != access.label {
+		return false
+	}
+	return !owners_on || (access_conn_owner(t) == access.owner && (access.operator || !access_is_operator(access_rules(t))))
 }
 
 access_busy_script: Access

@@ -57,6 +57,7 @@ Stat_Blocked :: struct {
 	bytes:  [dynamic]u8,
 	spans:  [dynamic][2]int,
 	scope:  ow.Scope,
+	operator: bool,
 }
 
 stat_cur: ^Cmd_Stats
@@ -294,6 +295,7 @@ stat_block_note :: proc(c: ^Conn, st: ^Cmd_Stats, us: i64, argv: [][]u8) {
 	e.target = st
 	e.carry += us
 	e.scope = access_scope() if labels_on else ow.SHARED_BOTTOM
+	e.operator = owners_on && access.operator
 	if c.blocked == .Lazyfree {
 		clear(&e.bytes)
 		clear(&e.spans)
@@ -395,7 +397,7 @@ stats_unblocked :: #force_no_inline proc(c: ^Conn, argv: [][]u8, failed: bool) {
 	stat_record(e.target, e.carry)
 	if args != nil {
 		if labels_on {
-			access_resume(e.scope)
+			access_resume(e.scope, e.operator)
 		}
 		stat_slowlog(c, e.target, args, e.carry)
 		if labels_on {

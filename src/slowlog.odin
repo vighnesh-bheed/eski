@@ -19,6 +19,7 @@ Slowlog_Entry :: struct {
 	name:  []u8,
 	label: lb.Id,
 	owner: ow.Owner,
+	operator: bool,
 }
 
 @(private = "file")
@@ -185,6 +186,7 @@ slowlog_push :: proc(c: ^Conn, st: ^Cmd_Stats, argv: [][]u8, us: i64) {
 		e.name = e.buf[name_at:]
 		e.label = access.id if labels_on else lb.BOTTOM_ID
 		e.owner = access.owner if owners_on else ow.SHARED
+		e.operator = owners_on && access.operator
 		queue.push_back(&slowlog, e)
 	}
 	for i64(queue.len(slowlog)) > cfg.slowlog_max_len {
@@ -271,6 +273,9 @@ cmd_slowlog :: proc(c: ^Conn, argv: [][]u8) {
 slowlog_entry_visible :: proc(e: ^Slowlog_Entry) -> bool {
 	if !labels_on || access.top {
 		return true
+	}
+	if e.operator && !access.operator {
+		return false
 	}
 	return access_visible(e.label) && (!owners_on || ow.sees(access_view_owner(), e.owner))
 }
