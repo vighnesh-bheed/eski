@@ -1,3 +1,37 @@
+import struct
+
+EPOCH = bytes(range(1, 17))
+
+
+def log_epoch(flags=None):
+    if flags is None:
+        return b"ESKICE01" + EPOCH + bytes(4)
+    return b"ESKICE02" + EPOCH + bytes([flags, 0, 0, 0]) + bytes(4)
+
+
+def log_scope(flags, forget, levels, compartments=(), trusts=()):
+    lists = (levels, compartments, trusts)
+    out = struct.pack("<BBHQ3HH", 1, flags, 0, forget, *map(len, lists), 0)
+    return out + b"".join(bytes([len(name)]) + name for names in lists for name in names)
+
+
+def log_frame(position, db, payload):
+    return b"CLF1" + struct.pack("<IQiII", len(payload), position, db, 0, 0) + payload
+
+
+def log_segment(first, frames, scope=None):
+    head = EPOCH + struct.pack("<Q", first)
+    if scope is None:
+        start = b"ESKICS01" + head + bytes(4)
+    else:
+        start = b"ESKICS02" + head + struct.pack("<II", len(scope), 0) + scope + bytes(4)
+    return start + b"".join(log_frame(first + i, db, payload) for i, (db, payload) in enumerate(frames))
+
+
+def log_files(*files, mode=0):
+    return bytes([mode]) + b"".join(struct.pack("<H", len(f)) + f for f in files)
+
+
 SEEDS = {
     "resp": [
         b"*1\r\n$4\r\nPING\r\n",
@@ -87,6 +121,19 @@ SEEDS = {
         b"\x00\x07\x05\x01\x01k\x01\x00v\xff",
         b"\x00\x04\x01\x02\x03\x04\x05\x06\x07\x08",
     ],
+    "changelog": [
+        log_files(log_epoch(), log_segment(1, [(-1, b"one"), (0, b"two")])),
+        log_files(log_epoch(), log_segment(4, [(0, b"four")]), log_segment(5, [(2, b"five"), (2, b"six")])),
+        log_files(log_epoch(), log_segment(1, [(0, b"one")]) + b"CLF1\x05\x00"),
+        log_files(log_epoch(1), log_segment(1, [(0, b"one")], log_scope(1, 0, [b"U", b"S"], [b"A"], [b"WEB"]))),
+        log_files(log_epoch(3), log_segment(1, [(0, b"one")], log_scope(3, 0, [b"U", b"S"])),
+                  log_segment(2, [(0, b"two")], log_scope(3, 1, [b"U", b"TOP SECRET"]))),
+        log_files(log_epoch(2), log_segment(7, [], log_scope(2, 9, [b"UNCLASSIFIED"]))),
+        log_files(log_epoch(2), log_segment(7, [(1, b"x")])),
+        log_files(b"ESKICE03" + EPOCH, log_segment(1, [])),
+        log_files(log_epoch(), log_segment(1, [(0, b"one")]), mode=1),
+        b"\x01" + log_scope(1, 0, [b"U", b"C", b"S"], [b"A-1", b"B_2"], [b"WEB", b"VETTED"]),
+    ],
 }
 
 DICTIONARIES = {
@@ -102,4 +149,6 @@ DICTIONARIES = {
     "vfilter": [b".year", b".rating", b".genre", b".tags", b".seen", b".name", b"and", b"or", b"not", b"in", b"==", b"!=",
                 b">=", b"<=", b"**", b"&&", b"||", b"!", b"(", b")", b"[", b"]", b"null", b"true", b"false", b"\n"],
     "snapshot": [b"\xc0", b"\xc1", b"\xc2", b"\xc3", b"\x80", b"\x81", b"\xfd", b"\xfe", b"\xff", b"\x00\x00\x00\x00"],
+    "changelog": [b"ESKICE01", b"ESKICE02", b"ESKICE03", b"ESKICS01", b"ESKICS02", b"ESKICS03", b"CLF1", EPOCH, b"\x01\x00\x00\x00",
+                  b"\x14\x00\x00\x00", b"\xff\xff\xff\xff", b"\x01\x01\x00\x00", b"\x01U", b"\x01S", b"\x03WEB"],
 }
