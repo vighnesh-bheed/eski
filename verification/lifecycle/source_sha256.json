@@ -16,7 +16,7 @@
   "src/lua_debug.odin": "b26de1274ba59ae466f08e039099b15d0f03a33147aa4c2efae5a28eee343199",
   "src/main.odin": "67a23cd3384dd6f768a95d6bbf26fde85a83c39ba57607788b91033519c4c15a",
   "src/change_log.odin": "f5012eabf38cdc1878b6424c1403de5e3c1e3895504aa5545db250650e93d991",
-  "src/changelog/directory_linux.odin": "e568c8a800990bcc80ef20f24bad000fd37fbb77b43580373d1e936c67314c94",
+  "src/changelog/directory_linux.odin": "7778f956c41bd647153313e541e2d63509107b045b70dd0fcc9594833a5e1025",
   "src/persist_support.odin": "9e5d3928320cc494bd7e9a893a901d99d7ee9db7d205c002bc729ec0ae43e193",
   "test/compatibility/runtime_operations_shim.c": "27a57d86e73199e691739000f50f4148fbde89944df71eed46bbccacf367ecb6",
   "tools/source_digest.sh": "311be65fa928a82c5249d50036ecd69d88b09efd5656b3e3b54bbd0f076f08e7"

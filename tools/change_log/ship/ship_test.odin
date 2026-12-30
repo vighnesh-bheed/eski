@@ -1,0 +1,562 @@
+package ship
+
+import "core:fmt"
+import "core:os"
+import "core:strings"
+import "core:sys/linux"
+import "core:testing"
+import "core:time"
+import "../../../src/changelog"
+import "../../../src/rdb"
+
+@(private = "file")
+SEGMENTS :: changelog.Limits{200, 1 << 20}
+
+@(private = "file")
+Fixture :: struct {
+	root: string,
+	source: changelog.Directory,
+	log: changelog.Log,
+	shipper: Shipper,
+}
+
+@(private = "file")
+place :: proc(f: ^Fixture, name: string) -> string {
+	return fmt.tprintf("%s/%s", f.root, name)
+}
+
+@(private = "file")
+file_of :: proc(f: ^Fixture, object: Object) -> string {
+	return fmt.tprintf("%s/target/%s", f.root, object_name(object))
+}
+
+@(private = "file")
+epoch_of :: proc(number: u8) -> changelog.Epoch {
+	return {0 = number, 15 = 9}
+}
+
+@(private = "file")
+expect_ok :: proc(t: ^testing.T, status: changelog.Status, loc := #caller_location) -> bool {
+	return testing.expect_value(t, status, changelog.Status.Ok, loc)
+}
+
+@(private = "file")
+scope_bytes :: proc(t: ^testing.T, forget: u64) -> []u8 {
+	record := make([dynamic]u8, context.temp_allocator)
+	scope := changelog.Scope{flags = changelog.SCOPE_OWNERS, forget = forget}
+	scope.names[.Levels] = {"UNCLASSIFIED"}
+	expect_ok(t, changelog.scope_encode(scope, &record))
+	return record[:]
+}
+
+@(private = "file")
+fixture_open :: proc(t: ^testing.T, f: ^Fixture, limits := SEGMENTS, scope: []u8 = nil) -> bool {
+	root, err := os.make_directory_temp("", "eski-ship-*", context.allocator)
+	if !testing.expect_value(t, err, nil) {
+		return false
+	}
+	f.root = root
+	for name in ([3]string{"source", "target", "aof"}) {
+		made := linux.mkdir(strings.clone_to_cstring(place(f, name), context.temp_allocator), {.IRUSR, .IWUSR, .IXUSR})
+		testing.expect_value(t, made, linux.Errno.NONE)
+	}
+	if !expect_ok(t, changelog.directory_open(&f.source, place(f, "source"))) {
+		return false
+	}
+	disk := changelog.directory_disk(&f.source)
+	if scope == nil {
+		return expect_ok(t, changelog.begin(&f.log, disk, epoch_of(1), limits))
+	}
+	return expect_ok(t, changelog.begin_scoped(&f.log, disk, epoch_of(1), limits, scope))
+}
+
+@(private = "file")
+fixture_close :: proc(f: ^Fixture) {
+	changelog.close(&f.log)
+	changelog.directory_close(&f.source)
+	os.remove_all(f.root)
+	delete(f.root)
+}
+
+@(private = "file")
+restart :: proc(t: ^testing.T, f: ^Fixture, number: u8, scope: []u8 = nil) {
+	disk, limits := f.log.disk, f.log.limits
+	changelog.close(&f.log)
+	previous: changelog.Log
+	defer changelog.close(&previous)
+	expect_ok(t, changelog.recover(&previous, disk, limits))
+	if scope == nil {
+		expect_ok(t, changelog.begin(&f.log, disk, epoch_of(number), limits, &previous))
+	} else {
+		expect_ok(t, changelog.begin_scoped(&f.log, disk, epoch_of(number), limits, scope, &previous))
+	}
+}
+
+@(private = "file")
+change :: proc(position: u64) -> string {
+	return fmt.tprintf("change %d;", position)
+}
+
+@(private = "file")
+write :: proc(t: ^testing.T, f: ^Fixture, count: int) {
+	for _ in 0 ..< count {
+		position := f.log.next.position
+		expect_ok(t, changelog.append_record(&f.log, i32(position % 3), transmute([]u8)change(position)))
+	}
+}
+
+@(private = "file")
+changes :: proc(first, next: u64) -> string {
+	text := strings.builder_make(context.temp_allocator)
+	for position in first ..< next {
+		if position == first {
+			fmt.sbprintf(&text, "*2\r\n$6\r\nSELECT\r\n$1\r\n%d\r\n", position % 3)
+		}
+		strings.write_string(&text, change(position))
+	}
+	return strings.to_string(text)
+}
+
+@(private = "file")
+put_base :: proc(t: ^testing.T, f: ^Fixture, sequence: int, position: u64, damaged := false) {
+	record: [dynamic]u8
+	defer delete(record)
+	expect_ok(t, changelog.anchor_encode({info = f.log.info, position = position, scope = f.log.scope[:]}, &record))
+	w: rdb.Writer
+	rdb.writer_init_mem(&w, false, true)
+	defer rdb.writer_destroy(&w)
+	rdb.put_header(&w, 0, 0, true)
+	rdb.put_aux(&w, changelog.ANCHOR_FIELD, record[:])
+	rdb.put_trailer(&w)
+	data := rdb.writer_bytes(&w)
+	if damaged {
+		data[len(data) - 1] ~= 1
+	}
+	testing.expect(t, os.write_entire_file(place(f, fmt.tprintf("aof/appendonly.aof.%d.base.rdb", sequence)), data) == nil)
+}
+
+@(private = "file")
+start :: proc(t: ^testing.T, f: ^Fixture) -> changelog.Status {
+	s := &f.shipper
+	s^ = {
+		options = {aof_name = "appendonly.aof", step = time.Minute, snapshot_after_bytes = 1 << 30, retain_bytes = 1 << 33},
+	}
+	expect_ok(t, changelog.directory_open(&s.source, place(f, "source")))
+	expect_ok(t, changelog.directory_open(&s.target, place(f, "target")))
+	expect_ok(t, changelog.directory_claim(&s.target, LOCK_NAME))
+	err: linux.Errno
+	s.aof, err = linux.open(strings.clone_to_cstring(place(f, "aof"), context.temp_allocator), {.DIRECTORY, .CLOEXEC})
+	testing.expect_value(t, err, linux.Errno.NONE)
+	return shipper_start(s)
+}
+
+@(private = "file")
+stop :: proc(f: ^Fixture) {
+	s := &f.shipper
+	shipper_stop(s)
+	changelog.directory_close(&s.source)
+	changelog.directory_close(&s.target)
+	linux.close(s.aof)
+}
+
+@(private = "file")
+drain :: proc(t: ^testing.T, f: ^Fixture, loc := #caller_location) {
+	for _ in 0 ..< 1000 {
+		more, status := shipper_step(&f.shipper)
+		if !expect_ok(t, status, loc) || !more {
+			return
+		}
+	}
+	testing.expect(t, false, "the shipper never rests", loc = loc)
+}
+
+@(private = "file")
+shape :: proc(m: Manifest) -> string {
+	text := strings.builder_make(context.temp_allocator)
+	for section in m.sections {
+		fmt.sbprintf(&text, "[%d %s", section.info.epoch[0], STATE_NAMES[section.state])
+		for entry in section.entries {
+			if entry.kind == .Log {
+				fmt.sbprintf(&text, " %d-%d", entry.first, entry.last)
+			} else {
+				fmt.sbprintf(&text, " @%d", entry.first)
+			}
+			if entry.forget > 0 {
+				fmt.sbprintf(&text, ":%d", entry.forget)
+			}
+		}
+		strings.write_string(&text, "]")
+	}
+	return strings.to_string(text)
+}
+
+@(private = "file")
+expect_target :: proc(t: ^testing.T, f: ^Fixture, want: string, loc := #caller_location) {
+	m: Manifest
+	defer manifest_destroy(&m)
+	target := &f.shipper.target
+	expect_ok(t, manifest_load(target, &m), loc)
+	testing.expect_value(t, shape(m), want, loc)
+	listed := 0
+	for &section in m.sections {
+		for entry in section.entries {
+			listed += 1
+			expect_ok(t, object_check(target, {entry.kind, {section.info.epoch, entry.first}}, entry), loc)
+		}
+	}
+	names, status := directory_names(target.fd)
+	expect_ok(t, status, loc)
+	found := 0
+	for name in names {
+		_, shipped := object_parse(name)
+		found += int(shipped)
+	}
+	testing.expect_value(t, found, listed, loc)
+}
+
+@(private = "file")
+find :: proc(f: ^Fixture, m: ^Manifest, r: ^Restore, number: u8, position: u64) -> changelog.Status {
+	r.target = &f.shipper.target
+	manifest_load(r.target, m) or_return
+	return restore_find(r, m, epoch_of(number), position)
+}
+
+@(private = "file")
+expect_restore :: proc(t: ^testing.T, f: ^Fixture, number: u8, from, position: u64, loc := #caller_location) {
+	m: Manifest
+	defer manifest_destroy(&m)
+	r: Restore
+	defer delete(r.record)
+	if !expect_ok(t, find(f, &m, &r, number, position), loc) {
+		return
+	}
+	testing.expect_value(t, r.snapshot.first, from, loc)
+	expect_ok(t, restore_check(&r), loc)
+	out := place(f, fmt.tprintf("out-%d-%d", number, position))
+	expect_ok(t, restore_log(&r, out), loc)
+	stored, _ := os.read_entire_file(fmt.tprintf("%s/%s/%s", out, LOG_FOLDER, LOG_CHANGES), context.temp_allocator)
+	testing.expect_value(t, string(stored), fmt.tprintf("%s%s", changelog.access_marker(r.section.info.flags), changes(from, position)), loc)
+	base, _ := os.read_entire_file(fmt.tprintf("%s/%s/%s", out, LOG_FOLDER, LOG_BASE), context.temp_allocator)
+	object, _ := os.read_entire_file(file_of(f, r.object), context.temp_allocator)
+	testing.expect(t, len(base) > 0 && string(base) == string(object), loc = loc)
+	testing.expect(t, os.remove_all(out) == nil, loc = loc)
+}
+
+@(private = "file")
+expect_no_restore :: proc(t: ^testing.T, f: ^Fixture, number: u8, position: u64, want: changelog.Status, loc := #caller_location) {
+	m: Manifest
+	defer manifest_destroy(&m)
+	r: Restore
+	testing.expect_value(t, find(f, &m, &r, number, position), want, loc)
+}
+
+@(test)
+objects_equal_the_segments_they_came_from :: proc(t: ^testing.T) {
+	f: Fixture
+	if !fixture_open(t, &f) {
+		return
+	}
+	defer fixture_close(&f)
+	write(t, &f, 10)
+	expect_ok(t, start(t, &f))
+	defer stop(&f)
+	drain(t, &f)
+	expect_target(t, &f, "")
+	put_base(t, &f, 1, 1)
+	drain(t, &f)
+	expect_target(t, &f, "[1 open @1 1-4 5-8 9-10]")
+	write(t, &f, 3)
+	drain(t, &f)
+	expect_target(t, &f, "[1 open @1 1-4 5-8 9-12 13-13]")
+	for segment in f.log.segments {
+		name := fmt.tprintf("source/eski-change-segment-%s-%016x.log", hex_text(f.log.info.epoch[:]), segment.cursor.position)
+		source, _ := os.read_entire_file(place(&f, name), context.temp_allocator)
+		object, _ := os.read_entire_file(file_of(&f, {.Log, segment.cursor}), context.temp_allocator)
+		testing.expect(t, len(source) > 0 && string(source) == string(object))
+	}
+	for position in u64(1) ..= 14 {
+		expect_restore(t, &f, 1, 1, position)
+	}
+	expect_no_restore(t, &f, 1, 15, .Ahead)
+	expect_no_restore(t, &f, 2, 1, .Wrong_Epoch)
+}
+
+@(test)
+a_snapshot_inside_a_log_keeps_the_changes_after_it :: proc(t: ^testing.T) {
+	f: Fixture
+	if !fixture_open(t, &f) {
+		return
+	}
+	defer fixture_close(&f)
+	expect_ok(t, start(t, &f))
+	defer stop(&f)
+	write(t, &f, 10)
+	put_base(t, &f, 1, 1)
+	drain(t, &f)
+	put_base(t, &f, 2, 7)
+	drain(t, &f)
+	expect_target(t, &f, "[1 open @1 1-4 5-8 9-10]")
+	f.shipper.options.snapshot_after_bytes = 100
+	drain(t, &f)
+	expect_target(t, &f, "[1 open @1 1-4 5-8 @7 9-10]")
+	write(t, &f, 2)
+	drain(t, &f)
+	expect_target(t, &f, "[1 open @1 1-4 5-8 @7 9-10 11-12]")
+	expect_restore(t, &f, 1, 1, 6)
+	expect_restore(t, &f, 1, 7, 7)
+	bytes: i64
+	for entry in f.shipper.manifest.sections[0].entries {
+		bytes += entry.size
+	}
+	f.shipper.options.retain_bytes = bytes - 1
+	write(t, &f, 1)
+	drain(t, &f)
+	expect_target(t, &f, "[1 open 5-8 @7 9-10 11-12 13-13]")
+	expect_no_restore(t, &f, 1, 6, .Stale)
+	for position in u64(7) ..= 14 {
+		expect_restore(t, &f, 1, 7, position)
+	}
+	f.shipper.options.retain_bytes = 1
+	write(t, &f, 1)
+	drain(t, &f)
+	expect_target(t, &f, "[1 open 5-8 @7 9-10 11-12 13-14]")
+}
+
+@(test)
+a_restarted_shipper_goes_on_after_the_listed_bytes :: proc(t: ^testing.T) {
+	f: Fixture
+	if !fixture_open(t, &f) {
+		return
+	}
+	defer fixture_close(&f)
+	write(t, &f, 6)
+	put_base(t, &f, 1, 1)
+	expect_ok(t, start(t, &f))
+	drain(t, &f)
+	expect_target(t, &f, "[1 open @1 1-4 5-6]")
+	stop(&f)
+	last := Object{.Log, {epoch_of(1), 5}}
+	data, _ := os.read_entire_file(file_of(&f, last), context.temp_allocator)
+	longer := strings.concatenate({string(data), "unlisted"}, context.temp_allocator)
+	testing.expect(t, os.write_entire_file(file_of(&f, last), longer) == nil)
+	for object in ([3]Object{{.Log, {epoch_of(1), 7}}, {.Snapshot, {epoch_of(1), 7}}, {.Log, {epoch_of(2), 1}}}) {
+		testing.expect(t, os.write_entire_file(file_of(&f, object), "unlisted") == nil)
+	}
+	other := place(&f, "target/eski-ship-log-of-the-operator.log")
+	testing.expect(t, os.write_entire_file(other, "kept") == nil)
+	write(t, &f, 3)
+	expect_ok(t, start(t, &f))
+	expect_target(t, &f, "[1 open @1 1-4 5-6]")
+	drain(t, &f)
+	expect_target(t, &f, "[1 open @1 1-4 5-6 7-8 9-9]")
+	testing.expect(t, os.exists(other))
+	expect_restore(t, &f, 1, 1, 10)
+	stop(&f)
+	testing.expect(t, os.write_entire_file(file_of(&f, last), string(data)[:len(data) - 1]) == nil)
+	testing.expect_value(t, start(t, &f), changelog.Status.Corrupt)
+	stop(&f)
+	os.remove(file_of(&f, last))
+	testing.expect_value(t, start(t, &f), changelog.Status.Missing)
+	stop(&f)
+	os.remove(place(&f, "target/eski-ship-manifest"))
+	testing.expect_value(t, start(t, &f), changelog.Status.Missing)
+	stop(&f)
+	testing.expect(t, os.exists(file_of(&f, {.Log, {epoch_of(1), 7}})))
+}
+
+@(test)
+a_gap_waits_for_a_base_after_it :: proc(t: ^testing.T) {
+	f: Fixture
+	if !fixture_open(t, &f, {200, 500}) {
+		return
+	}
+	defer fixture_close(&f)
+	write(t, &f, 5)
+	put_base(t, &f, 1, 1)
+	expect_ok(t, start(t, &f))
+	defer stop(&f)
+	drain(t, &f)
+	write(t, &f, 40)
+	drain(t, &f)
+	put_base(t, &f, 2, 5)
+	drain(t, &f)
+	expect_target(t, &f, "[1 open @1 1-4 5-5]")
+	put_base(t, &f, 3, 44)
+	drain(t, &f)
+	expect_target(t, &f, "[1 open @1 1-4 5-5 @44 44-44 45-45]")
+	expect_restore(t, &f, 1, 1, 6)
+	expect_no_restore(t, &f, 1, 7, .Stale)
+	expect_no_restore(t, &f, 1, 43, .Stale)
+	expect_restore(t, &f, 1, 44, 46)
+}
+
+@(test)
+a_full_manifest_waits_for_a_base :: proc(t: ^testing.T) {
+	f: Fixture
+	if !fixture_open(t, &f) {
+		return
+	}
+	defer fixture_close(&f)
+	write(t, &f, 4)
+	put_base(t, &f, 1, 1)
+	expect_ok(t, start(t, &f))
+	defer stop(&f)
+	drain(t, &f)
+	expect_target(t, &f, "[1 open @1 1-4]")
+	s := &f.shipper
+	stop_reading(s)
+	entries := &s.manifest.sections[0].entries
+	resize(entries, 1)
+	for position in u64(1) ..= LOGS_MAX {
+		append(entries, Entry{kind = .Log, first = position, last = position, size = 1})
+	}
+	s.next = LOGS_MAX + 1
+	f.log.next.position = s.next
+	write(t, &f, 1)
+	drain(t, &f)
+	testing.expect(t, s.gap)
+	testing.expect_value(t, s.next, LOGS_MAX + 1)
+	put_base(t, &f, 2, LOGS_MAX + 2)
+	write(t, &f, 1)
+	drain(t, &f)
+	expect_target(t, &f, "[1 open @5000 5000-5000]")
+	expect_restore(t, &f, 1, 5000, 5001)
+}
+
+@(test)
+a_new_epoch_follows_the_one_that_ended :: proc(t: ^testing.T) {
+	f: Fixture
+	if !fixture_open(t, &f) {
+		return
+	}
+	defer fixture_close(&f)
+	write(t, &f, 3)
+	put_base(t, &f, 1, 1)
+	expect_ok(t, start(t, &f))
+	defer stop(&f)
+	drain(t, &f)
+	write(t, &f, 3)
+	restart(t, &f, 2)
+	write(t, &f, 4)
+	drain(t, &f)
+	expect_target(t, &f, "[1 ended @1 1-4 5-6]")
+	put_base(t, &f, 2, 3)
+	drain(t, &f)
+	expect_target(t, &f, "[1 ended @1 1-4 5-6][2 open @3 3-4]")
+	expect_restore(t, &f, 1, 1, 7)
+	expect_restore(t, &f, 2, 3, 5)
+	expect_no_restore(t, &f, 2, 2, .Stale)
+	restart(t, &f, 3)
+	restart(t, &f, 4)
+	put_base(t, &f, 3, 1)
+	drain(t, &f)
+	expect_target(t, &f, "[1 ended @1 1-4 5-6][2 lost @3 3-4][4 open @1]")
+	expect_restore(t, &f, 4, 1, 1)
+}
+
+@(test)
+a_covered_forget_leaves_nothing_older :: proc(t: ^testing.T) {
+	f: Fixture
+	if !fixture_open(t, &f, SEGMENTS, scope_bytes(t, 0)) {
+		return
+	}
+	defer fixture_close(&f)
+	expect_ok(t, start(t, &f))
+	defer stop(&f)
+	put_base(t, &f, 1, 1)
+	write(t, &f, 2)
+	expect_ok(t, changelog.set_scope(&f.log, scope_bytes(t, 1)))
+	write(t, &f, 2)
+	drain(t, &f)
+	expect_target(t, &f, "[1 open @1 1-2 3-4:1]")
+	put_base(t, &f, 2, 4)
+	drain(t, &f)
+	expect_target(t, &f, "[1 open 3-4:1 @4:1]")
+	expect_restore(t, &f, 1, 4, 5)
+	restart(t, &f, 2, scope_bytes(t, 1))
+	put_base(t, &f, 3, 1)
+	write(t, &f, 1)
+	drain(t, &f)
+	expect_target(t, &f, "[1 ended 3-4:1 @4:1][2 open @1:1 1-1:1]")
+	expect_ok(t, changelog.set_scope(&f.log, scope_bytes(t, 2)))
+	write(t, &f, 1)
+	drain(t, &f)
+	put_base(t, &f, 4, 3)
+	drain(t, &f)
+	expect_target(t, &f, "[2 open @3:2]")
+}
+
+@(test)
+forgets_of_an_epoch_that_counts_from_less_still_reach_the_older_one :: proc(t: ^testing.T) {
+	f: Fixture
+	if !fixture_open(t, &f, SEGMENTS, scope_bytes(t, 2)) {
+		return
+	}
+	defer fixture_close(&f)
+	expect_ok(t, start(t, &f))
+	defer stop(&f)
+	put_base(t, &f, 1, 1)
+	write(t, &f, 2)
+	drain(t, &f)
+	expect_target(t, &f, "[1 open @1:2 1-2:2]")
+	restart(t, &f, 2, scope_bytes(t, 1))
+	write(t, &f, 1)
+	expect_ok(t, changelog.set_scope(&f.log, scope_bytes(t, 2)))
+	write(t, &f, 1)
+	put_base(t, &f, 2, 2)
+	drain(t, &f)
+	expect_target(t, &f, "[2 open @2:2 2-2:2]")
+}
+
+@(test)
+a_snapshot_is_listed_once_it_is_whole_and_the_log_reaches_it :: proc(t: ^testing.T) {
+	f: Fixture
+	if !fixture_open(t, &f) {
+		return
+	}
+	defer fixture_close(&f)
+	put_base(t, &f, 1, 1, damaged = true)
+	expect_ok(t, start(t, &f))
+	defer stop(&f)
+	drain(t, &f)
+	expect_target(t, &f, "")
+	put_base(t, &f, 2, 1)
+	drain(t, &f)
+	write(t, &f, 6)
+	put_base(t, &f, 3, 5)
+	f.shipper.options.snapshot_after_bytes = -1
+	f.shipper.options.step = 0
+	for _ in 0 ..< 20 {
+		_, status := shipper_step(&f.shipper)
+		expect_ok(t, status)
+	}
+	testing.expect_value(t, shape(f.shipper.manifest), "[1 open @1]")
+	testing.expect(t, f.shipper.copy.writer.open)
+	f.shipper.options.step = time.Minute
+	drain(t, &f)
+	expect_target(t, &f, "[1 open @1 1-4 @5 5-6]")
+}
+
+@(test)
+a_target_is_private_and_has_one_shipper :: proc(t: ^testing.T) {
+	f: Fixture
+	if !fixture_open(t, &f) {
+		return
+	}
+	defer fixture_close(&f)
+	put_base(t, &f, 1, 1)
+	expect_ok(t, start(t, &f))
+	drain(t, &f)
+	other: changelog.Directory
+	expect_ok(t, changelog.directory_open(&other, place(&f, "target")))
+	testing.expect_value(t, changelog.directory_claim(&other, LOCK_NAME), changelog.Status.Claimed)
+	changelog.directory_close(&other)
+	stop(&f)
+	object := strings.clone_to_cstring(file_of(&f, {.Snapshot, {epoch_of(1), 1}}), context.temp_allocator)
+	testing.expect_value(t, linux.chmod(object, {.IRUSR, .IWUSR, .IRGRP}), linux.Errno.NONE)
+	testing.expect_value(t, start(t, &f), changelog.Status.Invalid)
+	stop(&f)
+	target := strings.clone_to_cstring(place(&f, "target"), context.temp_allocator)
+	testing.expect_value(t, linux.chmod(target, {.IRUSR, .IWUSR, .IXUSR, .IXGRP}), linux.Errno.NONE)
+	testing.expect_value(t, changelog.directory_open(&other, place(&f, "target")), changelog.Status.Invalid)
+}

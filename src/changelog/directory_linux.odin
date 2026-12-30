@@ -136,23 +136,27 @@ directory_unlock :: proc(directory: ^Directory) {
 	flock(directory.fd, {.UN})
 }
 
-directory_claim :: proc(directory: ^Directory) -> Status {
+directory_claim :: proc(directory: ^Directory, name: cstring = WRITER_NAME) -> Status {
 	flags := linux.Open_Flags{.RDWR, .NOFOLLOW, .NONBLOCK, .CLOEXEC}
-	fd, err := linux.openat(directory.fd, WRITER_NAME, flags + {.CREAT, .EXCL}, {.IRUSR, .IWUSR})
+	fd, err := linux.openat(directory.fd, name, flags + {.CREAT, .EXCL}, {.IRUSR, .IWUSR})
 	if err == .NONE {
 		if linux.fchmod(fd, {.IRUSR, .IWUSR}) != .NONE {
 			linux.close(fd)
 			return .IO
 		}
 	} else if err == .EEXIST {
-		fd, err = linux.openat(directory.fd, WRITER_NAME, flags)
+		fd, err = linux.openat(directory.fd, name, flags)
 	}
 	if err != .NONE {
 		return os_status(err)
 	}
-	if !private_file(fd) || flock(fd, {.EX, .NB}) != .NONE {
+	if !private_file(fd) {
 		linux.close(fd)
 		return .IO
+	}
+	if err = flock(fd, {.EX, .NB}); err != .NONE {
+		linux.close(fd)
+		return .Claimed if err == .EAGAIN else .IO
 	}
 	directory.writer = fd
 	return .Ok

@@ -114,3 +114,36 @@ retention_and_tail_validation :: proc(t: ^testing.T) {
 	testing.expect_value(t, sized, Status.Ok)
 	testing.expect_value(t, size, i64(72))
 }
+
+@(test)
+a_claimed_directory_refuses_a_second_writer :: proc(t: ^testing.T) {
+	path, err := os.make_directory_temp("", "eski-changelog-*", context.allocator)
+	if !testing.expect_value(t, err, nil) {
+		return
+	}
+	defer delete(path)
+	defer os.remove_all(path)
+	cpath := strings.clone_to_cstring(path)
+	defer delete(cpath)
+	testing.expect_value(t, linux.chmod(cpath, {.IRUSR, .IWUSR, .IXUSR}), linux.Errno.NONE)
+	first, second: Directory
+	if !testing.expect_value(t, directory_open(&first, path), Status.Ok) {
+		return
+	}
+	defer directory_close(&first)
+	if !testing.expect_value(t, directory_open(&second, path), Status.Ok) {
+		return
+	}
+	defer directory_close(&second)
+	testing.expect_value(t, directory_claim(&first), Status.Ok)
+	testing.expect_value(t, directory_claim(&second), Status.Claimed)
+	testing.expect_value(t, directory_claim(&second, "eski-other.lock"), Status.Ok)
+	third: Directory
+	if !testing.expect_value(t, directory_open(&third, path), Status.Ok) {
+		return
+	}
+	defer directory_close(&third)
+	testing.expect_value(t, directory_claim(&third), Status.Claimed)
+	directory_close(&first)
+	testing.expect_value(t, directory_claim(&third), Status.Ok)
+}
