@@ -201,6 +201,7 @@ owners_forget :: proc(c: ^Conn, id: []u8) {
 	}
 	tokens := label_token_cache_drop_owner(string(id))
 	sequence := access_forget_noted()
+	change_log_forget_noted()
 	aof_emit_explicit(c, {aof_bytes("OWNERS"), aof_bytes("FORGET"), id}, true)
 	if label_audit_active() && !aof.loading {
 		b := make([dynamic]u8, context.temp_allocator)

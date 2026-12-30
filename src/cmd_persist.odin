@@ -1789,6 +1789,7 @@ persist_prepare_shutdown :: proc(flags_in: Shutdown_Flags) -> bool {
 		}
 	}
 	aof_shutdown()
+	change_log_shutdown()
 	forgotten := !pst.loading && access_forget_uncovered()
 	if forgotten && .Nosave in flags {
 		plog(LOG_WARNING, "Exiting without a save although OWNERS FORGET ran after the last snapshot: the data file still holds the data it removed")
@@ -1882,6 +1883,7 @@ persist_cron :: proc() {
 	zset_reset_scratch()
 	persist_check_child()
 	aof_cron()
+	change_log_cron()
 	switch {
 	case pst.child_pid > 0 || pst.loading:
 	case pst.bgsave_scheduled:

@@ -28,7 +28,7 @@ The verifier removes its previous success receipt before checking inputs. Runtim
 | `src/cmd_persist.odin`, `src/lua_debug.odin`, `src/config.odin`, `src/main.odin` | Persistence/debugger fork callers, shutdown joins and early-startup/daemon lifecycle context |
 | `src/persist_support.odin` | Log line writer used by background callbacks; persistence child setup, which asks for SIGKILL when the parent dies and exits at once if the parent is already gone; neither is modelled |
 
-The source manifest pins these files, and the repository source digest pins the full qualified runtime inputs. The release checkpoint has source SHA-256 `21e8c412e9a2154a8ad1d7eb54bb33d06ac314ef11d30e5a484691db5d623fbd` and executable SHA-256 `9662d4d057f87f133936f7e3f59ead076493936a098aa7061bb60efd2a9d037d`.
+The source manifest pins these files, and the repository source digest pins the full qualified runtime inputs. The release checkpoint has source SHA-256 `fa543085635d43e987ca8a1d454d1eecb25a13ae67df4e3cd360a29d8fb003c7` and executable SHA-256 `929ea3c7ca657df211b2308309e7288c91f36669840891842f98fec941a25856`.
 
 ## Finite state spaces
 

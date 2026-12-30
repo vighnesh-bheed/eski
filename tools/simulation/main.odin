@@ -47,6 +47,10 @@ main :: proc() {
 		run_disk(seed)
 	case "restart":
 		run_restart(seed)
+	case "labels-restart":
+		run_scoped_restart(seed, false)
+	case "owners-restart":
+		run_scoped_restart(seed, true)
 	case "labels":
 		run_visibility(seed, steps, false, variant == "hidden")
 	case "owners":

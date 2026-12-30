@@ -1619,6 +1619,9 @@ aof_stage_commit :: proc(wrap: bool) {
 			delete(aof.stage)
 			aof.stage = nil
 		}
+		if change_log_scope_waits {
+			change_log_scope_recorded()
+		}
 	}
 	if aof.stage_count == 0 || aof.fd < 0 {
 		return

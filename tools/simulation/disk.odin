@@ -13,6 +13,7 @@ Fault :: enum {
 	Lie_Sync,
 	Directory_Sync,
 	Truncate,
+	Power,
 }
 
 Inode :: struct {
@@ -35,6 +36,7 @@ Disk_Model :: struct {
 	fault_after: int,
 	short_write: int,
 	lie_count: int,
+	dead: bool,
 }
 
 disk_io :: proc(disk: ^Disk_Model) -> log.Disk {
@@ -130,6 +132,13 @@ hit_fault :: proc(disk: ^Disk_Model, fault: Fault) -> bool {
 	return true
 }
 
+power_cut :: proc(disk: ^Disk_Model) -> bool {
+	if hit_fault(disk, .Power) {
+		disk.dead = true
+	}
+	return disk.dead
+}
+
 disk_list :: proc(state: rawptr, ids: ^[dynamic]log.Cursor) -> log.Status {
 	for entry in (^Disk_Model)(state).names {
 		if entry.inode != 0 && entry.name.kind == .Segment {
@@ -143,7 +152,7 @@ disk_open :: proc(state: rawptr, name: log.File_Name, mode: log.Open_Mode) -> (l
 	disk := (^Disk_Model)(state)
 	index := entry_for(&disk.names, name)
 	if mode == .Create {
-		if index >= 0 {
+		if index >= 0 || power_cut(disk) {
 			return 0, .IO
 		}
 		index = free_entry(&disk.names)
@@ -184,7 +193,7 @@ disk_read :: proc(state: rawptr, file: log.File, offset: i64, data: []u8) -> (in
 disk_write :: proc(state: rawptr, file: log.File, offset: i64, data: []u8) -> (int, log.Status) {
 	disk := (^Disk_Model)(state)
 	node := file_inode(state, file)
-	if offset < 0 || offset > DISK_FILE_BYTES || hit_fault(disk, .Write) {
+	if offset < 0 || offset > DISK_FILE_BYTES || power_cut(disk) || hit_fault(disk, .Write) {
 		return 0, .IO
 	}
 	count := len(data)
@@ -207,7 +216,7 @@ disk_write :: proc(state: rawptr, file: log.File, offset: i64, data: []u8) -> (i
 
 disk_truncate :: proc(state: rawptr, file: log.File, size: i64) -> log.Status {
 	disk := (^Disk_Model)(state)
-	if size < 0 || size > DISK_FILE_BYTES || hit_fault(disk, .Truncate) {
+	if size < 0 || size > DISK_FILE_BYTES || power_cut(disk) || hit_fault(disk, .Truncate) {
 		return .IO
 	}
 	trace("disk truncate inode=%d size=%d", int(file), size)
@@ -218,7 +227,7 @@ disk_truncate :: proc(state: rawptr, file: log.File, size: i64) -> log.Status {
 disk_sync :: proc(state: rawptr, file: log.File) -> log.Status {
 	disk := (^Disk_Model)(state)
 	node := file_inode(state, file)
-	if hit_fault(disk, .Sync) {
+	if power_cut(disk) || hit_fault(disk, .Sync) {
 		return .IO
 	}
 	if hit_fault(disk, .Lie_Sync) {
@@ -233,7 +242,7 @@ disk_sync :: proc(state: rawptr, file: log.File) -> log.Status {
 
 disk_sync_dir :: proc(state: rawptr) -> log.Status {
 	disk := (^Disk_Model)(state)
-	if hit_fault(disk, .Directory_Sync) {
+	if power_cut(disk) || hit_fault(disk, .Directory_Sync) {
 		return .IO
 	}
 	disk.durable_names = disk.names
@@ -252,6 +261,9 @@ disk_rename :: proc(state: rawptr, from, to: log.File_Name) -> log.Status {
 	if from_slot < 0 {
 		return .Missing
 	}
+	if power_cut(disk) {
+		return .IO
+	}
 	to_slot := entry_for(&disk.names, to)
 	if to_slot >= 0 && to_slot != from_slot {
 		id := disk.names[to_slot].inode
@@ -268,6 +280,9 @@ disk_remove :: proc(state: rawptr, name: log.File_Name) -> log.Status {
 	index := entry_for(&disk.names, name)
 	if index < 0 {
 		return .Missing
+	}
+	if power_cut(disk) {
+		return .IO
 	}
 	trace("disk unlink %v position=%d", name.kind, name.segment.position)
 	id := disk.names[index].inode
@@ -299,6 +314,7 @@ disk_crash :: proc(disk: ^Disk_Model, tear: int = 0) {
 	}
 	disk.fault = .None
 	disk.fault_after = 0
+	disk.dead = false
 }
 
 disk_flip_byte :: proc(disk: ^Disk_Model, name: log.File_Name, at: int) {

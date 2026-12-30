@@ -30,8 +30,8 @@
   "src/keyspace_owners_scan.odin": "e635086ac7007e8d44590d44499a97a85e7646dd030ddece225508f4d5ee915d",
   "src/keyspace_owners_forget.odin": "274f1ee41ae267625ac0439498caa8057ab8cc886e2f0fd480d14ded97063520",
   "src/keyspace_owners_quota.odin": "f593e9913b8faf6330e086eff86f678d8d7054152328f675573a7b5cecfb6f80",
-  "src/owner_commands.odin": "a6d32a1360ff6ce0380f2a0cf8155b747e63c6d16fdaab94635fb803a36de028",
+  "src/owner_commands.odin": "8937c50b037a7ec7c65730792f7451b9d795d0c25d847c7f82cd142d880a6e96",
   "src/cmd_server.odin": "a308dcd0d100c3a524128f0f7f50f284cd4be6a8fa4be49b5c1ceca680a4967d",
-  "src/cmd_persist.odin": "34abc943f08fa97ce08a7807046b1a798158c2d546837359bff57378a2c51fe1",
-  "src/persist_access.odin": "64d5a73ee36c947d13952b9e98ffe14bd4bcbe71022a46d48b272044adf6437b"
+  "src/cmd_persist.odin": "78d3b20dbe7cdc147c93aab2a402c0ab5555c2c376386920380386a72fd5dfd0",
+  "src/persist_access.odin": "a36fb61ee2daa0b3f95088e2b30f4b71d36369c45447422e2b4f381b2d3ee69c"
 }

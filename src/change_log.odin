@@ -9,13 +9,13 @@ CHANGE_LOG_APPENDONLY :: "change-log-dir requires appendonly yes"
 
 CHANGE_LOG_ENCRYPTED :: "change-log-dir is incompatible with encrypted persistence"
 
-CHANGE_LOG_OWNERS :: "change-log-dir is incompatible with owner mode"
-
 CHANGE_LOG_MODE :: "a label scheme or owner mode cannot be turned on while change-log-dir is configured; set it in the configuration and restart"
 
 CHANGE_LOG_DIRECTORY :: "dir cannot change while change-log-dir is configured"
 
 ERR_CHANGE_LOG_RELOAD :: "ERR DEBUG reload is incompatible with change-log-dir"
+
+CHANGE_LOG_DROPS :: 8
 
 change_log_dir: string
 
@@ -36,7 +36,15 @@ change_log_db := i32(-1)
 change_log_scope: [dynamic]u8
 
 @(private = "file")
+change_log_scope_next: [dynamic]u8
+
+change_log_scope_waits: bool
+
+@(private = "file")
 change_log_scope_moved: bool
+
+@(private = "file")
+change_log_last_forget: u64
 
 change_log_config_startup :: proc() {
 	if change_log_dir == "" {
@@ -44,9 +52,6 @@ change_log_config_startup :: proc() {
 	}
 	if encryption_key_file != "" || encryption_key_file_previous != "" || encryption_adopt_plain {
 		config_fatal(0, "", CHANGE_LOG_ENCRYPTED)
-	}
-	if owners_on {
-		config_fatal(0, "", CHANGE_LOG_OWNERS)
 	}
 	if !aof.wanted {
 		config_fatal(0, "", CHANGE_LOG_APPENDONLY)
@@ -74,6 +79,7 @@ change_log_scope_encode :: proc(mode: Access_Mode, out: ^[dynamic]u8) -> changel
 	}
 	scope := changelog.Scope {
 		flags = change_log_flags(mode),
+		forget = access_forget_seq if mode.owners else 0,
 		names = {.Levels = names[.Level][:], .Compartments = names[.Compartment][:], .Trusts = names[.Trust][:]},
 	}
 	return changelog.scope_encode(scope, out)
@@ -84,10 +90,19 @@ change_log_scope_changed :: proc() {
 	if !change_log_active || mode == {} {
 		return
 	}
-	if status := change_log_scope_encode(mode, &change_log_scope); status != .Ok {
+	if status := change_log_scope_encode(mode, &change_log_scope_next); status != .Ok {
 		change_log_stop(fmt.tprintf("%v", status))
 		return
 	}
+	change_log_scope_waits = true
+	if !aof.in_cmd && !aof.in_tx {
+		change_log_scope_recorded()
+	}
+}
+
+change_log_scope_recorded :: proc() {
+	change_log_scope, change_log_scope_next = change_log_scope_next, change_log_scope
+	change_log_scope_waits = false
 	change_log_scope_moved = true
 }
 
@@ -144,8 +159,60 @@ change_log_detach :: proc() {
 
 change_log_stop :: proc(reason: string) {
 	plog(LOG_WARNING, "Change log stopped; its current epoch will no longer accept records: ", reason)
+	change_log_last_forget = change_log_forgotten()
 	changelog.close(&change_log_state)
 	change_log_detach()
+	change_log_forget_warn()
+}
+
+change_log_forgotten :: proc() -> u64 {
+	return change_log_state.segments[0].forget if change_log_active else change_log_last_forget
+}
+
+@(private = "file")
+change_log_forget_warn :: proc() {
+	if owners_on && change_log_forgotten() < access_forget_seq {
+		plog(LOG_WARNING, "The change log in ", change_log_dir, " can still hold data that OWNERS FORGET removed, up to forget sequence ", fmt.tprintf("%d", access_forget_seq), "; the next start with this change-log-dir removes it, or delete the files")
+	}
+}
+
+change_log_forget_noted :: proc() {
+	if change_log_active {
+		change_log_scope_changed()
+	} else if change_log_dir != "" && !aof.loading {
+		change_log_forget_warn()
+	}
+}
+
+@(private = "file")
+change_log_drop_forgotten :: proc(most: int) {
+	if !change_log_active || len(change_log_state.segments) < 2 || change_log_forgotten() >= access_forget_in_aof {
+		return
+	}
+	status := changelog.directory_lock(&change_log_directory, true)
+	if status == .Ok {
+		status = changelog.drop_forgotten(&change_log_state, access_forget_in_aof, most)
+	}
+	if status != .Ok {
+		change_log_stop(fmt.tprintf("%v", status))
+		return
+	}
+	changelog.directory_unlock(&change_log_directory)
+	if change_log_forgotten() >= access_forget_in_aof {
+		plog(LOG_NOTICE, "The change log no longer holds records from before OWNERS FORGET, up to forget sequence ", fmt.tprintf("%d", access_forget_in_aof))
+	}
+}
+
+change_log_cron :: proc() {
+	change_log_drop_forgotten(CHANGE_LOG_DROPS)
+}
+
+change_log_shutdown :: proc() {
+	if change_log_dir == "" || pst.loading {
+		return
+	}
+	change_log_drop_forgotten(max(int))
+	change_log_forget_warn()
 }
 
 change_log_payload :: proc(flags: u8, db: i32, batch: []u8) -> []u8 {
