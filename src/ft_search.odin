@@ -84,6 +84,7 @@ Search_Sort :: struct {
 	scoped:    bool,
 	fold_text: bool,
 	on_json: bool,
+	slot:      int,
 }
 
 Search_Sort_Value :: struct {
@@ -293,10 +294,10 @@ ft_search_prepare :: proc(c: ^Conn, argv: [][]u8, p: ^FT_Search_Prepared, plan: 
 	if search_ranked_window(sort, knn != nil, options.scorer_kind) || (knn == nil && p.window == 0 && !search_order_whole()) {
 		options.limit = p.window
 	}
-	p.pick = Search_Pick{sort = sort, keep = max(int) if search_order_whole() else p.window, now = view.state.now, source = search_sort_source(sort)}
+	p.pick = Search_Pick{sort = sort, keep = max(int) if search_order_whole() else p.window, now = view.state.now, source = search_sort_source(view, sort)}
 	p.picking = knn == nil && !(sort.kind == .Score && fi.scorer_needs(options.scorer_kind, .Normalised))
 	p.scored = options^
-	search_plain_options(options, view, index, parsed, request, sort, knn != nil, p.window)
+	search_plain_options(options, view, parsed, request, sort, knn != nil, p.window)
 	when ODIN_TEST {
 		search_route_note(c, view, options.scorer_kind, parsed)
 	}
@@ -320,13 +321,15 @@ ft_search_finish :: proc(c: ^Conn, p: ^FT_Search_Prepared, walker: ^Search_Walke
 	rows, total, truncated, good := search_collect(c, view, p.parsed, p.options, knn, walker, by_id, pick)
 	if good && view.state.refused {
 		view.state.refused = false
-		p.pick.source.numbers = nil
+		p.pick.heaped, p.pick.source.numbers = false, nil
+		search_walker_spend(walker)
 		search_plain_note(.Redone)
 		rows, total, truncated, good = search_collect(c, view, p.parsed, p.scored, knn, walker, by_id, pick)
 	}
 	if !good {
 		return
 	}
+	search_ordered_audit(c, p, rows, total)
 	ordered := rows[:]
 	if knn != nil {
 		nearest := Search_Sort{kind = .Distance, scoped = labels_on}
@@ -398,26 +401,11 @@ search_collect :: proc(c: ^Conn, view: ^Search_Query_View, parsed: ^fq.Parsed, o
 		explained := len(result.explanations) != 0
 		hits := result.hits[:]
 		if result.ordered && pick != nil {
-			stored := pick.source
-			stored.numbers = nil
-			for hit, at in hits {
-				doc := dt.get(&data.docs, hit.doc)
-				row := Search_Row{key = doc.key, scope = scope, id = hit.doc, part = u32(ordinal)}
-				row.sort = search_row_sort_value(&row, pick.sort^, pick.now, &stored)
-				if !row.sort.present || row.sort.number != hit.score {
-					fi.result_destroy(&result)
-					search_plain_note(.Refused)
-					view.state.refused = true
-					return nil, 0, false, true
-				}
-				search_plain_note(.Checked)
-				if view.state.check_from + at >= view.state.page_from {
-					search_work_note(.Rows)
-					append(&found, row)
-				}
-			}
-			view.state.placed = true
+			search_ordered_rows(view, &found, hits, ordinal, pick)
 			fi.result_destroy(&result)
+			if view.state.refused {
+				return nil, 0, false, true
+			}
 			continue
 		}
 		if normalised {

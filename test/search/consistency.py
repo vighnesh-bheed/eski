@@ -20,7 +20,8 @@ OUTSIDE = 10
 VSETS = 4
 ELEMENTS = 24
 VDIM = 8
-BATTERY = {"filter": 30, "scored": 15, "knn": 6, "range": 3, "hybrid": 6}
+BATTERY = {"filter": 30, "scored": 15, "knn": 6, "range": 3, "hybrid": 6, "sorted": 12}
+PAGES = ((0, 12), (3, 7), (30, 50))
 PADDING = "7777"
 ALLOWED_ERRORS = ("ERR no such key", "ERR source and destination objects are the same", "ERR new objects must be created at the root", "ERR Path", "ERR path",
                   "WRONGTYPE", "ERR could not perform this operation on a key that doesn't exist", "Existing key has wrong Redis type")
@@ -367,6 +368,10 @@ class Run:
                 "SEARCH", c.guard_query(c.render(grammar.query(True))), "VSIM", "@vf_%s" % c.METRICS[i % 3].lower(), "$v",
                 "KNN", 2, "K", self.limit, "COMBINE", *fusion, "WINDOW", self.limit, "LIMIT", 0, self.limit,
                 "PARAMS", 2, "v", c.vector_blob(self.vectors[i % 4])]))
+        for i in range(BATTERY["sorted"]):
+            text = "*" if i % 2 == 0 else c.guard_query(c.render(grammar.query()))
+            field, order = "nm"[i // 2 % 2], ("ASC", "DESC")[i // 4 % 2]
+            queries.append(("sorted", [text, "SORTBY", field, order, "RETURN", 1, field, "LIMIT", *PAGES[i % 3]]))
         return queries
 
     def answers(self, user, name, battery):
@@ -375,6 +380,8 @@ class Run:
             argv = ["FT.SEARCH", name, tail[0], *tail[1:], "LIMIT", 0, self.limit, "DIALECT", 2]
             if kind.startswith("hybrid"):
                 argv = ["FT.HYBRID", name, *tail]
+            elif kind == "sorted":
+                argv = ["FT.SEARCH", name, *tail, "DIALECT", 2]
             reply = user.client.call(*argv)
             if isinstance(reply, c.Error):
                 out.append((kind, argv, ("error", str(reply))))
@@ -389,6 +396,12 @@ class Run:
                 values = info_map(reply)
                 rows = {row[b"__key"].decode(): float(row[b"__score"]) for row in map(info_map, values[b"results"])}
                 out.append((kind, argv, (values[b"total_results"], rows if kind == "hybrid" else dict.fromkeys(rows))))
+            elif kind == "sorted":
+                total, rows = c.field_rows(reply)
+                read = [(key, [value if value is None else float(value) for value in fields.values()]) for key, fields in rows]
+                if self.mode == "off":
+                    read = [(None, [value for value in values if value is not None]) for key, values in read]
+                out.append((kind, argv, (total, [(key, *values) for key, values in read])))
             else:
                 total, rows = c.field_rows(reply)
                 out.append((kind, argv, (total, {key: float(fields["dist"]) for key, fields in rows})))
@@ -410,7 +423,7 @@ class Run:
         problems = []
         for (kind, argv, a), (_, _, b) in zip(left, right):
             failed = any(isinstance(side, tuple) and side[:1] == ("error",) for side in (a, b))
-            if kind in ("aggregate", "info") or failed:
+            if kind in ("aggregate", "info", "sorted") or failed:
                 if failed or a != b:
                     problems.append({"argv": c.shown(argv), "left": repr(a)[:600], "right": repr(b)[:600]})
                 continue
@@ -487,7 +500,9 @@ class Run:
         def keyed(answers):
             rows = []
             for shape, argv, answer in answers:
-                if shape not in ("aggregate", "info") and answer[0] != "error":
+                if shape == "sorted" and answer[0] != "error":
+                    answer = (answer[0], [(key.removeprefix(FLAT), *value) for key, *value in answer[1]])
+                elif shape not in ("aggregate", "info") and answer[0] != "error":
                     answer = (answer[0], {key.removeprefix(FLAT): value for key, value in answer[1].items()})
                 if shape != "info":
                     rows.append((KEYS_ONLY.get(shape, shape), argv, answer))

@@ -10,6 +10,7 @@ import cp "compute"
 import fi "ftindex"
 import ht "hashtype"
 import lb "label"
+import "numindex"
 import ow "owner"
 
 @(private = "file")
@@ -61,6 +62,8 @@ Scoped_Test :: struct {
 	rest:      Cmd_Hot,
 	used:      int,
 	moved:     int,
+	ranked:    int,
+	unranked:  int,
 }
 
 scoped_places := [Scoped_Mode][]Scoped_Place{
@@ -299,9 +302,12 @@ scoped_document :: proc(s: ^Scoped_Test, place: Scoped_Place, key: string) -> st
 		return scoped_run(s, place, "JSON.SET", key, "$", strings.concatenate({`{"t":"`, text, `","v":[`, near[0], ",", near[1], `]}`}, context.temp_allocator))
 	}
 	args := make([dynamic]string, context.temp_allocator)
-	append(&args, "HSET", key, "t", text, "g", fmt.tprintf("t%d", at % 4), "n", fmt.tprintf("%d", at % 50), "place", fmt.tprintf("13.%d,52.%d", at % 9, 3 + at % 5), "flat", job_vector(at))
+	append(&args, "HSET", key, "t", text, "g", fmt.tprintf("t%d", at % 4), "place", fmt.tprintf("13.%d,52.%d", at % 9, 3 + at % 5), "flat", job_vector(at))
 	if at % 3 == 0 {
 		append(&args, "m", "some")
+	}
+	if at % 8 != 0 {
+		append(&args, "n", fmt.tprintf("%d", at % 50))
 	}
 	return scoped_run(s, place, ..args[:])
 }
@@ -361,6 +367,8 @@ scoped_query :: proc(s: ^Scoped_Test) -> []string {
 		{"FT.SEARCH", "sc", text, "WITHSCORES", "SCORER", scorer, "LIMIT", "0", page},
 		{"FT.SEARCH", "sc", text, "WITHSCORES", "EXPLAINSCORE", "SCORER", scorer, "LIMIT", "0", "4"},
 		{"FT.SEARCH", "sc", text, "SORTBY", "n", "DESC", "LIMIT", "1", page},
+		{"FT.SEARCH", "sc", text, "SORTBY", "n", "ASC", "WITHSORTKEYS", "NOCONTENT", "LIMIT", page, page},
+		{"FT.SEARCH", "sc", text, "SORTBY", "n", "ASC", "NOCONTENT", "LIMIT", "0", "100"},
 		{"FT.SEARCH", "sc", text, "NOCONTENT", "LIMIT", "0", "100"},
 		{"FT.SEARCH", "sc", text, "LIMIT", "0", "0"},
 		{"FT.SEARCH", "sc", text, "INKEYS", "4", "sc:1", "sc:4", "sc:8", "sc:12"},
@@ -424,9 +432,12 @@ scoped_round :: proc(t: ^testing.T, s: ^Scoped_Test, round: int) {
 		srv.now_ms += 2000
 	}
 	want := job_shown(args, scoped_run(s, reader, ..args))
+	fi.execute_work = {}
 	got := job_shown(args, job_answer(&s.job))
 	testing.expectf(t, got == want && len(got) > 0 && got[0] != '-', "%s\ninline: %q\npublished: %q", name, want, got)
 	if search_job_events[.Answered] > answered {
+		s.ranked += fi.execute_work[.Ordered]
+		s.unranked += fi.execute_work[.Unordered]
 		s.used += 1
 		s.moved += int(want != before)
 	}
@@ -525,9 +536,60 @@ deferred_acceptance_matches_acceptance_inside_the_walk :: proc(t: ^testing.T) {
 			}
 			testing.expectf(t, s.used > SCOPED_ROUNDS / 2, "%v: only %d of %d recorded walks were used", mode, s.used, SCOPED_ROUNDS)
 			testing.expectf(t, s.moved > 0, "%v: no document was uncovered between a walk and its publication", mode)
+			testing.expectf(t, s.ranked > 0 && s.unranked > 0, "%v: %d recorded walks were ordered by the index and %d left to the row sort", mode, s.ranked, s.unranked)
 			control := []string{"FT.SEARCH", "sc", "*", "NOCONTENT", "LIMIT", "0", "400", "TIMEOUT", "0"}
 			accepted := scoped_run(&s, scoped_readers[mode][0], ..control)
 			testing.expectf(t, scoped_unscreened(&s, control) != accepted, "%v: a query without acceptance answers the same: %q", mode, accepted)
+		}
+		scoped_close(&s)
+	}
+}
+
+@(test)
+an_ordered_scoped_page_is_published_from_its_recorded_walks :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	defer free_all(context.temp_allocator)
+	args := []string{"FT.SEARCH", "sc", "*", "SORTBY", "n", "ASC", "NOCONTENT", "WITHSORTKEYS", "LIMIT", "0", "10", "TIMEOUT", "0"}
+	for mode in Scoped_Mode {
+		s: Scoped_Test
+		if scoped_open(t, &s, mode) {
+			own := scoped_readers[mode][0]
+			for i in 0 ..< SCOPED_KEYS {
+				scoped_document(&s, own, fmt.tprintf("sc:own:%d", i))
+			}
+			scoped_base(&s)
+			for bent in -1 ..< 2 {
+				scoped_send(&s, .Asker, scoped_headed(&s, own, args))
+				task := job_task(&s.job)
+				if !testing.expectf(t, task != nil && !task.coordinated && len(task.memos) == 2, "%v: the query did not reach the pool with two walks", mode) {
+					break
+				}
+				cp.wait_done(&compute_pool, &task.job)
+				numbers: ^numindex.Index
+				entry: numindex.Entry
+				if bent >= 0 {
+					data := task.plan.parts[bent].data
+					field, _ := fi.field_index(data, "n")
+					numbers = data.slots[field].numbers
+					entry = numbers.leaves[0].entries[0]
+					testing.expect(t, numindex.remove(numbers, entry.doc, entry.value))
+					numindex.add(numbers, entry.doc, entry.value - 1)
+				}
+				fi.execute_work = {}
+				search_plain_work = {}
+				got := job_answer(&s.job)
+				work, plain := fi.execute_work, search_plain_work
+				want := scoped_run(&s, own, ..args)
+				testing.expectf(t, got == want && len(got) > 0 && got[0] != '-', "%v, bent %d\ninline: %q\npublished: %q", mode, bent, want, got)
+				testing.expectf(t, plain[.Refused] == int(bent >= 0) && plain[.Redone] == int(bent >= 0), "%v, bent %d: %v", mode, bent, plain)
+				answered := 2 if bent < 0 else bent + 1
+				testing.expectf(t, work[.Ordered] == answered && (bent >= 0 || work[.Scored] == 0), "%v, bent %d: %v", mode, bent, work)
+				job_expect(t, &s.job, fmt.tprintf("%v, bent %d", mode, bent), {submitted = 1, completed = 1, redone = i64(bent >= 0), answered = i64(answered), calls = 2})
+				if bent >= 0 {
+					testing.expect(t, numindex.remove(numbers, entry.doc, entry.value - 1))
+					numindex.add(numbers, entry.doc, entry.value)
+				}
+			}
 		}
 		scoped_close(&s)
 	}

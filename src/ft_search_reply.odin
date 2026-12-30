@@ -13,7 +13,6 @@ import zt "zsettype"
 @(private = "package")
 search_sort_spec :: proc(index: ^Search_Index, request: ^Search_Request, parsed: ^fq.Parsed, knn: bool) -> (Search_Sort, string) {
 	out := Search_Sort{scoped = labels_on, desc = request.sort_desc, on_json = index.spec.on_json}
-	search_sort_offer = {}
 	search_snippet_defer(request, parsed, knn)
 	if !request.has_sort {
 		out.kind = .Id if knn else .Score
@@ -29,11 +28,8 @@ search_sort_spec :: proc(index: ^Search_Index, request: ^Search_Request, parsed:
 	for field, i in index.spec.definition.fields {
 		if field.name == name {
 			out.kind = .Numeric if field.kind == .Numeric else .Text
-			out.field = field.source
+			out.field, out.slot = field.source, i
 			out.fold_text = field.sortable && !index.spec.attributes[i].unf
-			if out.kind == .Numeric && !out.on_json {
-				search_sort_offer_make(index, i, out.field)
-			}
 			return out, ""
 		}
 	}
@@ -69,8 +65,8 @@ search_row_sort_value :: proc(row: ^Search_Row, spec: Search_Sort, now: u64, sou
 			}
 			return {}
 		}
-		if spec.kind == .Numeric && source != nil && source.numbers != nil {
-			if value, held := search_number_column_value(source.numbers, row.id); held {
+		if spec.kind == .Numeric && source != nil && int(row.part) < len(source.numbers) {
+			if value, held := search_number_column_value(&source.numbers[row.part], row.id); held {
 				return {true, value, ""}
 			}
 		}

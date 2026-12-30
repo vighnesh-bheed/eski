@@ -57,6 +57,7 @@ Execute_Options :: struct {
 	order_field:   int,
 	order_desc:    bool,
 	order_skip:    int,
+	order_ties:    bool,
 }
 
 ORDER_WALK_SHARE :: 64
@@ -936,13 +937,9 @@ execute :: proc(ix: ^Index, parsed: ^ftq.Parsed, options: Execute_Options, alloc
 	if !validate_tree(&b, parsed.query.root) {
 		return result, b.err, b.query_err
 	}
-	if opts.ordered && opts.unscored && !opts.explain_scores && !opts.track_matches {
-		b.walk = order_numbers(&b)
-		for node in parsed.query.nodes {
-			if node.kind == .Vector {
-				b.walk = nil
-			}
-		}
+	screened := execution_screened(&opts)
+	if !screened {
+		b.walk = order_walk(&b)
 	}
 	root: Built
 	if top := ftq.node_get(b.q, parsed.query.root); b.walk != nil && walk_range(&b, top) {
@@ -961,7 +958,22 @@ execute :: proc(ix: ^Index, parsed: ^ftq.Parsed, options: Execute_Options, alloc
 		return result, .None, {}
 	}
 	re, rqe := run_root(&b, root.cursor)
+	if re == .None && screened {
+		re = order_hits(ix, parsed, &opts, &result, b.a)
+	}
 	return result, re, rqe
+}
+
+order_walk :: proc(b: ^Builder) -> ^numindex.Index {
+	if !b.opts.ordered || !b.opts.unscored || b.opts.explain_scores || b.opts.track_matches {
+		return nil
+	}
+	for node in b.q.nodes {
+		if node.kind == .Vector {
+			return nil
+		}
+	}
+	return order_numbers(b)
 }
 
 order_numbers :: proc(b: ^Builder) -> ^numindex.Index {
@@ -1143,9 +1155,26 @@ run_ordered :: proc(b: ^Builder, root: ^retrieve.Cursor, numbers: ^numindex.Inde
 		return run_ranged(b, numbers, words)
 	}
 	r.total = total
+	answered, problem := walk_marked(b, numbers, words, total, &r.hits)
+	if problem != .None {
+		return problem, {}
+	}
+	if answered {
+		r.ordered = true
+		execute_note(.Ordered)
+		return .None, {}
+	}
+	execute_note(.Unordered)
+	clear(&r.hits)
+	return emit_marked(r, words, total), {}
+}
+
+walk_marked :: proc(b: ^Builder, numbers: ^numindex.Index, words: []u64, total: int, hits: ^[dynamic]Hit) -> (answered: bool, err: Error) {
 	want := min(b.limit, total)
+	most := total if b.opts.order_ties else want
 	skip := max(b.opts.order_skip, 0)
 	taken := 0
+	value: f64
 	budget := ORDER_WALK_SLACK + ORDER_WALK_SHARE * min(total, (max(int) - ORDER_WALK_SLACK) / ORDER_WALK_SHARE)
 	desc := b.opts.order_desc
 	leaves := numbers.leaves[:]
@@ -1154,40 +1183,78 @@ run_ordered :: proc(b: ^Builder, root: ^retrieve.Cursor, numbers: ^numindex.Inde
 		first = numindex.leaf_for(numbers, numindex.Entry{value = lo.value, doc = 0})
 		last = numindex.leaf_for(numbers, numindex.Entry{value = hi.value, doc = max(u32)})
 	}
-	walk: for step in 0 ..= last - first {
-		if taken >= want || budget <= 0 {
-			break
+	for step in 0 ..= last - first {
+		if taken >= most {
+			return true, .None
+		}
+		if budget <= 0 {
+			return false, .None
 		}
 		entries := leaves[last - step if desc else first + step].entries[:]
 		budget -= len(entries)
 		execute_note(.Walked, len(entries))
 		for k in 0 ..< len(entries) {
 			e := entries[len(entries) - 1 - k if desc else k]
+			if taken >= want && e.value != value {
+				return true, .None
+			}
 			if words[e.doc >> 6] & (u64(1) << (e.doc & 63)) == 0 {
 				continue
 			}
 			taken += 1
+			value = e.value
 			if taken > skip {
-				if _, full := append(&r.hits, Hit{doc = e.doc, score = e.value, distance = math.nan_f64()}); full != nil {
-					return .Out_Of_Memory, {}
+				if _, full := append(hits, Hit{doc = e.doc, score = e.value, distance = math.nan_f64()}); full != nil {
+					return false, .Out_Of_Memory
 				}
 			}
-			if taken >= want {
-				break walk
+			if taken >= most {
+				return true, .None
 			}
 		}
 		if !check_deadline(b) {
-			return .Timeout, {}
+			return false, .Timeout
 		}
 	}
-	if taken >= want {
-		r.ordered = true
-		execute_note(.Ordered)
-		return .None, {}
+	return taken >= want, .None
+}
+
+order_hits :: proc(ix: ^Index, parsed: ^ftq.Parsed, opts: ^Execute_Options, r: ^Result, allocator: runtime.Allocator) -> Error {
+	total := len(r.hits)
+	if !opts.ordered || total == 0 {
+		return .None
 	}
-	execute_note(.Unordered)
-	clear(&r.hits)
-	return emit_marked(r, words, total), {}
+	b := Builder{ix = ix, q = &parsed.query, parsed = parsed, opts = opts, result = r, a = allocator, limit = opts.limit.? or_else -1}
+	numbers := order_walk(&b)
+	if numbers == nil || !mark_worth(&b, f64(total)) {
+		return .None
+	}
+	words, failed := make([]u64, int(doctable.max_id(&ix.docs) >> 6) + 1, allocator)
+	if failed != nil {
+		return .Out_Of_Memory
+	}
+	for hit in r.hits {
+		words[hit.doc >> 6] |= u64(1) << (hit.doc & 63)
+	}
+	execute_note(.Marked, total)
+	page: [dynamic]Hit
+	page, failed = make([dynamic]Hit, 0, min(b.limit, total), allocator)
+	if failed != nil {
+		return .Out_Of_Memory
+	}
+	answered, problem := walk_marked(&b, numbers, words, total, &page)
+	if problem != .None {
+		return problem
+	}
+	if !answered {
+		execute_note(.Unordered)
+		return .None
+	}
+	copy(r.hits[:], page[:])
+	resize(&r.hits, len(page))
+	r.ordered = true
+	execute_note(.Ordered)
+	return .None
 }
 
 emit_marked :: proc(r: ^Result, words: []u64, total: int) -> Error {

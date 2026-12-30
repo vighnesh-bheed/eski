@@ -245,6 +245,21 @@ class Pairs(Base):
         c = self.check('plain', arguments=('--keyspace-threads', '2'))
         self.assertGreater(int(info(c)['keyspace_jobs_submitted']), 0)
 
+    def test_sorted_pages_of_every_reader_join_to_the_whole_list(self):
+        for mode in ss.MODES:
+            (unused, c, readers), b = self.loaded(mode), self.loaded(mode, workers=0)[1]
+            before, sent = vs.compute(c, mode), 0
+            for reader, prefix in readers:
+                for sort in ss.SORTS:
+                    what = '%s mode, %s, %r' % (mode, reader, sort)
+                    total, *rows = b.call(*prefix, *sort, 'LIMIT', 0, 300)
+                    pages = [c.call(*prefix, *sort, 'LIMIT', offset, 10) for offset in range(0, total, 10)]
+                    self.assertEqual([page[0] for page in pages], [total] * len(pages), what)
+                    self.assertEqual([item for page in pages for item in page[1:]], rows, what)
+                    self.assertEqual(c.call(*prefix, *sort, 'LIMIT', 0, 300), [total, *rows], what)
+                    sent += len(pages) + 1
+            self.assertEqual(self.moved(c, before, mode), self.jobs(sent))
+
 
 def change(name, *events, requests=None, setup=(), touches=True):
     return name, events, requests or ss.asked(), setup, touches
@@ -771,11 +786,11 @@ class Hidden(Jobs):
                 client.send(*request)
             c.send(*vs.top(mode), 'BGSAVE' if kind == 'fork' else 'DBSIZE')
             low[3].send('HSET', 'cap:low', *ss.MARK)
-            low[4].send_many([('INFO', 'everything'), ('CLIENT', 'LIST')])
+            low[4].send_many([('CLIENT', 'LIST'), ('INFO', 'everything')])
         for client in (*crowd, c):
             self.assertNotIsInstance(client.reply(), ServerError)
-        seen = {'replies': [self.answer(client) for client in low[:4]], 'statistics during jobs': vsim.low_info(low[4].reply()),
-                'connections during jobs': vsim.own_clients(low[4].reply())}
+        seen = {'replies': [self.answer(client) for client in low[:4]], 'connections during jobs': vsim.own_clients(low[4].reply()),
+                'statistics during jobs': vsim.low_info(low[4].reply())}
         self.assertIn(b'cap:low', seen['replies'][0], 'a search was answered before the commands that came with it')
         moved = self.moved(c, before, mode)
         wait_for(lambda: self.report(c, 'persistence', mode)['rdb_bgsave_in_progress'] == '0', 60, 'the end of the snapshot')
@@ -957,6 +972,7 @@ class Cursors(Base):
 
 
 FORMS = [(name, args) for name, kind, args in ss.battery() if kind == 'one' and '@graph' not in repr(args)]
+FORMS += [('sorted-%d' % n, (*sort, 'LIMIT', 5, 10)) for n, sort in enumerate(ss.SORTS)]
 TRIED = ('EVAL', 'return redis.pcall(unpack(ARGV))', 0)
 
 

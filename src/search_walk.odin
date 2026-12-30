@@ -48,7 +48,7 @@ Search_Walker :: struct {
 	next:  int,
 }
 
-#assert(intrinsics.type_struct_field_count(fi.Execute_Options) == 22)
+#assert(intrinsics.type_struct_field_count(fi.Execute_Options) == 23)
 #assert(intrinsics.type_struct_field_count(fi.Query_Options) == 6)
 #assert(intrinsics.type_struct_field_count(fi.Hybrid_Vector) == 8)
 #assert(intrinsics.type_struct_field_count(fi.Execution_View) == 7)
@@ -261,7 +261,10 @@ search_walk_same_options :: proc(a, b: ^fi.Execute_Options) -> bool {
 	if a.builtin_patterns != b.builtin_patterns || a.unscored_wildcard != b.unscored_wildcard || a.view != b.view {
 		return false
 	}
-	return a.unscored == b.unscored && a.ordered == b.ordered && a.order_field == b.order_field && a.order_desc == b.order_desc && a.order_skip == b.order_skip
+	if a.unscored != b.unscored || a.ordered != b.ordered || a.order_field != b.order_field || a.order_desc != b.order_desc {
+		return false
+	}
+	return a.order_skip == b.order_skip && a.order_ties == b.order_ties
 }
 
 @(private = "file")

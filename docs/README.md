@@ -28,7 +28,7 @@ Start with [build, run and test](build-run-test.md) and [architecture](architect
 | Topic | Page |
 | --- | --- |
 | RESP, connections and client controls | [Connections and protocol](connections-and-protocol.md) |
-| Optional datatype workers and LCS compute workers | [Threading](threading.md) |
+| Optional datatype workers, and compute workers for LCS, vector set searches and index searches | [Threading](threading.md) |
 | Configuration, introspection, memory limits and eviction | [Server management](server.md) |
 | Users, selectors, key patterns and authentication | [ACL](acl.md) |
 | Label schemes, clearances, contexts and signed levels | [Labels](labels.md) |

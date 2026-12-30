@@ -90,7 +90,7 @@ Search_Json_Source :: struct {
 	prepared: bool,
 	usable:   bool,
 	direct:   bool,
-	numbers:  ^Search_Number_Column,
+	numbers:  []Search_Number_Column,
 }
 
 SEARCH_SORT_READS :: 64
@@ -108,37 +108,34 @@ Search_Number_Column :: struct {
 	states: []u8,
 }
 
-Search_Sort_Offer :: struct {
-	field:   string,
-	numbers: ^numindex.Index,
-	limit:   int,
-}
-
-@(thread_local)
-search_sort_offer: Search_Sort_Offer
-
-search_sort_offer_make :: proc(index: ^Search_Index, slot: int, field: string) {
-	if labels_on || search_order_whole() {
-		return
+@(private = "file")
+search_number_columns :: proc(view: ^Search_Query_View, sort: ^Search_Sort) -> (columns: []Search_Number_Column) {
+	for _, at in view.snapshots {
+		data := view.view.indexes[at]
+		db := search_scope_db(view.state.scopes[data])
+		if db == nil || db.expires != 0 || ht.registry_len(db.hreg) != 0 || sort.slot >= len(data.slots) || sort.slot >= len(data.definition.fields) {
+			continue
+		}
+		held := &data.definition.fields[sort.slot]
+		numbers := data.slots[sort.slot].numbers
+		if numbers == nil || held.kind != .Numeric || held.source != sort.field {
+			continue
+		}
+		if columns == nil {
+			columns = make([]Search_Number_Column, len(view.snapshots), context.temp_allocator)
+			if columns == nil {
+				return
+			}
+		}
+		columns[at] = {index = numbers, limit = int(dt.max_id(&data.docs)) + 1}
 	}
-	scope := search_scope()
-	db := search_scope_db(scope)
-	if db == nil || db.expires != 0 || ht.registry_len(db.hreg) != 0 {
-		return
-	}
-	part := index.partitions[scope]
-	if part == nil || part.on_json || slot >= len(part.data.slots) || slot >= len(part.data.definition.fields) {
-		return
-	}
-	held := &part.data.definition.fields[slot]
-	numbers := part.data.slots[slot].numbers
-	if numbers == nil || held.kind != .Numeric || held.source != field {
-		return
-	}
-	search_sort_offer = {field, numbers, int(dt.max_id(&part.data.docs)) + 1}
+	return
 }
 
 search_number_column_value :: proc(column: ^Search_Number_Column, id: u32) -> (f64, bool) {
+	if column.index == nil {
+		return 0, false
+	}
 	if column.values == nil {
 		if column.tried {
 			return 0, false
@@ -277,21 +274,14 @@ search_json_source_projection :: proc(object: ^Json_Object, source: ^Search_Json
 	return text, ok
 }
 
-search_sort_source :: proc(sort: ^Search_Sort) -> Search_Json_Source {
-	offer := search_sort_offer
-	search_sort_offer = {}
+search_sort_source :: proc(view: ^Search_Query_View, sort: ^Search_Sort) -> Search_Json_Source {
 	if sort.on_json && (sort.kind == .Numeric || sort.kind == .Text) {
 		return search_json_source(sort.field)
 	}
-	out: Search_Json_Source
-	if offer.numbers != nil && sort.kind == .Numeric && !sort.scoped && raw_data(offer.field) == raw_data(sort.field) && len(offer.field) == len(sort.field) {
-		column := new(Search_Number_Column, context.temp_allocator)
-		if column != nil {
-			column.index, column.limit = offer.numbers, offer.limit
-			out.numbers = column
-		}
+	if sort.kind == .Numeric && !search_order_whole() {
+		return {numbers = search_number_columns(view, sort)}
 	}
-	return out
+	return {}
 }
 
 search_row_payload :: proc(row: ^Search_Row, name: string, now: u64, on_json: bool) -> (string, bool) {

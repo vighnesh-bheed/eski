@@ -1489,3 +1489,39 @@ a_recorded_walk_with_a_problem_hands_out_no_match :: proc(t: ^testing.T) {
 		testing.expectf(t, problem == example.want && len(out) == near, "%v: %v with %d vectors", example, problem, len(out))
 	}
 }
+
+@(test)
+a_recorded_list_is_ordered_without_growing_its_job :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	defer free_all(context.temp_allocator)
+	j: Job_Test
+	defer job_close(&j)
+	if !job_open(t, &j) {
+		return
+	}
+	arena: cp.Arena
+	defer cp.arena_destroy(&arena)
+	data := job_data()
+	parsed, refused := fi.parse(data, "alpha", {dialect = 2})
+	defer fq.parsed_destroy(parsed)
+	testing.expect(t, refused.code == .None)
+	field, _ := fi.field_index(data, "n")
+	late := false
+	indexes := [1]^fi.Index{data}
+	view := fi.Execution_View{indexes = indexes[:], ctx = &late, timed_out = job_late, screened = true}
+	asked := fi.Execute_Options{view = &view, unscored = true, ordered = true, order_field = field, order_ties = true, limit = 5}
+	recorded := fi.Execute_Options{view = &view, unscored = true}
+	want, problem, _ := fi.execute(data, parsed, asked)
+	defer fi.result_destroy(&want)
+	testing.expect(t, problem == .None && want.ordered && len(want.hits) >= 5 && len(want.hits) < want.total, "the walk did not answer")
+	memo: Search_Memo
+	memo.result, memo.problem, _ = fi.execute(data, parsed, recorded, cp.arena_allocator(&arena))
+	testing.expect(t, memo.problem == .None && !memo.result.ordered && len(memo.result.hits) == want.total, "the recorded list is not whole")
+	used, held := arena.used, arena.held
+	got, failure, _ := search_memo_take(&memo, data, parsed, asked)
+	testing.expectf(t, failure == .None && got.ordered && got.total == want.total && len(got.hits) == len(want.hits), "%v: %d matches of %d", failure, len(got.hits), got.total)
+	for hit, at in got.hits {
+		testing.expect(t, hit.doc == want.hits[at].doc && hit.score == want.hits[at].score)
+	}
+	testing.expectf(t, arena.used == used && arena.held == held, "the job grew from %d to %d bytes", held, arena.held)
+}
