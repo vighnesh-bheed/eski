@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+unset DEBUGINFOD_URLS
 
 usage() {
 	cat <<'USAGE'

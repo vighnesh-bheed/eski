@@ -8,6 +8,7 @@ import tempfile
 import time
 
 
+os.environ.pop('DEBUGINFOD_URLS', None)
 ROOT = Path(__file__).resolve().parents[2]
 FIELDS = ('compute_threads_configured', 'compute_threads_active', 'compute_jobs_pending',
           'compute_memory_reserved', 'compute_jobs_submitted', 'compute_jobs_completed',

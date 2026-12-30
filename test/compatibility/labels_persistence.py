@@ -1713,7 +1713,8 @@ class VectorRestore(Base):
     def test_a_refused_restore_answers_like_a_write_over_the_limit(self):
         p = self.plain()
         rng = random.Random(9)
-        p.pipeline([vadd('big', rng, 2, 'e%d' % i, 'M', 64) for i in range(5000)])
+        for start in range(0, 5000, 250):
+            p.pipeline([vadd('big', rng, 2, 'e%d' % i, 'M', 64) for i in range(start, start + 250)])
         payload = p.call('DUMP', 'big')
         p.call('DEL', 'big')
         p.call('CONFIG', 'SET', 'maxmemory', int(lf.info(p, section='memory')['used_memory']) + len(payload) + 100000)

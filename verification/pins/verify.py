@@ -7,6 +7,8 @@ import platform
 import sys
 
 
+sys.dont_write_bytecode = True
+
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = Path(__file__).resolve().parent
 MODELLED = ['src/vset_threads.odin', 'src/compute_integration.odin', 'src/compute/pool.odin', 'src/cmd_vset.odin',

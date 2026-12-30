@@ -489,6 +489,10 @@ class Files(Case):
         c = n.up()
         c.call('CONFIG', 'SET', 'owners', 'yes')
         c.call('ACL', 'SETUSER', 'default', *OWNER_OPERATOR)
+        wait_rewritten(c, 'owners', 0)
+        end = time.monotonic() + 30
+        while len(log_files(self.dir, '.incr.aof')) > 1 and time.monotonic() < end:
+            time.sleep(0.01)
         self.assert_sealed(kinds=kind_of)
         p = prefix('owners', 'UNCLASSIFIED', OWNER_ID)
         c.call(*p, 'SET', KEY_NAME, VALUE)

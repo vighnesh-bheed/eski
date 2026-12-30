@@ -11,6 +11,8 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.dont_write_bytecode = True
+os.environ.pop("DEBUGINFOD_URLS", None)
 sys.path.insert(0, str(ROOT / "test/search"))
 from compare import free_port, load_expected, output_directory, reference_server
 

@@ -158,9 +158,10 @@ raw_line() {
 }
 
 raw_collect() {
-	local fd="$1" secs="$2" out=""
-	while out+="$(raw_line "$fd" "$secs")"; do
+	local fd="$1" secs="$2" first="${3:-$2}" out=""
+	while out+="$(raw_line "$fd" "$first")"; do
 		out+=$'\n'
+		first="$secs"
 	done
 	printf '%s' "$out"
 }
@@ -468,6 +469,12 @@ TTL r4
 CMDS
 )"
 
+idle_start="${EPOCHREALTIME/./}"
+
+idle_fits() {
+	[[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge 2 ] && [ "$1" -le $(($(elapsed_ms "$idle_start") / 1000 + 1)) ]
+}
+
 expect_pipe "access clock setup" $'OK\nOK\nOK\nOK\nOK\nOK\nOK\nOK' "$(cat <<'CMDS'
 SET idle:a v
 SET idle:b v
@@ -480,9 +487,10 @@ SET idle:m v
 CMDS
 )"
 sleep 2.2
-expect_match "idle time grows without access" '^[23]$' object idletime idle:a
+got="$(cli object idletime idle:a)"
+if idle_fits "$got"; then pass; else fail "idle time grows without access" "2 up to the seconds since the write" "$got"; fi
 got="$(printf 'TTL idle:a\nPTTL idle:a\nTYPE idle:a\nEXISTS idle:a\nEXPIRETIME idle:a\nOBJECT ENCODING idle:a\nOBJECT REFCOUNT idle:a\nSCAN 0 MATCH idle:a TYPE string COUNT 1000\nOBJECT IDLETIME idle:a\n' | cli_pipe | tail -n 1)"
-if [[ "$got" =~ ^[23]$ ]]; then pass; else fail "ttl type exists object and scan type leave the access time alone" "2 or 3" "$got"; fi
+if idle_fits "$got"; then pass; else fail "ttl type exists object and scan type leave the access time alone" "2 up to the seconds since the write" "$got"; fi
 expect_pipe "get and touch reset the idle time" $'v\n0\n1\n0\nOK\n0\n1\n0\n1\nOK\n0\n1\nOK' "$(cat <<'CMDS'
 GET idle:b
 OBJECT IDLETIME idle:b
@@ -500,7 +508,7 @@ SELECT 0
 CMDS
 )"
 got="$(printf 'CLIENT NO-TOUCH on\nGET idle:f\nOBJECT IDLETIME idle:f\nTOUCH idle:g\nOBJECT IDLETIME idle:g\nCLIENT NO-TOUCH off\n' | cli_pipe | tr '\n' ' ')"
-if [[ "$got" =~ ^OK\ v\ [23]\ 1\ 0\ OK\ $ ]]; then pass; else fail "no-touch keeps the access time except for TOUCH" "OK v 2|3 1 0 OK" "$got"; fi
+if [[ "$got" =~ ^OK\ v\ ([0-9]+)\ 1\ 0\ OK\ $ ]] && idle_fits "${BASH_REMATCH[1]}"; then pass; else fail "no-touch keeps the access time except for TOUCH" "OK v 2 up to the seconds since the write 1 0 OK" "$got"; fi
 
 expect_pipe "select" $'OK\nOK\nERR DB index is out of range\n\nERR value is not an integer or out of range' "$(cat <<'CMDS'
 SELECT 0
@@ -883,14 +891,18 @@ expect_same() {
 
 expect_same_pipe_proto() {
 	local name="$1" feed="$2" proto="$3" filter="${4:-cat}" got want line
-	got="$(printf '%s\n' "$feed" | docker exec -i "$CLI_CONTAINER" redis-cli "$(proto_flags "$proto")" --no-raw -p "$PORT" 2>&1 | mask_tree_nodes | "$filter")"
-	want="$(printf '%s\n' "$feed" | docker exec -i "$CLI_CONTAINER" redis-cli "$(proto_flags "$proto")" --no-raw -p "$REF_PORT" 2>&1 | mask_tree_nodes | "$filter")"
+	got="$(printf '%s\n' "$feed" | docker exec -i "$CLI_CONTAINER" redis-cli "$(proto_flags "$proto")" --no-raw -p "$PORT" 2>&1 | without_elapsed_time | mask_tree_nodes | "$filter")"
+	want="$(printf '%s\n' "$feed" | docker exec -i "$CLI_CONTAINER" redis-cli "$(proto_flags "$proto")" --no-raw -p "$REF_PORT" 2>&1 | without_elapsed_time | mask_tree_nodes | "$filter")"
 	if [ -n "$want" ] && [ "$got" == "$want" ]; then
 		pass
 		return
 	fi
 	line="$(diff <(printf '%s\n' "$want") <(printf '%s\n' "$got") | head -n 6 | tr '\n' ' ')"
 	fail "$(proto_label "$name" "$proto") differs from redis: $line" "${want:0:160}" "${got:0:160}"
+}
+
+without_elapsed_time() {
+	LC_ALL=C sed -E '/^\([0-9]+\.[0-9]{2}s\)$/d'
 }
 
 mask_tree_nodes() {
@@ -924,7 +936,7 @@ raw_resp3() {
 	local port="$1" feed="$2" fd out
 	exec {fd}<>"/dev/tcp/127.0.0.1/$port"
 	printf 'HELLO 3\r\n%s' "$feed" >&"$fd"
-	out="$(raw_collect "$fd" 0.5)"
+	out="$(raw_collect "$fd" 0.5 10)"
 	exec {fd}>&-
 	printf '%s' "$out" | tail -n +27
 }
@@ -946,7 +958,7 @@ raw_resp2() {
 	local port="$1" feed="$2" fd out
 	exec {fd}<>"/dev/tcp/127.0.0.1/$port"
 	printf '%s' "$feed" >&"$fd"
-	out="$(raw_collect "$fd" 0.5)"
+	out="$(raw_collect "$fd" 0.5 10)"
 	exec {fd}>&-
 	printf '%s' "$out"
 }
@@ -1655,12 +1667,14 @@ def case_stream_groups(port):
     a.call("DEL", "bs:g")
     a.call("XGROUP", "CREATE", "bs:g", "grp", "$", "MKSTREAM")
     b.send("XREADGROUP", "GROUP", "grp", "Alice", "BLOCK", "0", "STREAMS", "bs:g", ">")
+    out.append(("first consumer blocked", wait_blocked(a, 1), None))
+    sent = time.time()
     c.send("XREADGROUP", "GROUP", "grp", "Bob", "COUNT", "10", "BLOCK", "400", "STREAMS", "bs:g", ">")
     out.append(("two consumers blocked", wait_blocked(a, 2), None))
     out.append(("xadd", a.call("XADD", "bs:g", "5-0", "k", "v"), None))
     out.append(("first consumer served", b.read()[0], None))
-    v, t = c.read()
-    out.append(("second times out on its first deadline", v, (t, 0.4)))
+    v, _ = c.read()
+    out.append(("second times out on its first deadline", v, (time.time() - sent, 0.4)))
     out.append(("pending", a.call("XPENDING", "bs:g", "grp"), None))
     a.call("DEL", "bs:g{t}", "bs:g2{t}")
     a.call("XGROUP", "CREATE", "bs:g{t}", "grp", "$", "MKSTREAM")
@@ -4731,6 +4745,7 @@ import hashlib
 import re
 import socket
 import sys
+import time
 
 PORT = int(sys.argv[1])
 LARGE = 8000
@@ -4840,8 +4855,11 @@ def reset(policy="noeviction"):
 
 
 def headroom(amount):
-    info("memory", "used_memory")
-    control.must("CONFIG", "SET", "maxmemory", info("memory", "used_memory") + amount)
+    before, used = None, info("memory", "used_memory")
+    while used != before:
+        time.sleep(0.25)
+        before, used = used, info("memory", "used_memory")
+    control.must("CONFIG", "SET", "maxmemory", used + amount)
 
 
 def fill(count):
@@ -4857,6 +4875,7 @@ def out(name, value):
 
 
 def main():
+    control.must("DEBUG", "REPLYBUFFER", "RESIZING", 0)
     large = text(LARGE)
     halves = (text(LARGE // 2, 1), text(LARGE // 2, 2))
     members = tuple(text(100, index) for index in range(LARGE // 100))
@@ -4960,7 +4979,7 @@ def main():
     headroom(30000)
     out("script that grows past the limit and writes again", probe.call("EVAL", "redis.call('set', 'ml:a', string.rep('x', 100000)) " + write, 0))
     reset()
-    control.must("SET", "ml:big", text(100000))
+    control.must("SETRANGE", "ml:big", 99999, "x")
     headroom(-50000)
     out("script write above the limit", probe.call("EVAL", write, 0))
     out("script that deletes first above the limit", probe.call("EVAL", "redis.call('del', 'ml:big') " + write, 0))
@@ -4992,6 +5011,7 @@ except Failure as failure:
     print("scenario stopped\t" + str(failure))
 finally:
     try:
+        control.call("DEBUG", "REPLYBUFFER", "RESIZING", 1)
         control.call("CONFIG", "SET", "maxmemory", 0)
         control.call("CONFIG", "SET", "maxmemory-policy", "noeviction")
         control.call("CONFIG", "SET", "notify-keyspace-events", "")
@@ -8655,9 +8675,9 @@ got="$(timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/'"$PORT"'; printf "*1\r\n\$
 if [ "$got" == $'+PONG\n+PONG\n+OK' ]; then pass; else fail "lone carriage return after a bulk ends the bulk as in redis 7.4" $'+PONG\n+PONG\n+OK' "$got"; fi
 got="$(timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/'"$PORT"'; printf "*1\r\n\$4\rXPING\r\n*1\r\n\$4\r\nQUIT\r\n" >&3; cat <&3' 2>/dev/null | tr -d '\r')"
 if [ "$got" == $'+PONG\n+OK' ]; then pass; else fail "lone carriage return after a bulk length ends the line as in redis 7.4" $'+PONG\n+OK' "$got"; fi
-got="$(timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/'"$PORT"'; printf "*01\r\n\$4\r\nPING\r\n" >&3; cat <&3' 2>/dev/null | tr -d '\r')"
+got="$(timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/'"$PORT"'; printf "*01\r\n\$4\r\nPING\r\n" | dd bs=4096 iflag=fullblock status=none >&3; cat <&3' 2>/dev/null | tr -d '\r')"
 if [ "$got" == $'-ERR Protocol error: invalid multibulk length' ]; then pass; else fail "multibulk count with a leading zero is rejected" $'-ERR Protocol error: invalid multibulk length' "$got"; fi
-got="$(timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/'"$PORT"'; printf "*1\r\n\$04\r\nPING\r\n" >&3; cat <&3' 2>/dev/null | tr -d '\r')"
+got="$(timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/'"$PORT"'; printf "*1\r\n\$04\r\nPING\r\n" | dd bs=4096 iflag=fullblock status=none >&3; cat <&3' 2>/dev/null | tr -d '\r')"
 if [ "$got" == $'-ERR Protocol error: invalid bulk length' ]; then pass; else fail "bulk length with a leading zero is rejected" $'-ERR Protocol error: invalid bulk length' "$got"; fi
 got="$(timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/'"$PORT"'; printf "ECHO \"a\\\\nb\\\\x41\\\\\"\"\r\nQUIT\r\n" >&3; cat <&3' 2>/dev/null | od -An -c | tr -s ' \n' ' ')"
 if [ "$got" == ' $ 5 \r \n a \n b A " \r \n + O K \r \n ' ]; then pass; else fail "inline escapes are decoded" ' $ 5 \r \n a \n b A " \r \n + O K \r \n ' "$got"; fi

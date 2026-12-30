@@ -194,6 +194,7 @@ class LabelsOff(unittest.TestCase):
     def test_a_scheme_is_refused_while_the_server_holds_keys(self):
         c = self.client
         c.call('CONFIG', 'SET', 'save', '')
+        c.call('DEBUG', 'SET-ACTIVE-EXPIRE', 0)
         for writes in ((('SET', 'k', 'v'),), (('SELECT', 5), ('HSET', 'h', 'f', 'v'), ('SELECT', 0)),
                        (('VADD', 'vs', 'VALUES', 2, 1, 0, 'e'),), (('SET', 'gone', 'v', 'PX', 1),)):
             for command in writes:

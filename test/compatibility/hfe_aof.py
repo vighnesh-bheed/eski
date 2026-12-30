@@ -73,7 +73,7 @@ OVER_EXPIRED_FIELD = (
     ('hexpire-nx', lambda c, k: c.call('HEXPIRE', k, 900, 'NX', 'FIELDS', 3, 'f1', 'f2', 'f3')),
     ('hexpire-xx', lambda c, k: c.call('HEXPIRE', k, 900, 'XX', 'FIELDS', 3, 'f1', 'f2', 'f3')),
     ('hexpire-gt', lambda c, k: c.call('HPEXPIRE', k, 999999, 'GT', 'FIELDS', 3, 'f1', 'f2', 'f3')),
-    ('hexpire-lt', lambda c, k: c.call('HPEXPIRE', k, 1000, 'LT', 'FIELDS', 3, 'f1', 'f2', 'f3')),
+    ('hexpire-lt', lambda c, k: c.call('HPEXPIRE', k, 800000, 'LT', 'FIELDS', 3, 'f1', 'f2', 'f3')),
     ('hexpireat-past', lambda c, k: c.call('HPEXPIREAT', k, 1, 'FIELDS', 3, 'f1', 'f2', 'f3')),
     ('hpersist', lambda c, k: c.call('HPERSIST', k, 'FIELDS', 3, 'f1', 'f2', 'f3')),
     ('hrandfield', lambda c, k: (c.call('HRANDFIELD', k, -5), c.call('HSET', k, 'f9', 9))),
@@ -131,12 +131,9 @@ class HashExpiryAof(unittest.TestCase):
 
     def test_active_expiry_after_move_copy_swap_uses_current_database(self):
         self.client.call('HSET', 'moved', 'expires', 'value', 'retained', 'value')
-        self.client.call('HPEXPIRE', 'moved', 150, 'FIELDS', 1, 'expires')
-        self.client.call('MOVE', 'moved', 1)
-        self.client.call('SELECT', 1)
-        self.client.call('COPY', 'moved', 'copied')
-        self.client.call('SWAPDB', 1, 2)
-        self.client.call('SELECT', 2)
+        self.client.send_many([('HPEXPIRE', 'moved', 150, 'FIELDS', 1, 'expires'), ('MOVE', 'moved', 1), ('SELECT', 1),
+                               ('COPY', 'moved', 'copied'), ('SWAPDB', 1, 2), ('SELECT', 2)])
+        self.assertEqual([self.client.reply() for unused in range(6)], [[1], 1, 'OK', 1, 'OK', 'OK'])
         wait_for(lambda: self.client.call('HLEN', 'moved') == 1 and self.client.call('HLEN', 'copied') == 1,
                  timeout=3, label='active field expiry after database ownership changes')
         deletes = self.field_deletions()
@@ -218,11 +215,11 @@ class HashExpiryAof(unittest.TestCase):
         c = self.client
         c.call('DEBUG', 'SET-ACTIVE-EXPIRE', 0)
         deadline = server_ms(c) + 1000
-        for name, unused in OVER_EXPIRED_FIELD:
-            key = 'x-' + name
-            c.call('HSET', key, 'f1', 10, 'f2', 20, 'f3', 30)
-            self.assertEqual(c.call('HPEXPIREAT', key, deadline, 'FIELDS', 1, 'f1'), [1])
-            c.call('HPEXPIRE', key, 900000, 'FIELDS', 1, 'f2')
+        keys = ['x-' + name for name, unused in OVER_EXPIRED_FIELD]
+        c.send_many([command for key in keys for command in (
+            ('HSET', key, 'f1', 10, 'f2', 20, 'f3', 30), ('HPEXPIREAT', key, deadline, 'FIELDS', 1, 'f1'),
+            ('HPEXPIRE', key, 900000, 'FIELDS', 1, 'f2'))])
+        self.assertEqual([c.reply() for unused in range(3 * len(keys))], [3, [1], [1]] * len(keys))
         after_deadline(c, deadline)
         for name, run in OVER_EXPIRED_FIELD:
             run(c, 'x-' + name)
@@ -237,9 +234,9 @@ class HashExpiryAof(unittest.TestCase):
         c = self.client
         c.call('DEBUG', 'SET-ACTIVE-EXPIRE', 0)
         deadline = server_ms(c) + 200
-        c.call('HSET', 'persisted', 'f1', 1, 'f2', 2, 'f3', 3)
-        self.assertEqual(c.call('HPEXPIREAT', 'persisted', deadline, 'FIELDS', 1, 'f1'), [1])
-        c.call('HPEXPIRE', 'persisted', 900000, 'FIELDS', 1, 'f2')
+        c.send_many([('HSET', 'persisted', 'f1', 1, 'f2', 2, 'f3', 3), ('HPEXPIREAT', 'persisted', deadline, 'FIELDS', 1, 'f1'),
+                     ('HPEXPIRE', 'persisted', 900000, 'FIELDS', 1, 'f2')])
+        self.assertEqual([c.reply() for unused in range(3)], [3, [1], [1]])
         after_deadline(c, deadline)
         self.assertEqual(c.call('HPERSIST', 'persisted', 'FIELDS', 3, 'f1', 'f2', 'f3'), [-2, 1, -1])
         c.call('HPEXPIRE', 'persisted', 900000, 'FIELDS', 1, 'f3')
