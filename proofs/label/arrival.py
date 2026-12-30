@@ -1968,6 +1968,7 @@ def corpus(helpers, seed, sessions=64, steps=160, watch_sessions=32, episodes=30
                      [x(b'RESTORE'), x(b'k'), x(b'0'), x(b'v')], [x(b'restore'), x(b'k'), x(b'0'), x(b'v'), x(b'REPLACE')],
                      [x(b'LASTSAVE')], [x(b'lastsave')], [x(b'MONITOR')], [x(b'CONFIG'), x(b'RESETSTAT')],
                      [x(b'CHANGELOG'), x(b'POSITION')], [x(b'changelog'), x(b'position')], [x(b'CHANGELOG'), x(b'help')],
+                     [x(b'CHANGELOG'), x(b'APPLY'), x(b'help')],
                      [x(b'CONFIG'), x(b'GET'), x(b'save')], [x(b'CONFIG'), x(b'GET'), x(b'dir')], [x(b'CONFIG'), x(b'REWRITE')],
                      [x(b'CONFIG'), x(b'SET'), x(b'maxmemory'), x(b'save')], [x(b'CONFIG'), x(b'SET'), x(b'save')],
                      [x(b'CONFIG'), x(b'SET'), x(b'maxmemory'), x(b'0'), x(b'save'), x(b'v')],

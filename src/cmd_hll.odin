@@ -139,7 +139,7 @@ cmd_pfcount :: proc(c: ^Conn, argv: [][]u8) {
 			return
 		}
 		invalid := false
-		if label_entry_foreign(e) {
+		if label_entry_foreign(e) || standby_on && !aof.loading {
 			clear(&hll_scratch)
 			append(&hll_scratch, ..e.val)
 			counted := hll.hll_count(hll_scratch[:], &invalid)

@@ -300,6 +300,9 @@ tx_persist_refusal :: proc(cmd: ^Command, argv: [][]u8) -> (msg: string, refused
 	if lua_is_eval(cmd) {
 		write = lua_outer_persistence_write(cmd, argv)
 	}
+	if standby_refuses(cmd, argv, write) {
+		return ERR_STANDBY, true
+	}
 	if (write || cmd.handler == cmd_ping) && persist_writes_denied() {
 		return ERR_MISCONF, true
 	}

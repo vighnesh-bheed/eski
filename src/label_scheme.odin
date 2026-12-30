@@ -553,6 +553,7 @@ label_scheme_committed :: proc(c: ^Conn) {
 	}
 	label_checkpoint_taken = false
 	if aof.loading {
+		pst.bgsave_scheduled = pst.bgsave_scheduled || standby_on
 		return
 	}
 	if owners_on && !owners_checkpoint {

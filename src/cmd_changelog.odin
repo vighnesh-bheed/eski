@@ -9,22 +9,29 @@ changelog_help_lines := [?]string {
 	"CHANGELOG <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
 	"POSITION",
 	"    Write pending changes to the change log and show its epoch and the position of its next record.",
+	"    On a standby, show the epoch it follows and the position of the next record it expects.",
+	"APPLY <epoch> <position> <db> <checksum> <payload>",
+	"    Apply one change-log record to a server started with change-log-standby yes.",
 	"HELP",
 	"    Print this help.",
 }
 
 @(private = "file")
 changelog_position :: proc(c: ^Conn) {
-	if change_log_dir == "" {
+	next, running := standby_position()
+	switch {
+	case running:
+	case change_log_dir == "":
 		reply_error(c, ERR_CHANGE_LOG_OFF)
 		return
-	}
-	keyspace_fence()
-	aof_flush(true)
-	next, running := change_log_position()
-	if !running {
-		reply_error(c, ERR_CHANGE_LOG_STOPPED)
-		return
+	case:
+		keyspace_fence()
+		aof_flush(true)
+		next, running = change_log_position()
+		if !running {
+			reply_error(c, ERR_CHANGE_LOG_STOPPED)
+			return
+		}
 	}
 	epoch := make([dynamic]u8, context.temp_allocator)
 	label_hex_encode(&epoch, next.epoch[:])
@@ -45,6 +52,11 @@ cmd_changelog :: proc(c: ^Conn, argv: [][]u8) {
 		for line in changelog_help_lines {
 			reply_simple(c, line)
 		}
+		return
+	}
+	if eq_nocase(argv[1], "apply") {
+		c.last_cmd = "changelog|apply"
+		standby_apply(c, argv)
 		return
 	}
 	c.last_cmd = "changelog|position"

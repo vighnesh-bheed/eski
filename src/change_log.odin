@@ -265,31 +265,27 @@ change_log_aof_switched :: proc() {
 	change_log_db = -1
 }
 
+change_log_anchor_encode :: proc(info: changelog.Epoch_Info, position: u64, out: ^[dynamic]u8) -> changelog.Status {
+	scope := make([dynamic]u8, context.temp_allocator)
+	if mode := access_server_mode(); mode != {} {
+		change_log_scope_encode(mode, &scope) or_return
+	}
+	return changelog.anchor_encode({info, position, scope[:]}, out)
+}
+
 change_log_anchor_take :: proc() {
 	clear(&change_log_anchor)
 	change_log_anchor_taken = 0
 	if !change_log_active || !aof.preamble {
 		return
 	}
-	scope := make([dynamic]u8, context.temp_allocator)
-	status := changelog.Status.Ok
-	if mode := access_server_mode(); mode != {} {
-		status = change_log_scope_encode(mode, &scope)
-	}
-	anchor := changelog.Anchor {
-		info = change_log_state.info,
-		position = change_log_state.next.position,
-		scope = scope[:],
-	}
-	if status == .Ok {
-		status = changelog.anchor_encode(anchor, &change_log_anchor)
-	}
-	if status != .Ok {
+	position := change_log_state.next.position
+	if status := change_log_anchor_encode(change_log_state.info, position, &change_log_anchor); status != .Ok {
 		clear(&change_log_anchor)
 		plog(LOG_WARNING, "Can't tie the append-only base to its change-log position: ", fmt.tprintf("%v", status))
 		return
 	}
-	change_log_anchor_taken = anchor.position
+	change_log_anchor_taken = position
 }
 
 change_log_anchor_write :: proc(w: ^rdb.Writer) {

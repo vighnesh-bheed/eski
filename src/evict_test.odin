@@ -69,12 +69,14 @@ evict_decision_counts_queued_commands_beyond_their_bytes :: proc(t: ^testing.T) 
 }
 
 @(test)
-evict_stays_idle_while_a_snapshot_or_log_loads :: proc(t: ^testing.T) {
+evict_stays_idle_while_data_loads_and_on_a_standby :: proc(t: ^testing.T) {
 	kept_limit := maxmemory_bytes
 	kept_loading := pst.loading
 	kept_log := aof.loading
 	kept_since := stat_eviction_exceeded_since
+	kept_standby := standby_on
 	defer {
+		standby_on = kept_standby
 		maxmemory_bytes = kept_limit
 		pst.loading = kept_loading
 		aof.loading = kept_log
@@ -90,6 +92,10 @@ evict_stays_idle_while_a_snapshot_or_log_loads :: proc(t: ^testing.T) {
 	testing.expect_value(t, stat_eviction_exceeded_since, 0)
 	pst.loading = false
 	aof.loading = true
+	testing.expect_value(t, perform_evictions(arriving), Evict_Result.Ok)
+	testing.expect_value(t, stat_eviction_exceeded_since, 0)
+	aof.loading = false
+	standby_on = true
 	testing.expect_value(t, perform_evictions(arriving), Evict_Result.Ok)
 	testing.expect_value(t, stat_eviction_exceeded_since, 0)
 }

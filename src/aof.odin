@@ -6189,8 +6189,22 @@ aof_exec_one :: proc(c: ^Conn, argv: [][]u8, name: string) -> bool {
 		plog(LOG_WARNING, "Wrong number of arguments for '", string(argv[0]), "' command reading the append only file ", name)
 		return false
 	}
+	if standby_on && !aof_plain_record(cmd, argv) {
+		return aof_reject(name, "a record names a command the log never holds")
+	}
 	db_cur = c.db
 	return aof_run_handler(c, cmd, argv, name)
+}
+
+@(private = "file")
+aof_plain_record :: proc(cmd: ^Command, argv: [][]u8) -> bool {
+	if aof_operator_name(argv) {
+		return aof_operator_record(argv)
+	}
+	if lua_is_eval(cmd) || cmd.handler == cmd_migrate {
+		return false
+	}
+	return .Write in persist_cmd_flags(cmd) || cmd.handler == cmd_pfcount
 }
 
 AOF_REJECT_LABELLED_FILE :: "the file was written by a server with a label scheme or owner mode, and this server has neither"
@@ -6200,6 +6214,7 @@ aof_run_handler :: proc(c: ^Conn, cmd: ^Command, argv: [][]u8, name: string) -> 
 	c.wlen = 0
 	c.wpos = 0
 	aof_json_replayed_partial = false
+	dirty := pst.dirty
 	cmd.handler(c, argv)
 	json_partial := aof_json_replayed_partial
 	aof_json_replayed_partial = false
@@ -6207,10 +6222,15 @@ aof_run_handler :: proc(c: ^Conn, cmd: ^Command, argv: [][]u8, name: string) -> 
 		last := c.wlen
 		if last >= 2 && c.wbuf[last - 2] == '\r' && c.wbuf[last - 1] == '\n' { last -= 2 }
 		plog(LOG_WARNING, "Error executing '", cmd.name, "' while reading AOF ", name, ": ", string(c.wbuf[1:last]))
-		if labels_on || search_metadata_command(cmd) {
+		if labels_on || standby_on || search_metadata_command(cmd) {
 			c.wlen = 0
 			c.wpos = 0
-			reason := "a record failed at replay, so the file and the data disagree about a scope" if labels_on else "a search definition record failed at replay"
+			reason := "a search definition record failed at replay"
+			if labels_on {
+				reason = "a record failed at replay, so the file and the data disagree about a scope"
+			} else if standby_on {
+				reason = "a record failed at replay, so the standby and the change log disagree"
+			}
 			return aof_reject(name, reason)
 		}
 		if cfg.propagation_error_behavior == 1 {
@@ -6220,6 +6240,9 @@ aof_run_handler :: proc(c: ^Conn, cmd: ^Command, argv: [][]u8, name: string) -> 
 	}
 	c.wlen = 0
 	c.wpos = 0
+	if pst.dirty == dirty && !pst.dirty_explicit {
+		pst.dirty += 1
+	}
 	pst.dirty_explicit = false
 	if cfg.key_load_delay != 0 {
 		persist_debug_delay(cfg.key_load_delay)
@@ -6681,11 +6704,13 @@ aof_load_truncated :: proc(name: string, valid: i64, is_last: bool) -> Aof_Load_
 }
 
 @(private = "file")
-aof_load_commands :: proc(r: ^Aof_Reader, name: string, is_last: bool, done_before: i64) -> Aof_Load_Outcome {
+aof_load_commands :: proc(r: ^Aof_Reader, name: string, is_last: bool, done_before: i64, start: ^Db = nil) -> Aof_Load_Outcome {
 	sm.trim_limit_relaxed = true
 	defer sm.trim_limit_relaxed = false
 	c := aof_fake_conn()
-	if len(dbs) > 0 {
+	if start != nil {
+		c.db = start
+	} else if len(dbs) > 0 {
 		c.db = &dbs[0]
 	}
 	valid := aof_r_offset(r)
@@ -6726,7 +6751,7 @@ aof_load_commands :: proc(r: ^Aof_Reader, name: string, is_last: bool, done_befo
 		argv := aof_load_argv[:]
 		aof_rec_offset = valid
 		if labels_on {
-			if count == 0 {
+			if count == 0 && start == nil {
 				if !aof_marker_check(argv, name) {
 					return .Aborted
 				}
@@ -6774,10 +6799,23 @@ aof_load_commands :: proc(r: ^Aof_Reader, name: string, is_last: bool, done_befo
 				persist_serve_events()
 			}
 		}
-		if count & 1023 == 0 && persist_signal_pending() && pst.loading {
+		if start == nil && count & 1023 == 0 && persist_signal_pending() && pst.loading {
 			persist_signal_loading_exit()
 		}
 	}
+}
+
+aof_apply :: proc(name: string, db: ^Db, payload: []u8) -> bool {
+	r := Aof_Reader{fd = -1, eof = true}
+	r.buf = transmute([dynamic]u8)runtime.Raw_Dynamic_Array{data = raw_data(payload), len = len(payload), cap = len(payload), allocator = runtime.nil_allocator()}
+	defer aof_reader_free(&r)
+	outcome := aof_load_commands(&r, name, false, 0, db)
+	conn_write_resize(aof.fake, WBUF_INIT)
+	if cap(aof_q_bytes) > AOF_READ_CHUNK {
+		delete(aof_q_bytes)
+		aof_q_bytes = nil
+	}
+	return outcome == .Loaded
 }
 
 @(private = "file")

@@ -883,6 +883,8 @@ pause_holds_command :: proc(cmd: ^Command, argv: [][]u8) -> bool {
 		return true
 	case "owners":
 		return false
+	case "changelog":
+		return len(argv) > 1 && eq_nocase(argv[1], "apply")
 	}
 	spec := cmd_spec_lookup(cmd, argv)
 	return spec != nil && .Write in spec.flags

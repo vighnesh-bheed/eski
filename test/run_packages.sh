@@ -441,6 +441,10 @@ driver_items() {
 	script_item "change-log-workers" "test/compatibility/change_log.py" --server "$driver_binary" --keyspace-threads 2 PlainServer
 	script_item "change-log-ship" "test/compatibility/change_log_ship.py" --server "$driver_binary" --keyspace-threads 0
 	script_item "change-log-faults" "test/compatibility/change_log_faults.py" --server "$driver_binary" --keyspace-threads 0
+	script_item "change-log-standby" "test/compatibility/change_log_standby.py" --server "$driver_binary" --keyspace-threads 0
+	script_item "change-log-standby-workers" "test/compatibility/change_log_standby.py" --server "$driver_binary" --keyspace-threads 2 \
+		Follow.test_a_plain_standby_reaches_the_state_of_its_primary ReadOnly.test_every_write_is_refused_on_a_plain_standby \
+		Hooks.test_applied_plain_records_reach_waiting_clients
 	script_item "expiry-log-bytes" "test/compatibility/expiry_log_bytes.py" --server "$driver_binary"
 	script_item "expiry-log-bytes-sealed" "test/compatibility/expiry_log_bytes.py" --server "$driver_binary" --sealed
 	script_item "encryption" "test/compatibility/encryption.py" --server "$driver_binary" --keyspace-threads 0

@@ -231,7 +231,7 @@ persist_aof_denied :: #force_inline proc "contextless" () -> bool {
 }
 
 persist_update_gate :: proc "contextless" () {
-	pst.gate_active = pst.loading || persist_writes_denied() || persist_aof_denied()
+	pst.gate_active = standby_on || pst.loading || persist_writes_denied() || persist_aof_denied()
 }
 
 persist_writes_denied :: #force_inline proc "contextless" () -> bool {
@@ -249,6 +249,10 @@ persist_gate :: proc(c: ^Conn, cmd: ^Command, argv: [][]u8 = nil) -> bool {
 		write = lua_outer_persistence_write(cmd, argv)
 	} else if cmd != nil && cmd.handler == cmd_function && !is_write_command(cmd.name, argv) {
 		write = false
+	}
+	if standby_refuses(cmd, argv, write) {
+		reply_error(c, ERR_STANDBY)
+		return true
 	}
 	if write || (cmd != nil && cmd == persist_ping_cmd) {
 		if persist_writes_denied() {
@@ -446,6 +450,8 @@ persist_write_rdb :: proc(w: ^rdb.Writer, aof_base: bool = false) -> bool {
 	rdb.put_header(w, persist_unix_now(), i64(mem_used()), aof_base)
 	if aof_base {
 		change_log_anchor_write(w)
+	} else if standby_on && !standby_anchor_write(w) {
+		return false
 	}
 	mode, labelled := access_save_mode()
 	if labelled && !access_write_header(w, mode) {
@@ -1131,7 +1137,11 @@ persist_handle_aux :: proc(key: []u8, val: []u8) {
 		if v, good := persist_aux_int(val); good && v != 0 {
 			plog(LOG_NOTICE, "RDB is base AOF")
 		}
-	case "redis-bits", "aof-preamble", "repl-stream-db", "repl-id", "repl-offset", "lua", changelog.ANCHOR_FIELD:
+	case changelog.ANCHOR_FIELD:
+		if standby_on {
+			standby_anchor_read(val)
+		}
+	case "redis-bits", "aof-preamble", "repl-stream-db", "repl-id", "repl-offset", "lua":
 	case:
 		plog(LOG_DEBUG, "Unrecognized RDB AUX field: '", name, "'")
 	}
@@ -1705,10 +1715,12 @@ persist_rdb_load :: proc(merge: bool, at_startup: bool, preserve_libraries: bool
 	r.tick_every = cfg.loading_events_interval_bytes if cfg.loading_events_interval_bytes > 0 else PERSIST_LOADING_EVENTS_BYTES
 	r.next_tick = r.tick_every
 	start := now_ns()
-	persist_skip_expired = true
+	persist_skip_expired = !standby_on
+	aof.loading = standby_on
 	access_load_startup = at_startup
 	result := persist_load_stream(&r, merge, preserve_libraries)
 	access_load_startup = false
+	aof.loading = false
 	persist_skip_expired = false
 	pst.loading_loaded = rdb.reader_offset(&r)
 	seal_reader_release(&r, &sr)
@@ -1920,6 +1932,7 @@ persist_startup :: proc() {
 		plog(LOG_WARNING, "Fatal error loading the DB, check server logs. Exiting.")
 		linux.exit_group(1)
 	}
+	standby_startup()
 	seal_startup_done()
 }
 
@@ -1929,7 +1942,7 @@ persist_flushed :: proc(all: bool, removed: i64) {
 	if !all || !access_flush_everything_ran() {
 		return
 	}
-	if labels_on && aof.loading {
+	if (labels_on || standby_on) && aof.loading {
 		return
 	}
 	if pst.child_pid > 0 && !pst.child_aof {
@@ -2083,6 +2096,7 @@ persist_info :: proc(b: ^[dynamic]u8) {
 	}
 	if persist_info_open() {
 		change_log_info(b)
+		standby_info(b)
 	}
 	if pst.loading {
 		persist_info_loading(b)
