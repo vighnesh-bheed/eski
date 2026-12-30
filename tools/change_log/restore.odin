@@ -41,11 +41,8 @@ run_restore :: proc(path, out: string, args: []string) {
 		fmt.eprintfln("%s exists", out)
 		linux.exit_group(1)
 	}
-	target := open_directory(path)
 	manifest: ship.Manifest
-	if status := ship.manifest_load(&target, &manifest); status != .Ok {
-		fail(status, path)
-	}
+	target := open_copy(path, &manifest)
 	cursor: changelog.Cursor
 	if epoch != "" {
 		cursor = parse_cursor(epoch, position)

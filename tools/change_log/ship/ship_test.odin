@@ -250,6 +250,19 @@ expect_no_restore :: proc(t: ^testing.T, f: ^Fixture, number: u8, position: u64,
 	testing.expect_value(t, find(f, &m, &r, number, position), want, loc)
 }
 
+@(private = "file")
+damage :: proc(t: ^testing.T, f: ^Fixture, kind: Kind, position: u64, gone := false) {
+	name := file_of(f, {kind, {epoch_of(1), position}})
+	if gone {
+		testing.expect(t, os.remove(name) == nil)
+		return
+	}
+	data, _ := os.read_entire_file(name, context.temp_allocator)
+	testing.expect(t, len(data) > 0)
+	data[len(data) - 1] ~= 1
+	testing.expect(t, os.write_entire_file(name, data) == nil)
+}
+
 @(test)
 objects_equal_the_segments_they_came_from :: proc(t: ^testing.T) {
 	f: Fixture
@@ -352,16 +365,84 @@ a_restarted_shipper_goes_on_after_the_listed_bytes :: proc(t: ^testing.T) {
 	testing.expect(t, os.exists(other))
 	expect_restore(t, &f, 1, 1, 10)
 	stop(&f)
-	testing.expect(t, os.write_entire_file(file_of(&f, last), string(data)[:len(data) - 1]) == nil)
-	testing.expect_value(t, start(t, &f), changelog.Status.Corrupt)
-	stop(&f)
-	os.remove(file_of(&f, last))
-	testing.expect_value(t, start(t, &f), changelog.Status.Missing)
-	stop(&f)
 	os.remove(place(&f, "target/eski-ship-manifest"))
 	testing.expect_value(t, start(t, &f), changelog.Status.Missing)
 	stop(&f)
 	testing.expect(t, os.exists(file_of(&f, {.Log, {epoch_of(1), 7}})))
+}
+
+@(test)
+a_damaged_copy_is_written_again_from_the_log :: proc(t: ^testing.T) {
+	f: Fixture
+	if !fixture_open(t, &f) {
+		return
+	}
+	defer fixture_close(&f)
+	write(t, &f, 10)
+	put_base(t, &f, 1, 1)
+	expect_ok(t, start(t, &f))
+	drain(t, &f)
+	put_base(t, &f, 2, 7)
+	f.shipper.options.snapshot_after_bytes = 100
+	drain(t, &f)
+	write(t, &f, 4)
+	drain(t, &f)
+	whole := "[1 open @1 1-4 5-8 @7 9-10 11-12 13-14]"
+	expect_target(t, &f, whole)
+	stop(&f)
+	damage(t, &f, .Log, 5)
+	damage(t, &f, .Log, 11, gone = true)
+	expect_ok(t, start(t, &f))
+	expect_target(t, &f, whole)
+	stop(&f)
+	os.remove(place(&f, "source/eski-change-epoch"))
+	damage(t, &f, .Log, 9)
+	testing.expect_value(t, start(t, &f), changelog.Status.Missing)
+	stop(&f)
+	testing.expect(t, os.exists(file_of(&f, {.Log, {epoch_of(1), 9}})))
+}
+
+@(test)
+a_damaged_copy_without_its_source_keeps_what_can_be_restored :: proc(t: ^testing.T) {
+	f: Fixture
+	if !fixture_open(t, &f, {200, 500}) {
+		return
+	}
+	defer fixture_close(&f)
+	write(t, &f, 8)
+	put_base(t, &f, 1, 1)
+	expect_ok(t, start(t, &f))
+	drain(t, &f)
+	put_base(t, &f, 2, 7)
+	f.shipper.options.snapshot_after_bytes = 100
+	drain(t, &f)
+	write(t, &f, 8)
+	drain(t, &f)
+	expect_target(t, &f, "[1 open @1 1-4 5-8 @7 9-12 13-16]")
+	stop(&f)
+	damage(t, &f, .Log, 1)
+	damage(t, &f, .Log, 13)
+	expect_ok(t, start(t, &f))
+	expect_target(t, &f, "[1 open @1 5-8 @7 9-12 13-16]")
+	expect_restore(t, &f, 1, 1, 1)
+	expect_no_restore(t, &f, 1, 6, .Stale)
+	expect_restore(t, &f, 1, 7, 17)
+	stop(&f)
+	damage(t, &f, .Snapshot, 7, gone = true)
+	expect_ok(t, start(t, &f))
+	expect_target(t, &f, "[1 open @1]")
+	drain(t, &f)
+	put_base(t, &f, 3, 17)
+	drain(t, &f)
+	expect_target(t, &f, "[1 open @1 @17]")
+	stop(&f)
+	damage(t, &f, .Snapshot, 1)
+	damage(t, &f, .Snapshot, 17)
+	expect_ok(t, start(t, &f))
+	defer stop(&f)
+	expect_target(t, &f, "")
+	drain(t, &f)
+	expect_target(t, &f, "[1 open @17]")
 }
 
 @(test)

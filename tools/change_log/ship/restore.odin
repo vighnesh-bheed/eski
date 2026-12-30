@@ -66,6 +66,51 @@ object_check :: proc(target: ^changelog.Directory, object: Object, entry: Entry)
 	return .Ok if digest == entry.sha256 else .Corrupt
 }
 
+@(private)
+snapshot_anchor :: proc(target: ^changelog.Directory, info: changelog.Epoch_Info, entry: Entry, record: ^[dynamic]u8) -> (anchor: changelog.Anchor, status: changelog.Status) {
+	fd, _ := open_file(target.fd, object_name({.Snapshot, {info.epoch, entry.first}})) or_return
+	defer linux.close(fd)
+	reader: rdb.Reader
+	rdb.reader_init_file(&reader, fd, false)
+	defer rdb.reader_destroy(&reader)
+	anchor = read_anchor(&reader, record) or_return
+	return anchor, .Ok if anchor.info == info && anchor.position == entry.first else .Corrupt
+}
+
+@(private)
+frames_check :: proc(target: ^changelog.Directory, section: ^Section, entry: Entry) -> (status: changelog.Status) {
+	chain := Chain{target = target, section = section, from = entry.first, through = entry.last}
+	defer chain_close(&chain)
+	reader: changelog.Reader
+	defer changelog.reader_close(&reader)
+	changelog.reader_open(&reader, chain_disk(&chain), {section.info.epoch, entry.first}) or_return
+	start, frame: [dynamic]u8
+	defer delete(start)
+	defer delete(frame)
+	changelog.encode_segment(reader.info, entry.first, reader.scope[:], &start) or_return
+	size := i64(len(start))
+	for reader.cursor.position <= entry.last {
+		record: changelog.Record
+		record, status = changelog.reader_next(&reader, &frame)
+		if status != .Ok {
+			return .Corrupt if status == .End || status == .Incomplete else status
+		}
+		size += i64(changelog.FRAME_HEADER_SIZE + len(record.payload))
+	}
+	return .Ok if size == entry.size else .Corrupt
+}
+
+entry_check :: proc(target: ^changelog.Directory, section: ^Section, entry: Entry) -> (status: changelog.Status) {
+	object_check(target, {entry.kind, {section.info.epoch, entry.first}}, entry) or_return
+	if entry.kind == .Log {
+		return frames_check(target, section, entry)
+	}
+	record: [dynamic]u8
+	defer delete(record)
+	_, status = snapshot_anchor(target, section.info, entry, &record)
+	return
+}
+
 restore_check :: proc(r: ^Restore) -> (status: changelog.Status) {
 	epoch := r.section.info.epoch
 	for entry in r.section.entries {
@@ -79,13 +124,8 @@ restore_check :: proc(r: ^Restore) -> (status: changelog.Status) {
 		object_check(r.target, r.object, entry) or_return
 	}
 	r.object = {.Snapshot, {epoch, r.snapshot.first}}
-	fd, _ := open_file(r.target.fd, object_name(r.object)) or_return
-	defer linux.close(fd)
-	reader: rdb.Reader
-	rdb.reader_init_file(&reader, fd, false)
-	defer rdb.reader_destroy(&reader)
-	r.anchor = read_anchor(&reader, &r.record) or_return
-	return .Ok if r.anchor.info == r.section.info && r.anchor.position == r.snapshot.first else .Corrupt
+	r.anchor, status = snapshot_anchor(r.target, r.section.info, r.snapshot, &r.record)
+	return
 }
 
 @(private)
@@ -133,7 +173,7 @@ write_changes :: proc(r: ^Restore, folder: linux.Fd) -> (status: changelog.Statu
 	defer linux.close(fd)
 	write_all(fd, transmute([]u8)changelog.access_marker(r.section.info.flags)) or_return
 	if r.position > r.snapshot.first {
-		chain := Chain{target = r.target, section = r.section}
+		chain := Chain{target = r.target, section = r.section, from = r.snapshot.first, through = r.position - 1}
 		defer chain_close(&chain)
 		reader: changelog.Reader
 		defer changelog.reader_close(&reader)

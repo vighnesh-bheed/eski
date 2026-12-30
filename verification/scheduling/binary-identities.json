@@ -2,5 +2,5 @@
   "qualification": "release and thread-sanitizer builds made by build.sh from the runtime source pinned in source-sha256.json, whose hashes are pinned below",
   "release_sha256": "2ef520a010d9328043bca9f58aa4324ab995e666c096f71f8070b7c25134566b",
   "source_sha256": "b24bda59c476e19fc6a35a1e128ea44b50fd036e3febfdc10139fdb81de73850",
-  "tsan_sha256": "50b0c566485b9097a3fcf742f0089291a271aa250ea998495a90fe2677f09840"
+  "tsan_sha256": "da3742de5d3a8f89a19d940fe0305251c0cddd86e33b5a64d59ee8c0744dc469"
 }

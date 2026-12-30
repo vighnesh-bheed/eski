@@ -10,6 +10,8 @@ CHAIN_EPOCH :: changelog.File(-1)
 Chain :: struct {
 	target: ^changelog.Directory,
 	section: ^Section,
+	from: u64,
+	through: u64,
 	log: ^Entry,
 	fd: linux.Fd,
 }
@@ -36,10 +38,10 @@ chain_disk :: proc(chain: ^Chain) -> changelog.Disk {
 
 @(private)
 chain_list :: proc(state: rawptr, ids: ^[dynamic]changelog.Cursor) -> changelog.Status {
-	section := (^Chain)(state).section
-	for entry in section.entries {
-		if entry.kind == .Log {
-			append(ids, changelog.Cursor{section.info.epoch, entry.first})
+	chain := (^Chain)(state)
+	for entry in chain.section.entries {
+		if entry.kind == .Log && entry.last >= chain.from && entry.first <= chain.through {
+			append(ids, changelog.Cursor{chain.section.info.epoch, entry.first})
 		}
 	}
 	return .Ok

@@ -121,16 +121,102 @@ publish :: proc(s: ^Shipper) -> (status: changelog.Status) {
 cut_tail :: proc(target: ^changelog.Directory, object: Object, size: i64) -> (status: changelog.Status) {
 	fd, found := open_file(target.fd, object_name(object), {.WRONLY}) or_return
 	defer linux.close(fd)
-	if found < size {
-		return .Corrupt
+	if found <= size {
+		return .Ok
 	}
-	if found > size {
-		if linux.ftruncate(fd, size) != .NONE {
-			return .IO
+	if linux.ftruncate(fd, size) != .NONE {
+		return .IO
+	}
+	return changelog.sync_fd(fd)
+}
+
+@(private)
+log_open :: proc(w: ^Object_Writer, target: ^changelog.Directory, reader: ^changelog.Reader, cursor: changelog.Cursor) -> (status: changelog.Status) {
+	start: [dynamic]u8
+	defer delete(start)
+	changelog.encode_segment(reader.info, cursor.position, reader.scope[:], &start) or_return
+	writer_open(w, target, {.Log, cursor}) or_return
+	return writer_put(w, start[:])
+}
+
+@(private)
+log_put :: proc(w: ^Object_Writer, record: changelog.Record) -> (status: changelog.Status) {
+	header := changelog.encode_frame(record.cursor.position, record.db, record.payload)
+	writer_put(w, header[:]) or_return
+	return writer_put(w, record.payload)
+}
+
+@(private)
+log_again :: proc(s: ^Shipper, cursor: changelog.Cursor, entry: Entry) -> (whole: bool, status: changelog.Status) {
+	w: Object_Writer
+	defer writer_close(&w)
+	reader: changelog.Reader
+	defer changelog.reader_close(&reader)
+	found := changelog.directory_reader_open(&s.source, &reader, cursor)
+	for found == .Ok && reader.cursor.position <= entry.last {
+		record: changelog.Record
+		record, found = changelog.directory_reader_next(&s.source, &reader, &s.frame)
+		if found == .Ok {
+			if !w.open {
+				remove_file(s.target.fd, object_name({.Log, cursor})) or_return
+				log_open(&w, &s.target, &reader, cursor) or_return
+			}
+			log_put(&w, record) or_return
 		}
-		return changelog.sync_fd(fd)
 	}
-	return .Ok
+	#partial switch found {
+	case .Ok:
+		changelog.sync_fd(w.fd) or_return
+		writer_check(&w, &s.target) or_return
+		digest := writer_digest(&w) or_return
+		return digest == entry.sha256, .Ok
+	case .Missing, .Invalid, .IO, .Unsupported:
+		return false, found
+	}
+	return false, .Ok
+}
+
+@(private)
+object_mend :: proc(s: ^Shipper, epoch: changelog.Epoch, entry: Entry) -> (whole: bool, status: changelog.Status) {
+	object := Object{entry.kind, {epoch, entry.first}}
+	status = object_check(&s.target, object, entry)
+	if status == .Ok {
+		return true, cut_tail(&s.target, object, entry.size)
+	}
+	if status == .Corrupt || status == .Missing {
+		status = .Ok
+		if entry.kind == .Log {
+			whole, status = log_again(s, object.cursor, entry)
+		}
+	}
+	if status != .Ok {
+		say(s, "cannot read %s or write it again", object_name(object))
+	} else if whole {
+		say(s, "wrote %s again", object_name(object))
+	} else {
+		say(s, "dropped %s, which is damaged or missing", object_name(object))
+	}
+	return
+}
+
+@(private)
+mend :: proc(s: ^Shipper) -> (status: changelog.Status) {
+	for &section in s.manifest.sections {
+		kept := 0
+		for entry in section.entries {
+			if object_mend(s, section.info.epoch, entry) or_return {
+				section.entries[kept] = entry
+				kept += 1
+			}
+		}
+		s.dropped |= kept < len(section.entries)
+		resize(&section.entries, kept)
+	}
+	if !s.dropped {
+		return .Ok
+	}
+	manifest_trim(&s.manifest)
+	return publish(s)
 }
 
 shipper_start :: proc(s: ^Shipper) -> (status: changelog.Status) {
@@ -149,15 +235,7 @@ shipper_start :: proc(s: ^Shipper) -> (status: changelog.Status) {
 		return
 	}
 	sweep(s) or_return
-	for section in s.manifest.sections {
-		for entry in section.entries {
-			object := Object{entry.kind, {section.info.epoch, entry.first}}
-			if status = cut_tail(&s.target, object, entry.size); status != .Ok {
-				say(s, "%s is damaged or missing", object_name(object))
-				return
-			}
-		}
-	}
+	mend(s) or_return
 	if section := open_section(s); section != nil {
 		s.next = section_end(section^)
 	}
@@ -248,17 +326,11 @@ ship_frame :: proc(s: ^Shipper, record: changelog.Record) -> (fits: bool, status
 		if _, _, logs := since_snapshot(open_section(s)^); logs >= LOGS_MAX {
 			return false, .Ok
 		}
-		start: [dynamic]u8
-		defer delete(start)
-		changelog.encode_segment(s.reader.info, record.cursor.position, s.reader.scope[:], &start) or_return
-		writer_open(&s.log, &s.target, {.Log, record.cursor}) or_return
-		writer_put(&s.log, start[:]) or_return
+		log_open(&s.log, &s.target, &s.reader, record.cursor) or_return
 		s.segment = s.reader.segment
 		s.forget = changelog.scope_forget(s.reader.scope[:])
 	}
-	header := changelog.encode_frame(record.cursor.position, record.db, record.payload)
-	writer_put(&s.log, header[:]) or_return
-	writer_put(&s.log, record.payload) or_return
+	log_put(&s.log, record) or_return
 	s.next = record.cursor.position + 1
 	return true, .Ok
 }
