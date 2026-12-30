@@ -16,6 +16,7 @@ import change_log_ship as cs
 import change_log_standby as cb
 import labelled_files as lf
 import scoped_log as sl
+import sealed_files as sf
 
 NEW_BASE = 9
 EPOCH = cl.EPOCH.hex()
@@ -42,7 +43,7 @@ def has_ipv6():
 class Replay(cs.Shipper):
     def __init__(self, copy, name, port, options=(), host='127.0.0.1'):
         self.path = copy.parent / (name + '-replay.txt')
-        self.command = [str(cl.READER), str(copy), 'replay', host, str(port), '--poll-ms', '5', *map(str, options)]
+        self.command = [str(cl.READER), str(copy), 'replay', host, str(port), '--poll-ms', '5', *map(str, (*cl.SEAL, *options))]
         self.process = None
 
 
@@ -64,9 +65,12 @@ class ReplayServer(cs.ShipServer, cb.StandbyServer):
         self.wait_shipped(shipper, epoch, self.position(mode, c), 1)
         return epoch, folder, s, c, shipper
 
-    def rebased(self, mode, copy, extra=()):
+    def standby_with(self, mode, extra=()):
         user = ('--user', 'replay', 'on', '>' + PASSWORD, *MAY, *RIGHTS[mode])
-        standby = self.server('standby', extra=cb.STANDBY + tuple(extra) + user, mode=mode)
+        return self.server('standby', extra=cb.STANDBY + tuple(extra) + user, mode=mode)
+
+    def rebased(self, mode, copy, extra=()):
+        standby = self.standby_with(mode, extra)
         snapshot = standby.run.directory / cb.SNAPSHOT
         if snapshot.exists():
             snapshot.rename(self.root / 'set-aside')
@@ -217,8 +221,7 @@ class NewBase(ReplayServer, cl.ForgetServer):
         self.assertEqual(tool.stop(), -signal.SIGTERM)
         self.assertEqual(shipper.stop(), 0)
         for place in (standby.run.directory, shipper.target):
-            for needle in (cl.FORGOTTEN, cl.SECRET):
-                self.assertEqual(sl.holding(place, needle), [])
+            self.assertEqual(self.holders(place, cl.FORGOTTEN, cl.SECRET), [])
         shipper.start()
         behind = self.position(mode, f)
         self.fill(mode, c, 'later-user', 'gone')
@@ -328,6 +331,25 @@ class Refused(ReplayServer):
         self.same_state(mode, c, f, 'the primary and the standby with a login for the tool')
 
 
+class Sealed(ReplayServer):
+    def check_mode(self, mode):
+        cs.seal_copies(self)
+        epoch, folder, s, c, shipper = self.shipped(mode)
+        _, _, path = cf.Target(shipper.target).objects()[0]
+        standby = self.standby_with(mode, ('--encryption-key-file', cl.SEAL[1]))
+        cf.put_file(standby.run.directory / cb.SNAPSHOT, path.read_bytes())
+        f = standby.up()
+        self.assertEqual(self.expected(mode, f), (epoch.hex(), 1))
+        tool = self.replay(shipper.target, standby)
+        for name in ('low', 'mid', 'high'):
+            self.write(mode, s, c, name, 'sealed-' + name)
+        self.wait_followed(mode, tool, c, f)
+        self.same_state(mode, c, f, 'the primary and the standby that began with the sealed snapshot')
+        self.assertEqual(f.call(*cl.top(mode), 'SAVE'), 'OK')
+        saved = (standby.run.directory / cb.SNAPSHOT).read_bytes()
+        self.assertTrue(sf.sealed(saved) and saved != path.read_bytes())
+
+
 class Fake(threading.Thread):
     def __init__(self, scripts, host='127.0.0.1'):
         super().__init__(daemon=True)
@@ -355,9 +377,13 @@ class Protocol(cb.StandbyServer):
     def setUp(self):
         super().setUp()
         self.frames = [(1, -1, b'one'), (2, 0, b't\r\nwo'), (3, 5, b'three')]
+        self.copy = self.crafted('target')
+
+    def crafted(self, name):
+        folder = self.folder(name)
         data = cf.segment_file(cl.EPOCH, 1, [frame[1:] for frame in self.frames])
-        self.copy = self.folder('target')
-        cf.write_target(self.copy, cl.EPOCH, None, [('snapshot', 1, 1, 0, b'a base'), ('log', 1, 3, 0, data)])
+        cf.write_target(folder, cl.EPOCH, None, [('snapshot', 1, 1, 0, b'a base'), ('log', 1, 3, 0, data)])
+        return folder
 
     def at(self, position):
         return b'*4\r\n$5\r\nepoch\r\n$32\r\n%s\r\n$4\r\nnext\r\n:%d\r\n' % (EPOCH.encode(), position)
@@ -432,6 +458,17 @@ class Protocol(cb.StandbyServer):
         _, tool = self.talk([[self.at(1)]])
         self.assertEqual((tool.ended(30), tool.said().splitlines()[-1]), (1, '%s: Missing' % self.copy))
 
+    def test_a_sealed_copy_needs_its_key(self):
+        cs.seal_copies(self)
+        self.copy = self.crafted('sealed')
+        fake, tool = self.talk([[self.at(1), b':2\r\n:3\r\n:4\r\n']])
+        sl.wait_for(lambda: '; trying again\n' in tool.said(), 20, 'the tool to send every record')
+        self.assertEqual(fake.requests, [ASKS, self.sends(1)])
+        with mock.patch.object(cl, 'SEAL', ()):
+            _, tool = self.talk([[self.at(1)]])
+        words = '%s is sealed; name its key file with --seal-key-file' % self.copy
+        self.assertEqual((tool.ended(30), tool.said().splitlines()[-1]), (1, words))
+
     def test_wrong_arguments_print_the_usage(self):
         there = '127.0.0.1', '6379'
         for words in ((), there[:1], (there[0], '0'), (there[0], '65536'), (there[0], '7x'), (*there, '--poll-ms'), (*there, '--poll-ms', '0'),
@@ -447,6 +484,7 @@ for _mode in ('',) + cl.CARRIED:
         setattr(NewBase, 'test_a_%s_standby_follows_a_forget_or_needs_a_new_base' % _name, cl.mode_test('check_forget', _mode))
 for _mode in ('', 'both'):
     _name = _mode or 'plain'
+    setattr(Sealed, 'test_a_%s_standby_starts_from_the_sealed_snapshot' % _name, cl.mode_test('check_mode', _mode))
     setattr(Killed, 'test_a_killed_%s_standby_catches_up' % _name, cl.mode_test('check_standby', _mode))
     setattr(Killed, 'test_a_killed_tool_of_a_%s_standby_goes_on' % _name, cl.mode_test('check_tool', _mode))
     setattr(NewBase, 'test_a_new_%s_epoch_asks_for_a_new_base' % _name, cl.mode_test('check_epoch', _mode))
@@ -454,4 +492,4 @@ for _mode in ('', 'both'):
 
 
 if __name__ == '__main__':
-    cl.main()
+    cs.main()

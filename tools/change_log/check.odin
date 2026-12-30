@@ -1,21 +1,41 @@
 package main
 
 import "core:fmt"
+import "core:strings"
 import "core:sys/linux"
 import "../../src/changelog"
+import "../../src/seal"
 import "ship"
 
-open_copy :: proc(path: string, manifest: ^ship.Manifest) -> changelog.Directory {
-	target := open_directory(path)
+seal_key :: proc(path: string) -> ^seal.Key {
+	key := (^seal.Key)(seal.secret_page())
+	if key == nil {
+		fail(.IO, path)
+	}
+	if reason, err := seal.key_file_read(strings.clone_to_cstring(path, context.temp_allocator), key); reason != "" {
+		secret_refuse(path, reason, err)
+	}
+	return key
+}
+
+copy_refuse :: proc(target: ^ship.Target, path: string, status: changelog.Status) -> ! {
+	if target.refusal != "" {
+		secret_refuse(path, target.refusal, .NONE)
+	}
+	fail(status, path)
+}
+
+open_copy :: proc(path: string, key: ^seal.Key, manifest: ^ship.Manifest) -> ship.Target {
+	target := ship.Target{directory = open_directory(path), key = key}
 	if status := ship.manifest_load(&target, manifest); status != .Ok {
-		fail(status, path)
+		copy_refuse(&target, path, status)
 	}
 	return target
 }
 
-run_verify :: proc(path: string) {
+run_verify :: proc(path: string, key: ^seal.Key) {
 	manifest, later: ship.Manifest
-	target := open_copy(path, &manifest)
+	target := open_copy(path, key, &manifest)
 	files, damaged := 0, 0
 	for &section in manifest.sections {
 		for entry in section.entries {
@@ -38,9 +58,9 @@ run_verify :: proc(path: string) {
 	}
 }
 
-run_status :: proc(path: string) {
+run_status :: proc(path: string, key: ^seal.Key) {
 	manifest: ship.Manifest
-	open_copy(path, &manifest)
+	open_copy(path, key, &manifest)
 	ranges: [dynamic]ship.Range
 	ship.manifest_ranges(manifest, &ranges)
 	for range in ranges {

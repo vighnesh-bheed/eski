@@ -45,12 +45,18 @@ INFO_APPEND :: "eski append v1"
 
 INFO_MANIFEST :: "eski manifest v1"
 
+INFO_SHIP_LOG :: "eski ship log v1"
+
+INFO_SHIP_MANIFEST :: "eski ship manifest v1"
+
 Kind :: enum u8 {
-	None        = 0,
-	Snapshot    = 1,
-	Base        = 2,
-	Incremental = 3,
-	Manifest    = 4,
+	None          = 0,
+	Snapshot      = 1,
+	Base          = 2,
+	Incremental   = 3,
+	Manifest      = 4,
+	Ship_Log      = 5,
+	Ship_Manifest = 6,
 }
 
 Key :: struct {
@@ -81,8 +87,17 @@ kind_info :: proc "contextless" (kind: Kind) -> string {
 		return INFO_APPEND
 	case .Manifest:
 		return INFO_MANIFEST
+	case .Ship_Log:
+		return INFO_SHIP_LOG
+	case .Ship_Manifest:
+		return INFO_SHIP_MANIFEST
 	}
 	return ""
+}
+
+@(private)
+segment_limit :: proc "contextless" (kind: Kind) -> int {
+	return MANIFEST_MAX if kind == .Manifest || kind == .Ship_Manifest else SEGMENT_MAX
 }
 
 zero :: proc "contextless" (p: rawptr, n: int) {
@@ -178,7 +193,7 @@ header_parse :: proc "contextless" (b: []u8) -> (h: Header, res: Header_Result) 
 		return h, .Short
 	}
 	k := b[8]
-	if k < u8(Kind.Snapshot) || k > u8(Kind.Manifest) {
+	if k < u8(Kind.Snapshot) || k > u8(Kind.Ship_Manifest) {
 		return h, .Bad_Kind
 	}
 	h.kind = Kind(k)
@@ -252,7 +267,7 @@ sealer_init :: proc "contextless" (s: ^Sealer, key: ^Key, kind: Kind, salt: [SAL
 	sealer_destroy(s)
 	s.kind = kind
 	s.salt = salt
-	s.limit = MANIFEST_MAX if kind == .Manifest else SEGMENT_MAX
+	s.limit = segment_limit(kind)
 	s.header = header_bytes(Header{kind = kind, algorithm = ALGORITHM_AES_256_GCM, key_id = key.id, salt = salt})
 	file_key: [KEY_SIZE]u8
 	derive(key.bytes[:], s.salt[:], kind_info(kind), file_key[:])
@@ -747,8 +762,7 @@ open_whole :: proc(key: ^Key, data: []u8, kind: Kind, out: ^[dynamic]u8) -> (ok:
 	}
 	v := length_value(rest[:LENGTH_SIZE])
 	n := int(v & LENGTH_MASK)
-	limit := MANIFEST_MAX if kind == .Manifest else SEGMENT_MAX
-	if v & CONTINUES != 0 || n > limit || len(rest) != n + SEGMENT_OVERHEAD {
+	if v & CONTINUES != 0 || n > segment_limit(kind) || len(rest) != n + SEGMENT_OVERHEAD {
 		return false, "the file does not hold exactly one closing segment"
 	}
 	context = runtime.default_context()

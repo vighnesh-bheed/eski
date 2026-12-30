@@ -41,6 +41,7 @@ Base :: struct {
 Copy :: struct {
 	base: Base,
 	fd: linux.Fd,
+	taken: i64,
 	sum: u64,
 	writer: Object_Writer,
 }
@@ -48,7 +49,7 @@ Copy :: struct {
 Shipper :: struct {
 	options: Options,
 	source: changelog.Directory,
-	target: changelog.Directory,
+	target: Target,
 	aof: linux.Fd,
 	manifest: Manifest,
 	next: u64,
@@ -118,7 +119,7 @@ publish :: proc(s: ^Shipper) -> (status: changelog.Status) {
 }
 
 @(private)
-cut_tail :: proc(target: ^changelog.Directory, object: Object, size: i64) -> (status: changelog.Status) {
+cut_tail :: proc(target: ^Target, object: Object, size: i64) -> (status: changelog.Status) {
 	fd, found := open_file(target.fd, object_name(object), {.WRONLY}) or_return
 	defer linux.close(fd)
 	if found <= size {
@@ -131,7 +132,7 @@ cut_tail :: proc(target: ^changelog.Directory, object: Object, size: i64) -> (st
 }
 
 @(private)
-log_open :: proc(w: ^Object_Writer, target: ^changelog.Directory, reader: ^changelog.Reader, cursor: changelog.Cursor) -> (status: changelog.Status) {
+log_open :: proc(w: ^Object_Writer, target: ^Target, reader: ^changelog.Reader, cursor: changelog.Cursor) -> (status: changelog.Status) {
 	start: [dynamic]u8
 	defer delete(start)
 	changelog.encode_segment(reader.info, cursor.position, reader.scope[:], &start) or_return
@@ -147,7 +148,7 @@ log_put :: proc(w: ^Object_Writer, record: changelog.Record) -> (status: changel
 }
 
 @(private)
-log_again :: proc(s: ^Shipper, cursor: changelog.Cursor, entry: Entry) -> (whole: bool, status: changelog.Status) {
+log_again :: proc(s: ^Shipper, cursor: changelog.Cursor, entry: ^Entry) -> (whole: bool, status: changelog.Status) {
 	w: Object_Writer
 	defer writer_close(&w)
 	reader: changelog.Reader
@@ -166,9 +167,14 @@ log_again :: proc(s: ^Shipper, cursor: changelog.Cursor, entry: Entry) -> (whole
 	}
 	#partial switch found {
 	case .Ok:
+		writer_flush(&w) or_return
 		changelog.sync_fd(w.fd) or_return
 		writer_check(&w, &s.target) or_return
 		digest := writer_digest(&w) or_return
+		if s.target.key != nil {
+			entry.size = w.size
+			entry.sha256 = digest
+		}
 		return digest == entry.sha256, .Ok
 	case .Missing, .Invalid, .IO, .Unsupported:
 		return false, found
@@ -177,9 +183,9 @@ log_again :: proc(s: ^Shipper, cursor: changelog.Cursor, entry: Entry) -> (whole
 }
 
 @(private)
-object_mend :: proc(s: ^Shipper, epoch: changelog.Epoch, entry: Entry) -> (whole: bool, status: changelog.Status) {
+object_mend :: proc(s: ^Shipper, epoch: changelog.Epoch, entry: ^Entry) -> (whole: bool, status: changelog.Status) {
 	object := Object{entry.kind, {epoch, entry.first}}
-	status = object_check(&s.target, object, entry)
+	status = object_check(&s.target, object, entry^)
 	if status == .Ok {
 		return true, cut_tail(&s.target, object, entry.size)
 	}
@@ -201,10 +207,13 @@ object_mend :: proc(s: ^Shipper, epoch: changelog.Epoch, entry: Entry) -> (whole
 
 @(private)
 mend :: proc(s: ^Shipper) -> (status: changelog.Status) {
+	changed := false
 	for &section in s.manifest.sections {
 		kept := 0
-		for entry in section.entries {
-			if object_mend(s, section.info.epoch, entry) or_return {
+		for listed in section.entries {
+			entry := listed
+			if object_mend(s, section.info.epoch, &entry) or_return {
+				changed |= entry != listed
 				section.entries[kept] = entry
 				kept += 1
 			}
@@ -212,11 +221,10 @@ mend :: proc(s: ^Shipper) -> (status: changelog.Status) {
 		s.dropped |= kept < len(section.entries)
 		resize(&section.entries, kept)
 	}
-	if !s.dropped {
-		return .Ok
+	if s.dropped {
+		manifest_trim(&s.manifest)
 	}
-	manifest_trim(&s.manifest)
-	return publish(s)
+	return publish(s) if s.dropped || changed else .Ok
 }
 
 shipper_start :: proc(s: ^Shipper) -> (status: changelog.Status) {
@@ -337,6 +345,7 @@ ship_frame :: proc(s: ^Shipper, record: changelog.Record) -> (fits: bool, status
 
 @(private)
 settle :: proc(s: ^Shipper) -> (status: changelog.Status) {
+	writer_flush(&s.log) or_return
 	if s.log.checked == s.log.size {
 		return .Ok
 	}
@@ -452,18 +461,19 @@ ship_snapshot :: proc(s: ^Shipper) -> (more: bool, status: changelog.Status) {
 @(private)
 copy_step :: proc(s: ^Shipper) -> (more: bool, status: changelog.Status) {
 	c := &s.copy
-	at := c.writer.size
-	if at < c.base.size {
-		if resize(&s.piece, int(min(c.base.size - at, PIECE_BYTES))) != nil {
+	if c.taken < c.base.size {
+		if resize(&s.piece, int(min(c.base.size - c.taken, PIECE_BYTES))) != nil {
 			return false, .IO
 		}
-		read_at(c.fd, at, s.piece[:]) or_return
-		summed := clamp(c.base.size - 8 - at, 0, i64(len(s.piece)))
+		read_at(c.fd, c.taken, s.piece[:]) or_return
+		summed := clamp(c.base.size - 8 - c.taken, 0, i64(len(s.piece)))
 		c.sum = rdb.crc64(c.sum, s.piece[:summed])
 		writer_put(&c.writer, s.piece[:]) or_return
+		c.taken += i64(len(s.piece))
+		writer_flush(&c.writer, c.taken == c.base.size) or_return
 		return true, changelog.sync_fd(c.writer.fd)
 	}
-	if c.writer.checked < c.base.size {
+	if c.writer.checked < c.writer.size {
 		return true, writer_check(&c.writer, &s.target, PIECE_BYTES)
 	}
 	return list_snapshot(s)
@@ -508,7 +518,7 @@ list_snapshot :: proc(s: ^Shipper) -> (more: bool, status: changelog.Status) {
 		s.next = c.base.position
 		s.gap = false
 	}
-	entry_add(section, {kind = .Snapshot, first = c.base.position, size = c.base.size, sha256 = digest, forget = c.base.forget})
+	entry_add(section, {kind = .Snapshot, first = c.base.position, size = c.writer.size, sha256 = digest, forget = c.base.forget})
 	say(s, "shipped %s", object_name(c.writer.object))
 	if manifest_forget(&s.manifest, c.base.forget) {
 		s.dropped = true

@@ -4,8 +4,6 @@ import "core:sys/linux"
 import "rdb"
 import "seal"
 
-SEAL_PAGE :: 4096
-
 Seal_File_Writer :: seal.File_Writer
 
 Seal_File_Reader :: seal.File_Reader
@@ -15,6 +13,8 @@ Seal_Keys :: struct {
 	previous:     seal.Key,
 	has_previous: bool,
 }
+
+#assert(size_of(Seal_Keys) <= seal.SECRET_PAGE)
 
 encryption_key_file: string
 
@@ -59,13 +59,8 @@ seal_refuse_start :: proc(parts: ..string) -> ! {
 
 @(private = "file")
 seal_keys_alloc :: proc() -> ^Seal_Keys {
-	p, err := linux.mmap(0, SEAL_PAGE, {.READ, .WRITE}, {.PRIVATE, .ANONYMOUS})
-	if err != .NONE || p == nil {
-		return &seal_keys_fallback
-	}
-	linux.madvise(p, SEAL_PAGE, .DONTDUMP)
-	linux.mlock(p, SEAL_PAGE)
-	return (^Seal_Keys)(p)
+	page := seal.secret_page()
+	return &seal_keys_fallback if page == nil else (^Seal_Keys)(page)
 }
 
 @(private = "file")

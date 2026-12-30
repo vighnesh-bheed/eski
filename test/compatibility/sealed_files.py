@@ -18,7 +18,9 @@ TAG = 16
 WORD = 4
 LENGTH_MASK = 0x7fffffff
 AES_256_GCM = 1
-INFOS = {1: b'eski snapshot v1', 2: b'eski append v1', 3: b'eski append v1', 4: b'eski manifest v1'}
+INFOS = {1: b'eski snapshot v1', 2: b'eski append v1', 3: b'eski append v1', 4: b'eski manifest v1', 5: b'eski ship log v1',
+         6: b'eski ship manifest v1'}
+UNCLOSED = (3, 5)
 REDUCTION = 0xE1 << 120
 ORIGINAL = {name: getattr(Path, name) for name in ('read_bytes', 'read_text', 'write_bytes', 'write_text')}
 ALLOWED_SKIPS = {'labelled-log': 20, 'labelled-aof': 12, 'labelled-twins': 0, 'labelled-rejects': 0, 'field-expiry-aof': 0}
@@ -87,6 +89,15 @@ def nonce(index, last):
 
 def counters(n, count, first):
     return b''.join(n + (first + i).to_bytes(4, 'big') for i in range(count))
+
+
+def gcm(key, nonce, aad, plain):
+    count = (len(plain) + 15) // 16
+    stream = blocks(key, bytes(16) + counters(nonce, 1, 1) + counters(nonce, count, 2))
+    table = tables(int.from_bytes(stream[:16], 'big'))
+    cipher = bytes(a ^ b for a, b in zip(plain, stream[32:]))
+    tag = bytes(a ^ b for a, b in zip(ghash(table, aad, cipher), stream[16:32]))
+    return cipher, tag
 
 
 def sealed(data):
@@ -160,13 +171,25 @@ class Opener:
             else:
                 raise ValueError('segment %d of %s fails its check' % (index, name))
         self.segments += len(pieces)
-        if kind != 3 and (tail or not closed):
+        if kind not in UNCLOSED and (tail or not closed):
             raise ValueError('%s does not end with its closing segment' % name)
         return b''.join(out)
 
     def read(self, path):
         data = ORIGINAL['read_bytes'](Path(path))
         return self.open(data, str(path)) if sealed(data) else data
+
+    def seal(self, kind, data, size=65536):
+        salt = os.urandom(32)
+        header = MAGIC + bytes([kind, AES_256_GCM]) + self.key_id + salt
+        file_key = hkdf(self.key, salt, INFOS[kind], 32)
+        pieces = [data[at:at + size] for at in range(0, len(data), size)] or [b'']
+        out = [header]
+        for index, piece in enumerate(pieces):
+            word = len(piece).to_bytes(WORD, 'little')
+            last = kind not in UNCLOSED and index == len(pieces) - 1
+            out += [word, *gcm(file_key, nonce(index, last), header + word, piece)]
+        return b''.join(out)
 
 
 def plain(path):

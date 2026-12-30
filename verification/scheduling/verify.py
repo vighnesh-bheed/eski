@@ -95,7 +95,7 @@ def overlay_build(output, odin):
         fcntl.flock(handle, fcntl.LOCK_EX)
         base = [odin, 'build', str(overlay / 'src'), '-thread-count:2', '-vet', '-strict-style']
         for name, flags in (('harness', []), ('harness-tsan', ['-sanitize:thread'])):
-            builds[name], _ = invoke(base + ['-out:' + str(output / name)] + flags, output, name + '-build.log')
+            builds[name], _ = invoke(base + ['-out:' + str(output / name)] + flags, output, name + '-build.log', timeout=600)
         builds['race-control'], _ = invoke([odin, 'build', str(PACKAGE / 'race_control.odin'), '-file',
                                             '-out:' + str(output / 'race-control'), '-thread-count:2', '-vet',
                                             '-strict-style', '-sanitize:thread'], output, 'race-control-build.log')

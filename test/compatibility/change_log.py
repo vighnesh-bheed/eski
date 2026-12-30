@@ -21,6 +21,7 @@ from support import ServerError
 
 BINARY = ROOT / 'bin/eski'
 READER = None
+SEAL = ()
 KEYSPACE_THREADS = 0
 EPOCH = bytes(range(1, 17))
 OTHER = bytes(range(2, 18))
@@ -62,7 +63,10 @@ def setUpModule():
 
 
 def reader(folder, *arguments):
-    return subprocess.run([str(READER), str(folder), *map(str, arguments)], capture_output=True, timeout=60)
+    words = [READER, folder, *arguments]
+    if arguments and arguments[0] in ('ship', 'restore', 'status', 'verify', 'replay'):
+        words += SEAL
+    return subprocess.run([*map(str, words)], capture_output=True, timeout=60)
 
 
 def top(mode):

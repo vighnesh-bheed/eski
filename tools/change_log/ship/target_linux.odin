@@ -6,6 +6,7 @@ import "core:strconv"
 import "core:strings"
 import "core:sys/linux"
 import "../../../src/changelog"
+import "../../../src/seal"
 
 LOCK_NAME :: "eski-ship.lock"
 
@@ -17,6 +18,17 @@ PENDING_NAME :: "eski-ship-manifest-pending"
 
 @(private)
 CHUNK_BYTES :: 65_536
+
+@(private)
+MANIFEST_FILE_MAX :: MANIFEST_MAX + seal.HEADER_SIZE + seal.SEGMENT_OVERHEAD
+
+#assert(MANIFEST_MAX <= seal.MANIFEST_MAX)
+
+Target :: struct {
+	using directory: changelog.Directory,
+	key: ^seal.Key,
+	refusal: string,
+}
 
 Object :: struct {
 	kind: Kind,
@@ -33,6 +45,12 @@ OBJECT_PREFIX := [Kind]string {
 OBJECT_SUFFIX := [Kind]string {
 	.Snapshot = ".rdb",
 	.Log      = ".log",
+}
+
+@(private)
+OBJECT_SEAL := [Kind]seal.Kind {
+	.Snapshot = .Snapshot,
+	.Log      = .Ship_Log,
 }
 
 object_name :: proc(object: Object) -> cstring {
@@ -157,22 +175,84 @@ directory_names :: proc(directory: linux.Fd) -> (names: [dynamic]string, status:
 	}
 }
 
-manifest_load :: proc(target: ^changelog.Directory, m: ^Manifest) -> (status: changelog.Status) {
-	fd, size := open_file(target.fd, MANIFEST_NAME) or_return
-	defer linux.close(fd)
-	data := make([]u8, min(size, MANIFEST_MAX + 1))
-	defer delete(data)
-	read_at(fd, 0, data) or_return
-	return manifest_parse(data, m)
+@(private)
+seal_salt :: proc() -> (salt: [seal.SALT_SIZE]u8) {
+	seal.salt_draw(&salt)
+	return
 }
 
 @(private)
-manifest_store :: proc(target: ^changelog.Directory, m: Manifest) -> (status: changelog.Status) {
+seal_header :: proc(target: ^Target, data: []u8, kind: seal.Kind) -> (status: changelog.Status) {
+	header, parsed := seal.header_parse(data)
+	if parsed != .Ok || header.kind != kind {
+		return .Corrupt
+	}
+	return .Ok if seal.same_key_id(header.key_id, target.key.id) else .Invalid
+}
+
+@(private)
+unseal :: proc(target: ^Target, fd: linux.Fd, size: i64, kind: Kind) -> (header: [seal.HEADER_SIZE]u8, status: changelog.Status) {
+	if size < seal.HEADER_SIZE {
+		return header, .Corrupt
+	}
+	read_at(fd, 0, header[:]) or_return
+	return header, seal_header(target, header[:], OBJECT_SEAL[kind])
+}
+
+@(private)
+unseal_status :: proc(opened: ^seal.File_Reader) -> changelog.Status {
+	return .IO if opened.state == .Failed else .Corrupt
+}
+
+manifest_load :: proc(target: ^Target, m: ^Manifest) -> (status: changelog.Status) {
+	target.refusal = ""
+	fd, size := open_file(target.fd, MANIFEST_NAME) or_return
+	defer linux.close(fd)
+	data := make([]u8, min(size, MANIFEST_FILE_MAX + 1))
+	defer delete(data)
+	read_at(fd, 0, data) or_return
+	sealed := seal.looks_encrypted(data)
+	if target.key == nil && sealed {
+		target.refusal = "is sealed; name its key file with --seal-key-file"
+		return .Invalid
+	}
+	if target.key == nil || len(data) == 0 {
+		return manifest_parse(data, m)
+	}
+	if !sealed {
+		target.refusal = "is not sealed, so it takes no --seal-key-file"
+		return .Invalid
+	}
+	if status = seal_header(target, data, .Ship_Manifest); status != .Ok {
+		if status == .Invalid {
+			target.refusal = "is sealed with another key"
+		}
+		return
+	}
+	text: [dynamic]u8
+	defer delete(text)
+	if opened, _ := seal.open_whole(target.key, data, .Ship_Manifest, &text); !opened {
+		return .Corrupt
+	}
+	return manifest_parse(text[:], m)
+}
+
+@(private)
+manifest_store :: proc(target: ^Target, m: Manifest) -> (status: changelog.Status) {
 	text := strings.builder_make()
 	defer strings.builder_destroy(&text)
 	manifest_encode(m, &text)
+	data := text.buf[:]
+	sealed: [dynamic]u8
+	defer delete(sealed)
+	if target.key != nil {
+		if !seal.seal_whole(target.key, .Ship_Manifest, seal_salt(), data, &sealed) {
+			return .Too_Large
+		}
+		data = sealed[:]
+	}
 	remove_file(target.fd, PENDING_NAME) or_return
-	write_file(target.fd, PENDING_NAME, text.buf[:]) or_return
+	write_file(target.fd, PENDING_NAME, data) or_return
 	if linux.renameat(target.fd, PENDING_NAME, target.fd, MANIFEST_NAME) != .NONE {
 		return .IO
 	}
@@ -200,15 +280,25 @@ Object_Writer :: struct {
 	checked: i64,
 	written: sha2.Context_256,
 	reread: sha2.Context_256,
+	sealer: seal.Sealer,
+	plain: [dynamic]u8,
+	sealed: [dynamic]u8,
 }
 
 @(private)
-writer_open :: proc(w: ^Object_Writer, target: ^changelog.Directory, object: Object) -> (status: changelog.Status) {
+writer_open :: proc(w: ^Object_Writer, target: ^Target, object: Object) -> (status: changelog.Status) {
 	w^ = {object = object}
 	w.fd = create_file(target.fd, object_name(object)) or_return
 	w.open = true
 	sha2.init_256(&w.written)
 	sha2.init_256(&w.reread)
+	if target.key != nil {
+		if reserve(&w.plain, seal.SEGMENT_MAX) != nil || reserve(&w.sealed, seal.SEGMENT_MAX + seal.SEGMENT_OVERHEAD) != nil {
+			return .IO
+		}
+		seal.sealer_init(&w.sealer, target.key, OBJECT_SEAL[object.kind], seal_salt())
+		writer_store(w, w.sealer.header[:]) or_return
+	}
 	return changelog.sync_fd(target.fd)
 }
 
@@ -217,11 +307,14 @@ writer_close :: proc(w: ^Object_Writer) {
 	if w.open {
 		linux.close(w.fd)
 	}
+	seal.sealer_destroy(&w.sealer)
+	delete(w.plain)
+	delete(w.sealed)
 	w^ = {}
 }
 
 @(private)
-writer_put :: proc(w: ^Object_Writer, data: []u8) -> (status: changelog.Status) {
+writer_store :: proc(w: ^Object_Writer, data: []u8) -> (status: changelog.Status) {
 	write_all(w.fd, data) or_return
 	sha2.update(&w.written, data)
 	w.size += i64(len(data))
@@ -229,7 +322,36 @@ writer_put :: proc(w: ^Object_Writer, data: []u8) -> (status: changelog.Status) 
 }
 
 @(private)
-writer_check :: proc(w: ^Object_Writer, target: ^changelog.Directory, most := max(i64)) -> (status: changelog.Status) {
+writer_put :: proc(w: ^Object_Writer, data: []u8) -> (status: changelog.Status) {
+	if !w.sealer.ready {
+		return writer_store(w, data)
+	}
+	for rest := data; len(rest) > 0; {
+		if len(w.plain) == seal.SEGMENT_MAX {
+			writer_flush(w) or_return
+		}
+		n := min(len(rest), seal.SEGMENT_MAX - len(w.plain))
+		append(&w.plain, ..rest[:n])
+		rest = rest[n:]
+	}
+	return .Ok
+}
+
+@(private)
+writer_flush :: proc(w: ^Object_Writer, last := false) -> (status: changelog.Status) {
+	if !w.sealer.ready || len(w.plain) == 0 && !last {
+		return .Ok
+	}
+	clear(&w.sealed)
+	if !seal.seal_segment(&w.sealer, w.plain[:], &w.sealed, last, false) {
+		return .IO
+	}
+	clear(&w.plain)
+	return writer_store(w, w.sealed[:])
+}
+
+@(private)
+writer_check :: proc(w: ^Object_Writer, target: ^Target, most := max(i64)) -> (status: changelog.Status) {
 	fd, _ := open_file(target.fd, object_name(w.object)) or_return
 	defer linux.close(fd)
 	through := w.checked + min(most, w.size - w.checked)

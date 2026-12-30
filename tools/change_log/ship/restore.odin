@@ -5,6 +5,7 @@ import "core:strings"
 import "core:sys/linux"
 import "../../../src/changelog"
 import "../../../src/rdb"
+import "../../../src/seal"
 
 @(private)
 LOG_FOLDER :: "appendonlydir"
@@ -19,7 +20,7 @@ LOG_CHANGES :: "appendonly.aof.1.incr.aof"
 LOG_MANIFEST :: "appendonly.aof.manifest"
 
 Restore :: struct {
-	target: ^changelog.Directory,
+	target: ^Target,
 	section: ^Section,
 	snapshot: Entry,
 	position: u64,
@@ -52,7 +53,7 @@ restore_find :: proc(r: ^Restore, m: ^Manifest, epoch: changelog.Epoch, position
 }
 
 @(private)
-object_check :: proc(target: ^changelog.Directory, object: Object, entry: Entry) -> (status: changelog.Status) {
+object_check :: proc(target: ^Target, object: Object, entry: Entry) -> (status: changelog.Status) {
 	fd, size := open_file(target.fd, object_name(object)) or_return
 	defer linux.close(fd)
 	if size < entry.size {
@@ -67,18 +68,25 @@ object_check :: proc(target: ^changelog.Directory, object: Object, entry: Entry)
 }
 
 @(private)
-snapshot_anchor :: proc(target: ^changelog.Directory, info: changelog.Epoch_Info, entry: Entry, record: ^[dynamic]u8) -> (anchor: changelog.Anchor, status: changelog.Status) {
+snapshot_anchor :: proc(target: ^Target, info: changelog.Epoch_Info, entry: Entry, record: ^[dynamic]u8) -> (anchor: changelog.Anchor, status: changelog.Status) {
 	fd, _ := open_file(target.fd, object_name({.Snapshot, {info.epoch, entry.first}})) or_return
 	defer linux.close(fd)
 	reader: rdb.Reader
 	rdb.reader_init_file(&reader, fd, false)
 	defer rdb.reader_destroy(&reader)
+	opened: seal.File_Reader
+	defer seal.reader_destroy(&opened)
+	if target.key != nil {
+		header := unseal(target, fd, entry.size, .Snapshot) or_return
+		seal.reader_init(&opened, fd, entry.size, target.key, header, .Snapshot, .Closed)
+		reader.seal = &opened
+	}
 	anchor = read_anchor(&reader, record) or_return
 	return anchor, .Ok if anchor.info == info && anchor.position == entry.first else .Corrupt
 }
 
 @(private)
-frames_check :: proc(target: ^changelog.Directory, section: ^Section, entry: Entry) -> (status: changelog.Status) {
+frames_check :: proc(target: ^Target, section: ^Section, entry: Entry) -> (status: changelog.Status) {
 	chain := Chain{target = target, section = section, from = entry.first, through = entry.last}
 	defer chain_close(&chain)
 	reader: changelog.Reader
@@ -97,10 +105,10 @@ frames_check :: proc(target: ^changelog.Directory, section: ^Section, entry: Ent
 		}
 		size += i64(changelog.FRAME_HEADER_SIZE + len(record.payload))
 	}
-	return .Ok if size == entry.size else .Corrupt
+	return .Ok if chain_ends(&chain, size) else .Corrupt
 }
 
-entry_check :: proc(target: ^changelog.Directory, section: ^Section, entry: Entry) -> (status: changelog.Status) {
+entry_check :: proc(target: ^Target, section: ^Section, entry: Entry) -> (status: changelog.Status) {
 	object_check(target, {entry.kind, {section.info.epoch, entry.first}}, entry) or_return
 	if entry.kind == .Log {
 		return frames_check(target, section, entry)
@@ -138,6 +146,19 @@ copy_snapshot :: proc(r: ^Restore, directory: linux.Fd, name: cstring) -> (statu
 		remove_file(directory, name)
 	}
 	chunk: [CHUNK_BYTES]u8 = ---
+	if r.target.key != nil {
+		header := unseal(r.target, source, r.snapshot.size, .Snapshot) or_return
+		opened: seal.File_Reader
+		seal.reader_init(&opened, source, r.snapshot.size, r.target.key, header, .Snapshot, .Closed)
+		defer seal.reader_destroy(&opened)
+		for opened.state == .Open {
+			write_all(fd, chunk[:seal.read(&opened, chunk[:])]) or_return
+		}
+		if opened.state != .End {
+			return unseal_status(&opened)
+		}
+		return changelog.sync_fd(fd)
+	}
 	for offset := i64(0); offset < r.snapshot.size; {
 		piece := chunk[:min(r.snapshot.size - offset, CHUNK_BYTES)]
 		read_at(source, offset, piece) or_return

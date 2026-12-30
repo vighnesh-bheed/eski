@@ -5,7 +5,7 @@ import "core:sys/linux"
 import "../../../src/changelog"
 
 Feed :: struct {
-	target: ^changelog.Directory,
+	target: ^Target,
 	cursor: changelog.Cursor,
 	last: u64,
 	fault: Object,
@@ -35,7 +35,7 @@ feed_close :: proc(f: ^Feed) {
 
 @(private)
 feed_load :: proc(f: ^Feed) -> (status: changelog.Status) {
-	chain_close(&f.chain)
+	chain_detach(&f.chain)
 	f.chain.section = nil
 	manifest_destroy(&f.manifest)
 	manifest_load(f.target, &f.manifest) or_return
@@ -80,10 +80,7 @@ feed_check :: proc(f: ^Feed, entry: ^Entry) -> (status: changelog.Status) {
 		return .Corrupt
 	}
 	f.size = entry.size
-	chain_close(&f.chain)
-	f.chain.fd = fd
-	f.chain.log = entry
-	return .Ok
+	return chain_attach(&f.chain, fd, entry)
 }
 
 @(private)
