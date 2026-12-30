@@ -1,5 +1,6 @@
 package main
 
+import "base:runtime"
 import "core:fmt"
 import "retrieve"
 import "core:slice"
@@ -14,16 +15,23 @@ FT_Hybrid_Hit :: struct {
 }
 
 FT_Hybrid_Prepared :: struct {
-	view:    Search_Query_View,
-	index:   ^Search_Index,
-	req:     FT_Hybrid_Request,
-	parsed:  ^fq.Parsed,
-	exec:    fi.Execute_Options,
-	started: u64,
+	allocator: runtime.Allocator,
+	view:      Search_Query_View,
+	index:     ^Search_Index,
+	req:       FT_Hybrid_Request,
+	parsed:    ^fq.Parsed,
+	exec:      fi.Execute_Options,
+	started:   u64,
 }
 
 cmd_ft_hybrid :: proc(c: ^Conn, argv: [][]u8) {
-	ft_hybrid_command(c, argv, nil)
+	if compute_threads == 0 || !search_threaded(FT_Hybrid_Prepared, c, argv, ft_hybrid_prepare, ft_hybrid_facts, ft_hybrid_finish, ft_hybrid_close) {
+		ft_hybrid_command(c, argv, nil)
+	}
+}
+
+ft_hybrid_facts :: proc(p: ^FT_Hybrid_Prepared) -> Search_Job_Facts {
+	return {view = &p.view, scorer = p.exec.scorer_kind, parsed = p.parsed, filter = p.req.vector.filter, field = p.req.vector.field, timeout_ms = p.req.pipeline.search.timeout_ms}
 }
 
 ft_hybrid_command :: proc(c: ^Conn, argv: [][]u8, walker: ^Search_Walker, plan: ^Search_Walk_Plan = nil) {
@@ -40,8 +48,9 @@ ft_hybrid_close :: proc(p: ^FT_Hybrid_Prepared) {
 	search_query_view_close(&p.view)
 }
 
-ft_hybrid_prepare :: proc(c: ^Conn, argv: [][]u8, p: ^FT_Hybrid_Prepared, plan: ^Search_Walk_Plan = nil) -> bool {
+ft_hybrid_prepare :: proc(c: ^Conn, argv: [][]u8, p: ^FT_Hybrid_Prepared, plan: ^Search_Walk_Plan) -> bool {
 	p.started = mono_posix_ns()
+	allocator := p.allocator if p.allocator.procedure != nil else context.allocator
 	reader := search_scope()
 	p.index = search_query_index(c, string(argv[1]), reader)
 	if p.index == nil {
@@ -92,7 +101,7 @@ ft_hybrid_prepare :: proc(c: ^Conn, argv: [][]u8, p: ^FT_Hybrid_Prepared, plan: 
 	}
 	req.vector.field = field
 	problem: fq.Error
-	p.parsed, problem = fi.parse(data, req.query, opts)
+	p.parsed, problem = fi.parse(data, req.query, opts, allocator)
 	if problem.code != .None {
 		reply_error(c, fq.error_reply(problem, context.temp_allocator))
 		return false
@@ -102,7 +111,7 @@ ft_hybrid_prepare :: proc(c: ^Conn, argv: [][]u8, p: ^FT_Hybrid_Prepared, plan: 
 		return false
 	}
 	if req.has_filter {
-		req.vector.filter, problem = fi.parse(data, req.filter, opts)
+		req.vector.filter, problem = fi.parse(data, req.filter, opts, allocator)
 		if problem.code != .None {
 			reply_error(c, fq.error_reply(problem, context.temp_allocator))
 			return false
@@ -183,7 +192,7 @@ ft_hybrid_finish :: proc(c: ^Conn, p: ^FT_Hybrid_Prepared, walker: ^Search_Walke
 		index.uses += 1
 	}
 	search_profile_note(c, &p.parsed.query, min(req.fusion.window, len(text_docs)), len(text_docs), warn, false, result.loaded)
-	elapsed := f64(mono_posix_ns()-p.started) / 1e6 if !labels_on || access.top else 0
+	elapsed := f64(mono_posix_ns() - p.started + search_job_ns(walker)) / 1e6 if !labels_on || access.top else 0
 	profile := c.search_profile
 	if c.resp < RESP3 && profile != nil {
 		reply_array(c, 9)

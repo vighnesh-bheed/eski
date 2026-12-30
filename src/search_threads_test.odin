@@ -3,6 +3,7 @@ package main
 import "base:intrinsics"
 import "base:runtime"
 import "core:fmt"
+import "core:strconv"
 import "core:strings"
 import "core:sys/linux"
 import "core:testing"
@@ -23,6 +24,20 @@ job_words := [?]string{"alpha", "alpha beta", "beta gamma", "gamma alpha delta"}
 
 @(private = "file")
 job_query := [?]string{"FT.SEARCH", "job", "alpha", "WITHSCORES", "LIMIT", "0", "10", "TIMEOUT", "0"}
+
+@(private = "file")
+Job_Command :: enum {
+	Search,
+	Aggregate,
+	Hybrid,
+}
+
+@(private = "file")
+job_names := [Job_Command]string{
+	.Search    = "FT.SEARCH",
+	.Aggregate = "FT.AGGREGATE",
+	.Hybrid    = "FT.HYBRID",
+}
 
 @(private = "file")
 Job_Side :: enum {
@@ -74,8 +89,8 @@ Job_Kept :: struct {
 	memory:    i64,
 	role:      Vset_Role,
 	hook:      fi.Write_Hook,
-	stats:     ^Cmd_Hot,
 	histogram: bool,
+	stats:     [Job_Command]^Cmd_Hot,
 }
 
 @(private = "file")
@@ -83,15 +98,22 @@ Job_Test :: struct {
 	conns:  [Job_Side]^Conn,
 	peers:  [Job_Side]linux.Fd,
 	gate:   Search_Gate,
-	hot:    Cmd_Hot,
+	hot:    [Job_Command]Cmd_Hot,
 	counts: Job_Counts,
 	kept:   Job_Kept,
+}
+
+@(private = "file")
+Job_Form :: struct {
+	walks: string,
+	args:  []string,
 }
 
 @(private = "file")
 Job_Trace :: struct {
 	want:      string,
 	got:       string,
+	walks:     string,
 	direct:    Search_Walk_Work,
 	worker:    Search_Walk_Work,
 	published: Search_Walk_Work,
@@ -115,7 +137,7 @@ search_test_publish :: proc(c: ^Conn) -> string {
 	slot := lookup_entry(task.argv[0])
 	kept_stats, kept_histogram, kept_current := slot.stats, cfg.latency_tracking, stat_cur
 	hot: Cmd_Hot
-	hot.name = "ft.search"
+	hot.name = slot.cmd.name
 	hot.flags = {.Skip_Slowlog}
 	slot.stats = &hot
 	cfg.latency_tracking = false
@@ -131,6 +153,22 @@ search_test_publish :: proc(c: ^Conn) -> string {
 job_vector :: proc(i: int) -> string {
 	v := [4]f32{f32(i % 7) / 7, f32(i % 5) / 5, f32(i % 3) / 3, f32(i % 11) / 11}
 	return strings.clone(string(([^]u8)(&v)[:16]), context.temp_allocator)
+}
+
+@(private = "file")
+job_request :: proc(command: Job_Command, index := "job") -> []string {
+	args := make([dynamic]string, context.temp_allocator)
+	append(&args, job_names[command], index)
+	switch command {
+	case .Search:
+		append(&args, "alpha", "WITHSCORES", "LIMIT", "0", "10")
+	case .Aggregate:
+		append(&args, "alpha", "GROUPBY", "1", "@g", "REDUCE", "COUNT", "0", "AS", "c", "SORTBY", "2", "@g", "ASC")
+	case .Hybrid:
+		append(&args, "SEARCH", "alpha", "VSIM", "@flat", "$q", "COMBINE", "LINEAR", "6", "ALPHA", "0.7", "BETA", "0.3", "WINDOW", "100", "PARAMS", "2", "q", job_vector(3))
+	}
+	append(&args, "TIMEOUT", "0")
+	return args[:]
 }
 
 @(private = "file")
@@ -175,11 +213,15 @@ job_connect :: proc(j: ^Job_Test, side: Job_Side) -> bool {
 
 @(private = "file")
 job_create :: proc(t: ^testing.T, j: ^Job_Test) {
-	testing.expect_value(t, job_run(j, "FT.CREATE", "job", "PREFIX", "1", "job:", "SCHEMA", "t", "TEXT", "g", "TAG", "n", "NUMERIC", "SORTABLE", "flat", "VECTOR", "FLAT", "6", "TYPE", "FLOAT32", "DIM", "4", "DISTANCE_METRIC", "L2", "graph", "VECTOR", "HNSW", "6", "TYPE", "FLOAT32", "DIM", "4", "DISTANCE_METRIC", "L2"), "+OK\r\n")
+	testing.expect_value(t, job_run(j, "FT.CREATE", "job", "PREFIX", "1", "job:", "SCHEMA", "t", "TEXT", "g", "TAG", "SORTABLE", "p", "TAG", "SORTABLE", "n", "NUMERIC", "SORTABLE", "flat", "VECTOR", "FLAT", "6", "TYPE", "FLOAT32", "DIM", "4", "DISTANCE_METRIC", "L2", "graph", "VECTOR", "HNSW", "6", "TYPE", "FLOAT32", "DIM", "4", "DISTANCE_METRIC", "L2"), "+OK\r\n")
 }
 
 @(private = "file")
 job_counts :: proc(j: ^Job_Test) -> Job_Counts {
+	calls: i64
+	for &hot in j.hot {
+		calls += hot.calls
+	}
 	return {
 		submitted = compute_submitted,
 		completed = compute_completed,
@@ -190,7 +232,7 @@ job_counts :: proc(j: ^Job_Test) -> Job_Counts {
 		waited    = i64(search_job_events[.Waited]),
 		answered  = i64(search_job_events[.Answered]),
 		missed    = i64(search_job_events[.Missed]),
-		calls     = j.hot.calls,
+		calls     = calls,
 	}
 }
 
@@ -201,8 +243,7 @@ job_open :: proc(t: ^testing.T, j: ^Job_Test, documents := JOB_DOCUMENTS) -> boo
 	}
 	db_cur = &dbs[0]
 	db_flush_all()
-	slot := lookup_entry(transmute([]u8)string("FT.SEARCH"))
-	j.kept = {srv.conns, srv.nconns, srv.now_ms, compute_threads, compute_max_memory, vset_role, fi.write_hook, slot.stats, cfg.latency_tracking}
+	j.kept = {srv.conns, srv.nconns, srv.now_ms, compute_threads, compute_max_memory, vset_role, fi.write_hook, cfg.latency_tracking, {}}
 	srv.conns = make([dynamic]^Conn, 64)
 	srv.nconns = 0
 	srv.now_ms = 1_800_000_000_000
@@ -210,9 +251,13 @@ job_open :: proc(t: ^testing.T, j: ^Job_Test, documents := JOB_DOCUMENTS) -> boo
 	vset_role = .Coordinator
 	fi.write_hook = search_write_hook
 	cfg.latency_tracking = false
-	j.hot.name = "ft.search"
-	j.hot.flags = {.Skip_Slowlog}
-	slot.stats = &j.hot
+	for command in Job_Command {
+		slot := lookup_entry(transmute([]u8)job_names[command])
+		j.kept.stats[command] = slot.stats
+		j.hot[command].name = slot.cmd.name
+		j.hot[command].flags = {.Skip_Slowlog}
+		slot.stats = &j.hot[command]
+	}
 	for side in Job_Side {
 		if !testing.expect(t, job_connect(j, side), "no pipe for a connection") {
 			return false
@@ -222,7 +267,7 @@ job_open :: proc(t: ^testing.T, j: ^Job_Test, documents := JOB_DOCUMENTS) -> boo
 	testing.expect_value(t, job_run(j, "FT.CREATE", "hold", "PREFIX", "1", "hold:", "SCHEMA", "t", "TEXT"), "+OK\r\n")
 	for i in 0 ..< documents {
 		blob := job_vector(i)
-		job_run(j, "HSET", fmt.tprintf("job:%d", i), "t", job_words[i % len(job_words)], "g", fmt.tprintf("t%d", i % 4), "n", fmt.tprintf("%d", i % 50), "extra", "alpha" if i % 16 == 2 else "none", "flat", blob, "graph", blob)
+		job_run(j, "HSET", fmt.tprintf("job:%d", i), "t", job_words[i % len(job_words)], "g", fmt.tprintf("t%d", i % 4), "n", fmt.tprintf("%d", i % 50), "extra", "alpha" if i % 16 == 2 else "none", "p" if i % 3 == 0 else "other", "some", "flat", blob, "graph", blob)
 	}
 	for i in 0 ..< SEARCH_THREAD_MIN_DOCUMENTS {
 		job_run(j, "HSET", fmt.tprintf("hold:%d", i), "t", job_words[i % len(job_words)])
@@ -252,8 +297,10 @@ job_close :: proc(j: ^Job_Test) {
 		}
 	}
 	delete(srv.conns)
-	slot := lookup_entry(transmute([]u8)string("FT.SEARCH"))
-	slot.stats = j.kept.stats
+	for command in Job_Command {
+		slot := lookup_entry(transmute([]u8)job_names[command])
+		slot.stats = j.kept.stats[command]
+	}
 	stat_cur = nil
 	srv.conns, srv.nconns, srv.now_ms = j.kept.conns, j.kept.count, j.kept.now
 	compute_threads, compute_max_memory = j.kept.threads, j.kept.memory
@@ -339,6 +386,132 @@ job_answer :: proc(j: ^Job_Test, side := Job_Side.Asker) -> string {
 }
 
 @(private = "file")
+job_cursors :: proc(reply: string) -> (ids: []string, shown: string) {
+	lines := strings.split(reply, "\r\n", context.temp_allocator)
+	found := make([dynamic]string, context.temp_allocator)
+	for line, i in lines {
+		if !strings.has_prefix(line, ":") {
+			continue
+		}
+		if i != len(lines) - 2 && (i == 0 || (lines[i - 1] != "+SEARCH" && lines[i - 1] != "+VSIM")) {
+			continue
+		}
+		append(&found, line[1:])
+		if line != ":0" {
+			lines[i] = ":id"
+		}
+	}
+	return found[:], strings.join(lines, "\r\n", context.temp_allocator)
+}
+
+@(private = "file")
+job_shown :: proc(args: []string, reply: string) -> string {
+	for arg in args {
+		if arg == "WITHCURSOR" {
+			_, shown := job_cursors(reply)
+			return shown
+		}
+	}
+	if at := strings.index(reply, "+execution_time\r\n"); at >= 0 {
+		return reply[:at]
+	}
+	return reply
+}
+
+@(private = "file")
+job_elapsed :: proc(reply: string) -> (ms: f64, ok: bool) {
+	mark :: "+execution_time\r\n"
+	at := strings.index(reply, mark)
+	if at < 0 {
+		return 0, false
+	}
+	lines := strings.split(reply[at + len(mark):], "\r\n", context.temp_allocator)
+	return strconv.parse_f64(lines[0][1:] if strings.has_prefix(lines[0], ",") else lines[1])
+}
+
+@(private = "file")
+job_drain :: proc(t: ^testing.T, j: ^Job_Test, name, want, got: string) -> (pages: int, text: string) {
+	theirs, expected := job_cursors(want)
+	ours, shown := job_cursors(got)
+	if !testing.expectf(t, len(ours) > 0 && len(ours) == len(theirs) && shown == expected, "%s\ninline: %q\npublished: %q", name, want, got) {
+		return
+	}
+	all := make([dynamic]string, context.temp_allocator)
+	append(&all, got)
+	for id, i in ours {
+		left, right := theirs[i], id
+		for left != "0" {
+			one, page := job_cursors(job_run(j, "FT.CURSOR", "READ", "job", left))
+			other, paged := job_cursors(job_run(j, "FT.CURSOR", "READ", "job", right))
+			if !testing.expectf(t, len(one) == 1 && len(other) == 1 && page == paged, "%s, page %d\ninline: %q\npublished: %q", name, pages, page, paged) {
+				return
+			}
+			left, right = one[0], other[0]
+			append(&all, paged)
+			pages += 1
+		}
+	}
+	return pages, strings.concatenate(all[:], context.temp_allocator)
+}
+
+@(private = "file")
+job_read_on :: proc(t: ^testing.T, j: ^Job_Test, form: []string, changed: bool) {
+	name := fmt.tprintf("%v, changed before publication: %v", form[:3], changed)
+	open := ft_cursor_count
+	task := job_start(t, j, .Finished, form)
+	if task == nil {
+		return
+	}
+	expected := Job_Counts{submitted = 1, completed = 1, answered = i64(len(task.memos)), calls = 1}
+	want, got: string
+	if !changed {
+		want, got = job_inline(j, form), job_answer(j)
+	}
+	testing.expect_value(t, job_run(j, "HSET", "job:3", "t", "alpha later"), ":0\r\n")
+	testing.expect_value(t, job_run(j, "DEL", "job:1"), ":1\r\n")
+	if changed {
+		want, got = job_inline(j, form), job_answer(j)
+		expected.answered, expected.missed, expected.redone = 0, expected.answered, 1
+	}
+	job_expect(t, j, name, expected)
+	if job_start(t, j, .Finished, job_query[:]) != nil {
+		job_answer(j)
+	}
+	job_expect(t, j, name, {submitted = 1, completed = 1, answered = 1, calls = 1})
+	pages, text := job_drain(t, j, name, want, got)
+	testing.expectf(t, pages > 1 && strings.contains(text, "later") == changed, "%s: %d further pages read %q", name, pages, text)
+	testing.expectf(t, ft_cursor_count == open, "%s: %d cursors were left open", name, ft_cursor_count - open)
+}
+
+@(private = "file")
+job_letters :: proc(task: ^Search_Task) -> string {
+	letters := [Search_Walk_Kind]u8{.Query = 'Q', .Probe = 'P', .Direct = 'D', .Vector = 'V', .Highlight = 'H'}
+	out := make([]u8, len(task.memos), context.temp_allocator)
+	for &memo, i in task.memos {
+		walk := &task.plan.walks[i]
+		letter := letters[walk.kind]
+		out[i] = letter if memo.ready else (lower(letter) if walk.optional else '-')
+	}
+	return string(out)
+}
+
+@(private = "file")
+job_slot :: proc(data: ^fi.Index) -> ^u32 {
+	field, _ := fi.field_index(data, "g")
+	column := fi.sorted_column(data, field)
+	if column == nil || len(column.pages) == 0 {
+		return nil
+	}
+	values := ([^]u32)(column.pages[0].data)
+	for off in 0 ..< column.pages[0].held {
+		if values[off] >= fi.SORTED_FIRST {
+			return &values[off]
+		}
+	}
+	return nil
+}
+
+@(private = "file")
 job_waited :: proc(j: ^Job_Test) -> i64 {
 	return clamp(job_counts(j).waited - j.counts.waited, 0, 1)
 }
@@ -405,38 +578,39 @@ job_change :: proc(t: ^testing.T, j: ^Job_Test, change: Job_Change) {
 }
 
 @(private = "file")
-job_follow_one :: proc(t: ^testing.T, j: ^Job_Test, stage: Job_Stage, change: Job_Change) {
-	name := fmt.tprintf("%v while %v", change, stage)
-	query := job_query
-	if change == .Alias {
-		query[1] = "al"
-	}
+job_follow_one :: proc(t: ^testing.T, j: ^Job_Test, command: Job_Command, stage: Job_Stage, change: Job_Change) {
+	name := fmt.tprintf("%v, %v while %v", command, change, stage)
+	query := job_request(command, "al" if change == .Alias else "job")
 	testing.expect_value(t, job_run(j, "FT.ALIASADD", "al", "job"), "+OK\r\n")
 	testing.expect_value(t, job_run(j, "PEXPIRE", "job:5", "5000"), ":1\r\n")
-	before := job_inline(j, query[:])
-	task := job_start(t, j, stage, query[:])
+	before := job_shown(query, job_inline(j, query))
+	task := job_start(t, j, stage, query)
 	if task == nil {
 		return
 	}
+	walks := i64(len(task.memos))
 	job_change(t, j, change)
 	touched := change != .Expiry && change != .Configuration && change != .Alias
 	testing.expectf(t, task.reading == !touched, "%s: the job reads its partition: %v", name, task.reading)
 	testing.expectf(t, !touched || !cp.reading(&task.job), "%s: the change did not wait for the worker", name)
+	for &memo in task.memos {
+		testing.expectf(t, !memo.ready || !touched || stage == .Finished, "%s: an interrupted walk kept a result", name)
+	}
 	if stage == .Queued && touched {
 		testing.expectf(t, task.checks == 0 && !task.expired, "%s: a withdrawn query ran", name)
 		compute_tick()
 		testing.expectf(t, j.conns[.Asker].compute == nil && job_held(j, job_task(j, .Holder)), "%s: the withdrawn query waited for the other one", name)
 	}
-	want := job_inline(j, query[:])
+	want := job_shown(query, job_inline(j, query))
 	if change != .Recreation && change != .Configuration {
 		testing.expectf(t, want != before, "%s: the change does not show in the reply", name)
 	}
 	job_release(j)
-	got := job_answer(j)
+	got := job_shown(query, job_answer(j))
 	testing.expectf(t, got == want, "%s\ninline: %q\npublished: %q", name, want, got)
 	expected := Job_Counts{submitted = 1, completed = 1, calls = 1}
-	if change != .Drop {
-		expected.missed, expected.redone = 1, 1
+	if change != .Drop && (change != .Alias || command != .Hybrid) {
+		expected.missed, expected.redone = walks, 1
 	}
 	if touched && stage == .Queued {
 		expected.withdrawn = 1
@@ -448,7 +622,8 @@ job_follow_one :: proc(t: ^testing.T, j: ^Job_Test, stage: Job_Stage, change: Jo
 		job_answer(j, .Holder)
 		expected.submitted, expected.completed, expected.calls = 2, 2, 2
 		if change == .Configuration {
-			expected.missed, expected.redone = 2, 2
+			expected.missed += 1
+			expected.redone += 1
 		} else {
 			expected.answered = 1
 		}
@@ -460,13 +635,15 @@ job_follow_one :: proc(t: ^testing.T, j: ^Job_Test, stage: Job_Stage, change: Jo
 job_follow :: proc(t: ^testing.T, stages: bit_set[Job_Stage], changes: bit_set[Job_Change]) {
 	context.allocator = runtime.heap_allocator()
 	defer free_all(context.temp_allocator)
-	for stage in stages {
-		for change in changes {
-			j: Job_Test
-			if job_open(t, &j) {
-				job_follow_one(t, &j, stage, change)
+	for command in Job_Command {
+		for stage in stages {
+			for change in changes {
+				j: Job_Test
+				if job_open(t, &j) {
+					job_follow_one(t, &j, command, stage, change)
+				}
+				job_close(&j)
 			}
-			job_close(&j)
 		}
 	}
 }
@@ -479,44 +656,73 @@ job_data :: proc() -> ^fi.Index {
 }
 
 @(private = "file")
-job_forms :: proc() -> [][]string {
+job_forms :: proc() -> []Job_Form {
 	q := job_vector(3)
-	forms := [][]string{
-		{"FT.SEARCH", "job", "alpha", "WITHSCORES"},
-		{"FT.SEARCH", "job", "@g:{t1}", "SORTBY", "n", "DESC", "LIMIT", "2", "5"},
-		{"FT.SEARCH", "job", "@n:[10 30]", "SORTBY", "n", "ASC", "WITHSORTKEYS", "NOCONTENT", "LIMIT", "0", "20"},
-		{"FT.SEARCH", "job", "*", "LIMIT", "0", "0"},
-		{"FT.SEARCH", "job", "al* | %betta%", "NOCONTENT", "LIMIT", "0", "40"},
-		{"FT.SEARCH", "job", "alpha -delta", "WITHSCORES", "EXPLAINSCORE", "LIMIT", "0", "4"},
-		{"FT.SEARCH", "job", "beta", "INKEYS", "3", "job:1", "job:2", "job:5"},
-		{"FT.SEARCH", "job", "gamma", "HIGHLIGHT", "FIELDS", "1", "t", "DIALECT", "4", "LIMIT", "0", "3"},
-		{"FT.SEARCH", "job", "*=>[KNN 3 @flat $q AS d]", "PARAMS", "2", "q", q, "SORTBY", "d", "DIALECT", "2"},
-		{"FT.SEARCH", "job", "(@g:{t2})=>[KNN 4 @graph $q AS d]", "PARAMS", "2", "q", q, "SORTBY", "d", "DIALECT", "2"},
-		{"FT.SEARCH", "job", "@flat:[VECTOR_RANGE 0.5 $q]=>{$YIELD_DISTANCE_AS: r}", "PARAMS", "2", "q", q, "SORTBY", "r", "DIALECT", "2"},
-		{"FT.SEARCH", "job", "@graph:[VECTOR_RANGE 0.5 $q]", "PARAMS", "2", "q", q, "NOCONTENT", "DIALECT", "2"},
+	forms := []Job_Form{
+		{"Q", {"FT.SEARCH", "job", "alpha", "WITHSCORES"}},
+		{"Q", {"FT.SEARCH", "job", "@g:{t1}", "SORTBY", "n", "DESC", "LIMIT", "2", "5"}},
+		{"Q", {"FT.SEARCH", "job", "@n:[10 30]", "SORTBY", "n", "ASC", "WITHSORTKEYS", "NOCONTENT", "LIMIT", "0", "20"}},
+		{"Q", {"FT.SEARCH", "job", "*", "LIMIT", "0", "0"}},
+		{"Q", {"FT.SEARCH", "job", "al* | %betta%", "NOCONTENT", "LIMIT", "0", "40"}},
+		{"Q", {"FT.SEARCH", "job", "alpha -delta", "WITHSCORES", "EXPLAINSCORE", "LIMIT", "0", "4"}},
+		{"Q", {"FT.SEARCH", "job", "beta", "INKEYS", "3", "job:1", "job:2", "job:5"}},
+		{"Q", {"FT.SEARCH", "job", "gamma", "HIGHLIGHT", "FIELDS", "1", "t", "DIALECT", "4", "LIMIT", "0", "3"}},
+		{"Q", {"FT.SEARCH", "job", "*=>[KNN 3 @flat $q AS d]", "PARAMS", "2", "q", q, "SORTBY", "d", "DIALECT", "2"}},
+		{"Q", {"FT.SEARCH", "job", "(@g:{t2})=>[KNN 4 @graph $q AS d]", "PARAMS", "2", "q", q, "SORTBY", "d", "DIALECT", "2"}},
+		{"Q", {"FT.SEARCH", "job", "@flat:[VECTOR_RANGE 0.5 $q]=>{$YIELD_DISTANCE_AS: r}", "PARAMS", "2", "q", q, "SORTBY", "r", "DIALECT", "2"}},
+		{"Q", {"FT.SEARCH", "job", "@graph:[VECTOR_RANGE 0.5 $q]", "PARAMS", "2", "q", q, "NOCONTENT", "DIALECT", "2"}},
+		{"Pd", {"FT.AGGREGATE", "job", "*", "GROUPBY", "1", "@g", "REDUCE", "COUNT", "0", "AS", "c", "SORTBY", "2", "@g", "ASC"}},
+		{"D", {"FT.AGGREGATE", "job", "@n:[10 30]", "GROUPBY", "1", "@g", "REDUCE", "COUNT", "0", "AS", "c"}},
+		{"D", {"FT.AGGREGATE", "job", "alpha", "GROUPBY", "1", "@g", "REDUCE", "SUM", "1", "@n", "AS", "s"}},
+		{"D", {"FT.AGGREGATE", "job", "*", "LOAD", "1", "@n", "FILTER", "@n > 12", "GROUPBY", "1", "@g", "REDUCE", "COUNT", "0", "AS", "c"}},
+		{"Q", {"FT.AGGREGATE", "job", "*", "GROUPBY", "1", "@p", "REDUCE", "COUNT", "0", "AS", "c"}},
+		{"Q", {"FT.AGGREGATE", "job", "alpha", "LOAD", "2", "@t", "@n", "SORTBY", "2", "@n", "DESC", "LIMIT", "0", "8"}},
+		{"Q", {"FT.AGGREGATE", "job", "beta", "APPLY", "@n * 2", "AS", "twice", "LIMIT", "0", "7"}},
+		{"Q", {"FT.AGGREGATE", "job", "*=>[KNN 5 @flat $q AS d]", "PARAMS", "2", "q", q, "LOAD", "1", "@g", "DIALECT", "2"}},
+		{"Q", {"FT.AGGREGATE", "job", "(@g:{t2})=>[KNN 4 @graph $q AS d]", "PARAMS", "2", "q", q, "SORTBY", "2", "@d", "ASC", "DIALECT", "2"}},
+		{"Q", {"FT.AGGREGATE", "job", "alpha -delta", "ADDSCORES", "SORTBY", "2", "@__score", "DESC", "LIMIT", "0", "5"}},
+		{"Q", {"FT.AGGREGATE", "job", "alpha | beta", "APPLY", "matched_terms()", "AS", "words", "LIMIT", "0", "6"}},
+		{"Q", {"FT.AGGREGATE", "job", "@flat:[VECTOR_RANGE 0.5 $q]=>{$YIELD_DISTANCE_AS: r}", "PARAMS", "2", "q", q, "SORTBY", "2", "@r", "ASC", "DIALECT", "2"}},
+		{"Q", {"FT.AGGREGATE", "job", "alpha", "LOAD", "1", "@n", "WITHCURSOR", "COUNT", "5"}},
+		{"QV", {"FT.HYBRID", "job", "SEARCH", "alpha", "VSIM", "@flat", "$q", "PARAMS", "2", "q", q}},
+		{"QV", {"FT.HYBRID", "job", "SEARCH", "beta", "VSIM", "@graph", "$q", "KNN", "2", "K", "4", "COMBINE", "LINEAR", "4", "ALPHA", "0.7", "BETA", "0.3", "PARAMS", "2", "q", q}},
+		{"QV", {"FT.HYBRID", "job", "SEARCH", "gamma", "VSIM", "@flat", "$q", "RANGE", "2", "RADIUS", "0.5", "FILTER", "@g:{t2}", "PARAMS", "2", "q", q}},
+		{"QV", {"FT.HYBRID", "job", "SEARCH", "@n:[10 30]", "VSIM", "@graph", "$q", "RANGE", "2", "RADIUS", "0.5", "COMBINE", "RRF", "4", "WINDOW", "8", "CONSTANT", "40", "LOAD", "2", "@n", "@g", "PARAMS", "2", "q", q}},
+		{"QV", {"FT.HYBRID", "job", "SEARCH", "al*", "VSIM", "@graph", "$q", "KNN", "2", "K", "6", "FILTER", "@g:{t1 | t3}", "PARAMS", "2", "q", q}},
+		{"QV", {"FT.HYBRID", "job", "SEARCH", "alpha", "VSIM", "@flat", "$q", "FILTER", "-beta", "EXPLAINSCORE", "PARAMS", "2", "q", q}},
+		{"QV", {"FT.HYBRID", "job", "SEARCH", "alpha", "VSIM", "@flat", "$q", "WITHCURSOR", "COUNT", "3", "PARAMS", "2", "q", q}},
 	}
-	out := make([][]string, len(forms), context.temp_allocator)
+	out := make([]Job_Form, len(forms), context.temp_allocator)
 	for form, i in forms {
 		args := make([dynamic]string, context.temp_allocator)
-		append(&args, ..form)
+		append(&args, ..form.args)
 		append(&args, "TIMEOUT", "100000")
-		out[i] = args[:]
+		out[i] = {form.walks, args[:]}
 	}
 	return out
 }
 
 @(private = "file")
+job_answers :: proc(walks: string) -> (n: i64) {
+	for letter in walks {
+		n += i64(letter < 'a')
+	}
+	return
+}
+
+@(private = "file")
 job_trace :: proc(t: ^testing.T, j: ^Job_Test, form: []string) -> (trace: Job_Trace) {
 	search_walk_work_take()
-	trace.want = job_inline(j, form)
+	trace.want = job_shown(form, job_inline(j, form))
 	trace.direct = search_walk_work_take()
 	task := job_start(t, j, .Finished, form)
 	admitted := search_walk_work_take()
 	testing.expectf(t, admitted.walk == fi.Walk_Work{}, "%v walked an index at admission: %v", form, admitted.walk)
 	if task != nil {
+		trace.walks = job_letters(task)
 		trace.worker = search_job_work[task.slot]
 	}
-	trace.got = job_answer(j)
+	trace.got = job_shown(form, job_answer(j))
 	trace.published = search_walk_work_take()
 	return
 }
@@ -570,7 +776,7 @@ a_get_completes_while_a_worker_is_held_mid_query :: proc(t: ^testing.T) {
 	compute_tick()
 	testing.expect(t, job_held(&j, task) && job_task(&j) == task, "the worker left the query before it was released")
 	testing.expect(t, j.conns[.Asker].wlen == 0 && len(job_heard(j.peers[.Asker])) == 0, "a query was answered before its walk ended")
-	testing.expect_value(t, j.hot.calls, 0)
+	testing.expect_value(t, j.hot[.Search].calls, 0)
 	job_release(&j)
 	testing.expect_value(t, job_answer(&j), want)
 	job_expect(t, &j, "held", {submitted = 1, completed = 1, answered = 1, calls = 1})
@@ -618,10 +824,11 @@ an_unchanged_query_is_published_without_walking_again :: proc(t: ^testing.T) {
 	for resp in ([]u8{2, 3}) {
 		j.conns[.Asker].resp = resp
 		for form in job_forms() {
-			trace := job_trace(t, &j, form)
-			testing.expectf(t, len(trace.got) > 0 && trace.got[0] != '-' && trace.got == trace.want, "RESP%d %v\ninline: %q\npublished: %q", resp, form, trace.want, trace.got)
-			testing.expectf(t, form[3] == "HIGHLIGHT" || trace.published.walk == trace.worker.walk, "RESP%d %v walked again at publication: %v against %v", resp, form, trace.published.walk, trace.worker.walk)
-			job_expect(t, &j, fmt.tprintf("RESP%d %v", resp, form), {submitted = 1, completed = 1, answered = 1, calls = 1})
+			trace := job_trace(t, &j, form.args)
+			testing.expectf(t, len(trace.got) > 0 && trace.got[0] != '-' && trace.got == trace.want, "RESP%d %v\ninline: %q\npublished: %q", resp, form.args, trace.want, trace.got)
+			testing.expectf(t, trace.walks == form.walks, "RESP%d %v left the walks %q, expected %q", resp, form.args, trace.walks, form.walks)
+			testing.expectf(t, form.args[3] == "HIGHLIGHT" || trace.published.walk == trace.worker.walk, "RESP%d %v walked again at publication: %v against %v", resp, form.args, trace.published.walk, trace.worker.walk)
+			job_expect(t, &j, fmt.tprintf("RESP%d %v", resp, form.args), {submitted = 1, completed = 1, answered = job_answers(form.walks), calls = 1})
 		}
 	}
 }
@@ -636,10 +843,10 @@ worker_and_inline_walks_do_the_same_work :: proc(t: ^testing.T) {
 		return
 	}
 	for form in job_forms() {
-		trace := job_trace(t, &j, form)
-		testing.expectf(t, trace.published.walk == trace.direct.walk, "%v: the worker did %v, the inline walk %v", form, trace.published.walk, trace.direct.walk)
+		trace := job_trace(t, &j, form.args)
+		testing.expectf(t, trace.published.walk == trace.direct.walk, "%v: the worker did %v, the inline walk %v", form.args, trace.published.walk, trace.direct.walk)
 		threaded, direct := trace.published.search[.Deadline_Checks], trace.direct.search[.Deadline_Checks]
-		testing.expectf(t, threaded == direct && trace.worker.search[.Deadline_Checks] > 0, "%v: %d deadline checks with a worker, %d inline", form, threaded, direct)
+		testing.expectf(t, threaded == direct && trace.worker.search[.Deadline_Checks] > 0, "%v: %d deadline checks with a worker, %d inline", form.args, threaded, direct)
 	}
 }
 
@@ -653,7 +860,8 @@ every_worker_allocation_comes_from_the_reserved_arena :: proc(t: ^testing.T) {
 		return
 	}
 	used, capacity := job_probe(t)
-	for form in job_forms() {
+	for item in job_forms() {
+		form := item.args
 		charged := search_memory.bytes
 		task := job_start(t, &j, .Finished, form)
 		if task == nil {
@@ -664,8 +872,10 @@ every_worker_allocation_comes_from_the_reserved_arena :: proc(t: ^testing.T) {
 		testing.expectf(t, !task.arena.spent && task.arena.held <= task.arena.limit, "%v held %d bytes of %d", form, task.arena.held, task.arena.limit)
 		testing.expectf(t, job_owns(task, raw_data(task.memos)) && job_owns(task, raw_data(task.plan.walks)) && job_owns(task, raw_data(task.view.indexes)), "%v: the plan is not the job's own memory", form)
 		for memo, i in task.memos {
-			testing.expectf(t, memo.ready && job_owns(task, task.plan.walks[i].parsed), "%v: walk %d has no answer", form, i)
+			walk := &task.plan.walks[i]
+			testing.expectf(t, (memo.ready || walk.optional) && job_owns(task, walk.parsed), "%v: walk %d has no answer", form, i)
 			testing.expectf(t, job_owns(task, raw_data(memo.result.hits)) && job_owns(task, raw_data(memo.result.yields)), "%v: a result is not the job's own memory", form)
+			testing.expectf(t, (len(memo.vectors) > 0) == (walk.kind == .Vector) && job_owns(task, raw_data(memo.vectors)), "%v: %d vector hits of walk %d are not the job's own memory", form, len(memo.vectors), i)
 		}
 		job_answer(&j)
 	}
@@ -682,18 +892,52 @@ an_exhausted_arena_falls_back_to_the_inline_walk :: proc(t: ^testing.T) {
 	if !job_open(t, &j) {
 		return
 	}
-	want := job_inline(&j, job_query[:])
-	task := job_start(t, &j, .Queued, job_query[:])
+	for command in Job_Command {
+		query := job_request(command)
+		want := job_shown(query, job_inline(&j, query))
+		task := job_start(t, &j, .Queued, query)
+		if task == nil {
+			return
+		}
+		walks := i64(len(task.memos))
+		task.arena.limit = 1
+		job_release(&j)
+		cp.wait_done(&compute_pool, &task.job)
+		testing.expect(t, task.arena.spent && !task.memos[0].ready && !task.memos[walks - 1].ready, "a walk over its reservation kept its result")
+		testing.expect_value(t, job_shown(query, job_answer(&j)), want)
+		job_answer(&j, .Holder)
+		job_expect(t, &j, fmt.tprintf("%v, exhausted", command), {submitted = 2, completed = 2, answered = 1, missed = walks, redone = 1, calls = 2})
+	}
+}
+
+@(test)
+a_reservation_of_a_search_is_reported_and_never_presses_on_the_limit :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	defer free_all(context.temp_allocator)
+	kept := maxmemory_bytes
+	defer maxmemory_bytes = kept
+	j: Job_Test
+	defer job_close(&j)
+	if !job_open(t, &j) {
+		return
+	}
+	apart := mem_not_counted()
+	task := job_start(t, &j, .Running, job_query[:])
 	if task == nil {
 		return
 	}
-	task.arena.limit = 1
+	testing.expect(t, task.reserved > 0 && compute_reserved == task.reserved && compute_estimated == task.reserved)
+	testing.expect_value(t, mem_not_counted(), apart + task.reserved)
+	mem_registry_changed()
+	limit := mem_used_current() - task.reserved / 2
+	maxmemory_bytes = u64(limit)
+	testing.expect(t, mem_used_current() > limit && !memory_state_over_current())
+	testing.expect(t, memory_state_over_current(task.reserved))
+	maxmemory_bytes = 0
 	job_release(&j)
-	cp.wait_done(&compute_pool, &task.job)
-	testing.expect(t, task.arena.spent && !task.memos[0].ready, "a walk over its reservation kept its result")
-	testing.expect_value(t, job_answer(&j), want)
-	job_answer(&j, .Holder)
-	job_expect(t, &j, "exhausted", {submitted = 2, completed = 2, answered = 1, missed = 1, redone = 1, calls = 2})
+	testing.expect(t, len(job_answer(&j)) > 0)
+	testing.expect(t, compute_reserved == 0 && compute_estimated == 0)
+	testing.expect_value(t, mem_not_counted(), apart)
 }
 
 @(test)
@@ -733,32 +977,37 @@ a_query_the_pool_cannot_take_is_answered_at_the_tick :: proc(t: ^testing.T) {
 	if !job_open(t, &j) {
 		return
 	}
-	want := job_inline(&j, job_query[:])
 	kept_loading := pst.loading
 	defer pst.loading = kept_loading
 	for reason in ([]string{"a full pool", "a small budget", "a loading server", "a stopped pool"}) {
-		switch reason {
-		case "a full pool":
-			compute_pending = cp.CAPACITY
-		case "a small budget":
-			compute_max_memory = 4096
-		case "a loading server":
-			pst.loading = true
-		case "a stopped pool":
+		if reason == "a stopped pool" {
 			cp.stop(&compute_pool)
 		}
-		search_walk_work_take()
-		job_send(&j, .Asker, job_query[:])
-		admitted := search_walk_work_take()
-		compute_pending = 0
-		compute_max_memory = j.kept.memory
-		pst.loading = kept_loading
-		task := job_task(&j)
-		testing.expectf(t, task != nil && task.coordinated && compute_coordinated == 1 && compute_reserved == 0 && search_reading == 0, "%s did not leave the query to the coordinator", reason)
-		testing.expectf(t, admitted.walk == fi.Walk_Work{} && j.conns[.Asker].wlen == 0, "%s: the query was walked or answered at admission", reason)
-		got := job_answer(&j)
-		testing.expectf(t, got == want, "%s\ninline: %q\npublished: %q", reason, want, got)
-		job_expect(t, &j, reason, {submitted = 1, completed = 1, fallbacks = 1, calls = 1})
+		for command in Job_Command {
+			name := fmt.tprintf("%v, %s", command, reason)
+			query := job_request(command)
+			want := job_shown(query, job_inline(&j, query))
+			switch reason {
+			case "a full pool":
+				compute_pending = cp.CAPACITY
+			case "a small budget":
+				compute_max_memory = 4096
+			case "a loading server":
+				pst.loading = true
+			}
+			search_walk_work_take()
+			job_send(&j, .Asker, query)
+			admitted := search_walk_work_take()
+			compute_pending = 0
+			compute_max_memory = j.kept.memory
+			pst.loading = kept_loading
+			task := job_task(&j)
+			testing.expectf(t, task != nil && task.coordinated && compute_coordinated == 1 && compute_reserved == 0 && search_reading == 0, "%s did not leave the query to the coordinator", name)
+			testing.expectf(t, admitted.walk == fi.Walk_Work{} && j.conns[.Asker].wlen == 0, "%s: the query was walked or answered at admission", name)
+			got := job_shown(query, job_answer(&j))
+			testing.expectf(t, got == want, "%s\ninline: %q\npublished: %q", name, want, got)
+			job_expect(t, &j, name, {submitted = 1, completed = 1, fallbacks = 1, calls = 1})
+		}
 	}
 }
 
@@ -772,26 +1021,39 @@ a_request_that_cannot_be_a_job_is_answered_at_once :: proc(t: ^testing.T) {
 		return
 	}
 	testing.expect_value(t, job_run(&j, "PEXPIRE", "job:5", "5000"), ":1\r\n")
+	q := job_vector(3)
 	forms := [][]string{
 		{"FT.SEARCH", "missing", "alpha"},
 		{"FT.SEARCH", "job", "(alpha"},
 		{"FT.SEARCH", "job", "alpha", "LIMIT", "0"},
 		{"FT.SEARCH", "job", "alpha", "SORTBY", "n", "ASC", "SORTBY", "n"},
 		{"FT.SEARCH", "job", "alpha", "SCORER", "HAMMING", "WITHSCORES"},
-		{"FT.SEARCH", "job", "alpha", "WITHSCORES", "LIMIT", "0", "100"},
+		{"FT.AGGREGATE", "missing", "alpha"},
+		{"FT.AGGREGATE", "job", "(alpha"},
+		{"FT.AGGREGATE", "job", "alpha", "GROUPBY"},
+		{"FT.AGGREGATE", "job", "alpha", "SCORER", "HAMMING", "ADDSCORES", "LIMIT", "0", "3"},
+		{"FT.HYBRID", "missing", "SEARCH", "alpha", "VSIM", "@flat", "$q", "PARAMS", "2", "q", q},
+		{"FT.HYBRID", "job", "SEARCH", "(alpha", "VSIM", "@flat", "$q", "PARAMS", "2", "q", q},
+		{"FT.HYBRID", "job", "SEARCH", "alpha", "VSIM", "@t", "$q", "PARAMS", "2", "q", q},
+		{"FT.HYBRID", "job", "SEARCH", "alpha", "VSIM", "@flat", "$q", "FILTER", "(alpha", "PARAMS", "2", "q", q},
+		{"FT.HYBRID", "job", "SEARCH", "alpha", "SCORER", "HAMMING", "VSIM", "@flat", "$q", "PARAMS", "2", "q", q},
+		job_request(.Search),
+		job_request(.Aggregate),
+		job_request(.Hybrid),
 	}
+	lapsed := len(forms) - len(Job_Command)
 	for form, i in forms {
-		if i == len(forms) - 1 {
+		if i == lapsed {
 			srv.now_ms += 6000
 		}
-		want := job_inline(&j, form)
+		want := job_shown(form, job_inline(&j, form))
 		job_send(&j, .Asker, form)
 		testing.expectf(t, job_task(&j) == nil, "%v became a job", form)
-		got := job_answer(&j)
+		testing.expectf(t, i < lapsed || search_route_last == .Lapsed, "%v was noted as %v", form, search_route_last)
+		got := job_shown(form, job_answer(&j))
 		testing.expectf(t, got == want, "%v\ninline: %q\nanswered: %q", form, want, got)
 		job_expect(t, &j, fmt.tprintf("%v", form), {calls = 1})
 	}
-	testing.expect_value(t, search_route_last, Search_Route.Lapsed)
 }
 
 @(test)
@@ -803,15 +1065,18 @@ compute_threads_zero_does_no_job_work :: proc(t: ^testing.T) {
 	if !job_open(t, &j) {
 		return
 	}
-	want := job_inline(&j, job_query[:])
 	compute_threads = 0
 	fi.write_hook = nil
 	search_threads_install()
 	testing.expect(t, (fi.write_hook == nil) != ODIN_DEBUG, "the write hook belongs to threads and debug builds")
-	job_send(&j, .Asker, job_query[:])
-	testing.expect(t, job_task(&j) == nil && search_route_last == .Disabled)
-	testing.expect_value(t, job_answer(&j), want)
-	job_expect(t, &j, "no threads", {calls = 1})
+	for command in Job_Command {
+		query := job_request(command)
+		want := job_shown(query, job_inline(&j, query))
+		job_send(&j, .Asker, query)
+		testing.expect(t, job_task(&j) == nil && search_route_last == .Disabled)
+		testing.expect_value(t, job_shown(query, job_answer(&j)), want)
+		job_expect(t, &j, "no threads", {calls = 1})
+	}
 	compute_threads = 1
 	search_threads_install()
 	testing.expect(t, fi.write_hook != nil)
@@ -860,33 +1125,41 @@ the_walk_budget_starts_on_the_worker_and_its_timeout_is_final :: proc(t: ^testin
 	if !job_open(t, &j) {
 		return
 	}
-	query := []string{"FT.SEARCH", "job", "alpha", "TIMEOUT", "30000"}
-	want := job_inline(&j, query)
-	task := job_start(t, &j, .Queued, query)
-	if task == nil {
-		return
+	stopped := [Job_Command]string{.Search = "Q", .Aggregate = "D", .Hybrid = "Q-"}
+	for command in Job_Command {
+		query := job_request(command)
+		query[len(query) - 1] = "30000"
+		want := job_shown(query, job_inline(&j, query))
+		task := job_start(t, &j, .Queued, query)
+		if task == nil {
+			return
+		}
+		walks := i64(len(task.memos))
+		testing.expect_value(t, task.deadline, 0)
+		released := mono_posix_ns()
+		job_release(&j)
+		cp.wait_done(&compute_pool, &task.job)
+		testing.expect(t, task.deadline >= released + 30_000_000_000, "waiting for a worker used the time of the walk")
+		testing.expect_value(t, job_shown(query, job_answer(&j)), want)
+		job_answer(&j, .Holder)
+		job_expect(t, &j, fmt.tprintf("%v, budget", command), {submitted = 2, completed = 2, answered = walks + 1, calls = 2})
+		query[len(query) - 1] = "1"
+		job_gate(&j, 1)
+		job_send(&j, .Asker, query)
+		task = job_task(&j)
+		testing.expect(t, job_held(&j, task), "the worker did not stop in the query")
+		if task == nil {
+			return
+		}
+		for mono_posix_ns() <= task.deadline {
+			thread.yield()
+		}
+		job_release(&j)
+		cp.wait_done(&compute_pool, &task.job)
+		testing.expect_value(t, job_letters(task), stopped[command])
+		testing.expect_value(t, job_answer(&j), "-Timeout limit was reached\r\n")
+		job_expect(t, &j, fmt.tprintf("%v, timeout", command), {submitted = 1, completed = 1, answered = 1, calls = 1})
 	}
-	testing.expect_value(t, task.deadline, 0)
-	released := mono_posix_ns()
-	job_release(&j)
-	cp.wait_done(&compute_pool, &task.job)
-	testing.expect(t, task.deadline >= released + 30_000_000_000, "waiting for a worker used the time of the walk")
-	testing.expect_value(t, job_answer(&j), want)
-	job_answer(&j, .Holder)
-	job_expect(t, &j, "budget", {submitted = 2, completed = 2, answered = 2, calls = 2})
-	job_gate(&j, 1)
-	job_send(&j, .Asker, {"FT.SEARCH", "job", "alpha", "TIMEOUT", "1"})
-	task = job_task(&j)
-	testing.expect(t, job_held(&j, task), "the worker did not stop in the query")
-	if task == nil {
-		return
-	}
-	for mono_posix_ns() <= task.deadline {
-		thread.yield()
-	}
-	job_release(&j)
-	testing.expect_value(t, job_answer(&j), "-Timeout limit was reached\r\n")
-	job_expect(t, &j, "timeout", {submitted = 1, completed = 1, answered = 1, calls = 1})
 }
 
 @(test)
@@ -898,19 +1171,136 @@ a_published_query_is_counted_once_with_its_worker_time :: proc(t: ^testing.T) {
 	if !job_open(t, &j) {
 		return
 	}
-	task := job_start(t, &j, .Finished, job_query[:])
-	if task == nil {
+	index := search_find("job", ow.SHARED_BOTTOM)
+	for command in Job_Command {
+		index.uses = 0
+		index.dialects = {}
+		task := job_start(t, &j, .Finished, job_request(command))
+		if task == nil {
+			return
+		}
+		walks := i64(len(task.memos))
+		hot := &j.hot[command]
+		testing.expect(t, hot.calls == 0 && task.own > 0, "admission counted the command or lost its time")
+		testing.expect(t, index.uses == 0 && index.dialects == {}, "admission counted a use of the index")
+		settled := compute_settle_ticks
+		task.job.elapsed_ns = 3_000_000_000
+		worker := compute_worker_ticks(task)
+		job_answer(&j)
+		testing.expect_value(t, hot.calls, 1)
+		testing.expect(t, index.uses == 1 && index.dialects != {}, "publication did not count one use of the index")
+		testing.expectf(t, hot.usec >= 3_000_000, "the command was billed %d microseconds", hot.usec)
+		testing.expect(t, compute_settle_ticks - settled < worker, "the worker's time was left in the settlement account")
+		job_expect(t, &j, fmt.tprintf("%v, billed", command), {submitted = 1, completed = 1, answered = walks, calls = 1})
+	}
+}
+
+@(test)
+a_hybrid_reply_reports_the_worker_time_and_not_the_wait :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	defer free_all(context.temp_allocator)
+	j: Job_Test
+	defer job_close(&j)
+	if !job_open(t, &j) {
 		return
 	}
-	testing.expect(t, j.hot.calls == 0 && task.own > 0, "admission counted the command or lost its time")
-	settled := compute_settle_ticks
-	task.job.elapsed_ns = 3_000_000_000
-	worker := compute_worker_ticks(task)
-	job_answer(&j)
-	testing.expect_value(t, j.hot.calls, 1)
-	testing.expectf(t, j.hot.usec >= 3_000_000, "the command was billed %d microseconds", j.hot.usec)
-	testing.expect(t, compute_settle_ticks - settled < worker, "the worker's time was left in the settlement account")
-	job_expect(t, &j, "billed", {submitted = 1, completed = 1, answered = 1, calls = 1})
+	query := job_request(.Hybrid)
+	for resp in ([]u8{2, 3}) {
+		j.conns[.Asker].resp = resp
+		task := job_start(t, &j, .Queued, query)
+		if task == nil {
+			return
+		}
+		for _ in 0 ..< 8 {
+			job_inline(&j, query)
+		}
+		job_release(&j)
+		cp.wait_done(&compute_pool, &task.job)
+		task.job.elapsed_ns = 3_000_000_000
+		spent := u64(u128(task.own + compute_worker_ticks(task)) * 1000 / u128(mono_ticks_per_us))
+		started := mono_posix_ns()
+		reply := job_answer(&j)
+		passed := mono_posix_ns() - started
+		elapsed, shown := job_elapsed(reply)
+		testing.expectf(t, shown && spent >= 2_999_000_000 && elapsed >= f64(spent) / 1e6 && elapsed <= f64(spent + passed) / 1e6, "RESP%d: %v milliseconds for %d ns of work and at most %d ns of publication", resp, elapsed, spent, passed)
+		job_answer(&j, .Holder)
+		job_expect(t, &j, "timed", {submitted = 2, completed = 2, answered = 3, calls = 2})
+	}
+}
+
+@(test)
+a_declined_direct_plan_is_walked_inline_without_a_miss :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	defer free_all(context.temp_allocator)
+	j: Job_Test
+	defer job_close(&j)
+	if !job_open(t, &j) {
+		return
+	}
+	for text in ([]string{"alpha", "*"}) {
+		query := job_request(.Aggregate)
+		query[2], query[len(query) - 1] = text, "100000"
+		task := job_start(t, &j, .Finished, query)
+		slot := job_slot(job_data())
+		if task == nil || !testing.expect(t, slot != nil, "no document holds a group") {
+			return
+		}
+		testing.expect_value(t, job_letters(task), "Pd" if text == "*" else "D")
+		held := slot^
+		slot^ = fi.SORTED_ABSENT if text == "*" else fi.SORTED_UNKNOWN
+		search_walk_work_take()
+		want := job_inline(&j, query)
+		direct := search_walk_work_take()
+		got := job_answer(&j)
+		published := search_walk_work_take()
+		slot^ = held
+		testing.expectf(t, got == want, "%s\ninline: %q\npublished: %q", text, want, got)
+		testing.expectf(t, published.walk == direct.walk && published.search[.Deadline_Checks] == direct.search[.Deadline_Checks], "%s: %v with a worker, %v inline", text, published, direct)
+		job_expect(t, &j, text, {submitted = 1, completed = 1, answered = 1, calls = 1})
+	}
+}
+
+@(test)
+one_missed_walk_leaves_the_other_one_answered :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	defer free_all(context.temp_allocator)
+	j: Job_Test
+	defer job_close(&j)
+	if !job_open(t, &j) {
+		return
+	}
+	query := job_request(.Hybrid)
+	want := job_shown(query, job_inline(&j, query))
+	for at in 0 ..< 2 {
+		task := job_start(t, &j, .Finished, query)
+		if task == nil || !testing.expect_value(t, job_letters(task), "QV") {
+			return
+		}
+		task.memos[at].ready = false
+		testing.expect_value(t, job_shown(query, job_answer(&j)), want)
+		job_expect(t, &j, fmt.tprintf("without walk %d", at), {submitted = 1, completed = 1, answered = 1, missed = 1, redone = 1, calls = 1})
+	}
+}
+
+@(test)
+a_published_cursor_outlives_its_job_and_later_changes :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	defer free_all(context.temp_allocator)
+	q := job_vector(3)
+	forms := [][]string{
+		{"FT.AGGREGATE", "job", "alpha | beta", "LOAD", "2", "@t", "@n", "APPLY", "matched_terms()", "AS", "words", "WITHCURSOR", "COUNT", "7", "TIMEOUT", "0"},
+		{"FT.AGGREGATE", "job", "*=>[KNN 20 @flat $q AS d]", "PARAMS", "2", "q", q, "LOAD", "2", "@t", "@d", "SORTBY", "2", "@d", "ASC", "WITHCURSOR", "COUNT", "3", "DIALECT", "2", "TIMEOUT", "0"},
+		{"FT.HYBRID", "job", "SEARCH", "alpha | beta", "YIELD_SCORE_AS", "words", "VSIM", "@graph", "$q", "KNN", "2", "K", "20", "YIELD_SCORE_AS", "near", "LOAD", "2", "@t", "@n", "WITHCURSOR", "COUNT", "7", "PARAMS", "2", "q", q, "TIMEOUT", "0"},
+	}
+	for changed in ([]bool{false, true}) {
+		for form in forms {
+			j: Job_Test
+			if job_open(t, &j) {
+				job_read_on(t, &j, form, changed)
+			}
+			job_close(&j)
+		}
+	}
 }
 
 @(test)
@@ -1035,4 +1425,23 @@ an_audited_walk_must_agree_in_every_part :: proc(t: ^testing.T) {
 	testing.expect(t, !search_memo_same(&a, &b))
 	b.result.explanations[id] = explanation
 	testing.expect(t, search_memo_same(&a, &b))
+	field, _ := fi.field_index(data, "flat")
+	vector := fi.Hybrid_Vector{field = field, blob = transmute([]u8)job_vector(3), k = 5}
+	c, d: Search_Memo
+	c.vectors = make([dynamic]fi.Vector_Hit, context.temp_allocator)
+	d.vectors = make([dynamic]fi.Vector_Hit, context.temp_allocator)
+	c.problem, c.query_error = fi.vector_branch(data, &vector, &options, &c.vectors)
+	d.problem, d.query_error = fi.vector_branch(data, &vector, &options, &d.vectors)
+	if !testing.expect(t, c.problem == .None && len(c.vectors) == 5 && search_memo_same(&c, &d), "one vector walk done twice did not agree with itself") {
+		return
+	}
+	d.vectors[4].distance += 0.5
+	testing.expect(t, !search_memo_same(&c, &d))
+	d.vectors[4] = c.vectors[4]
+	d.vectors[4].doc += 1
+	testing.expect(t, !search_memo_same(&c, &d))
+	d.vectors[4] = c.vectors[4]
+	testing.expect(t, search_memo_same(&c, &d))
+	resize(&d.vectors, 4)
+	testing.expect(t, !search_memo_same(&c, &d))
 }

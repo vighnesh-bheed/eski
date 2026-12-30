@@ -17,7 +17,7 @@ THREADS = 2
 SEED = 0
 COUNTED = ('compute_jobs_submitted', 'compute_jobs_completed', 'compute_jobs_cancelled', 'compute_jobs_redone',
            'compute_sync_fallbacks', 'compute_jobs_pending', 'compute_memory_reserved')
-NO_JOB = ('timeout-bad', 'hidden-index', 'missing-index')
+NO_JOB = ('timeout-bad', 'hidden-index', 'missing-index', 'aggregate-timeout-bad', 'hybrid-wrong-field')
 RESP3_ONLY = ('json-expand',)
 
 
@@ -61,9 +61,9 @@ class Placement(Base):
         for reader, unused in readers:
             self.assertEqual(found.get(reader, set()), set(ss.COMMANDS), '%s mode: reader %s got no successful reply to one of the search commands' % (mode, reader))
 
-    def test_searches_run_on_workers_and_other_forms_inline_with_labels_off(self):
-        searches = sum(args[0] == 'FT.SEARCH' and not refused(name, resp) for resp in ss.RESPS for name, unused, args in ss.battery())
-        self.check('plain', searches if THREADS else 0)
+    def test_every_valid_search_form_is_one_job_with_labels_off(self):
+        requests = sum(not refused(name, resp) for resp in ss.RESPS for name, unused, unused_args in ss.battery())
+        self.check('plain', requests if THREADS else 0)
 
     def test_every_search_form_runs_inline_with_a_label_scheme(self):
         self.check('labels')
@@ -75,21 +75,27 @@ class Placement(Base):
 class Order(Base):
     def test_commands_behind_a_search_wait_for_it_and_monitor_shows_each_once(self):
         s, c, unused = self.loaded('plain')
-        query = ('FT.SEARCH', 'cap', '@title:memory', 'LIMIT', 0, 0)
-        total = c.call(*query)[0]
+        searches = [('FT.SEARCH', 'cap', '@title:memory', 'LIMIT', 0, 0),
+                    ('FT.AGGREGATE', 'cap', '@title:memory', 'GROUPBY', 0, 'REDUCE', 'COUNT', 0, 'AS', 'n'),
+                    ('FT.HYBRID', 'cap', 'SEARCH', '@title:memory', 'VSIM', '@flat', '$q', 'COMBINE', 'LINEAR', 6,
+                     'ALPHA', 0.7, 'BETA', 0.3, 'WINDOW', 300, 'PARAMS', 2, 'q', ss.PROBE)]
+
+        def counts(replies):
+            return [replies[0][0], int(replies[1][1][1]), replies[2][1]]
+        totals = counts(c.pipeline(searches))
         before = vs.compute(c)
         monitor = s.client()
         self.assertEqual(monitor.call('MONITOR'), 'OK')
-        commands = [query]
+        commands = list(searches)
         for n in range(8):
-            commands += [('HSET', 'cap:new%d' % n, 'title', 'memory'), query]
+            commands += [('HSET', 'cap:new%d' % n, 'title', 'memory'), *searches]
         replies = c.pipeline(commands)
-        self.assertEqual(replies[1::2], [1] * 8)
-        self.assertEqual(replies[::2], [[total + n] for n in range(9)])
+        self.assertEqual(replies[3::4], [1] * 8)
+        self.assertEqual([counts(replies[at:at + 3]) for at in range(0, len(replies), 4)], [[total + n for total in totals] for n in range(9)])
         shown = [argv for unused_peer, argv in vs.monitor_collect(monitor, c)]
-        self.assertEqual(shown, [[str(value).encode() for value in command] for command in commands])
+        self.assertEqual(shown, [[value if isinstance(value, bytes) else str(value).encode() for value in command] for command in commands])
         after = vs.compute(c)
-        jobs = 9 if THREADS else 0
+        jobs = 27 if THREADS else 0
         self.assertEqual([after[name] - before[name] for name in COUNTED], [jobs, jobs, 0, 0, 0, 0, 0])
 
 

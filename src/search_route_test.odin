@@ -90,7 +90,7 @@ route_close :: proc(r: ^Route_Test) {
 }
 
 @(test)
-search_route_sends_searches_to_a_job_and_keeps_aggregates_and_hybrids_inline :: proc(t: ^testing.T) {
+search_route_sends_every_search_command_to_a_job :: proc(t: ^testing.T) {
 	context.allocator = runtime.heap_allocator()
 	defer free_all(context.temp_allocator)
 	r: Route_Test
@@ -117,11 +117,10 @@ search_route_sends_searches_to_a_job_and_keeps_aggregates_and_hybrids_inline :: 
 	for form in forms {
 		noted, eligible := route_notes(), search_route_work[.Eligible]
 		submitted := compute_submitted
-		jobs := 1 if form[0] == "FT.SEARCH" else 0
 		reply := route_run(&r.c, form)
 		testing.expectf(t, len(reply) > 0 && reply[0] != '-', "%v answered %q", form[:3], reply)
-		testing.expectf(t, route_notes() == noted + 1 + jobs && search_route_work[.Eligible] == eligible + 1 + jobs, "%v was noted as %v", form[:3], search_route_last)
-		testing.expectf(t, r.c.compute == nil && compute_submitted == submitted + i64(jobs), "%v became %d jobs", form[:3], compute_submitted - submitted)
+		testing.expectf(t, route_notes() == noted + 2 && search_route_work[.Eligible] == eligible + 2, "%v was noted as %v", form[:3], search_route_last)
+		testing.expectf(t, r.c.compute == nil && compute_submitted == submitted + 1, "%v became %d jobs", form[:3], compute_submitted - submitted)
 	}
 	compute_threads = 0
 	route_run(&r.c, forms[0])
@@ -190,9 +189,17 @@ search_route_keeps_transactions_scripts_tracking_and_socketless_requests_inline 
 	route_run(&r.c, query)
 	testing.expect_value(t, search_route_last, Search_Route.Tracking)
 	r.c.ps -= {.Tracking}
-	profile := route_run(&r.c, []string{"FT.PROFILE", "rt", "SEARCH", "QUERY", "alpha", "LIMIT", "0", "3"})
-	testing.expectf(t, len(profile) > 0 && profile[0] != '-', "FT.PROFILE answered %q", profile)
-	testing.expect_value(t, search_route_last, Search_Route.Socketless)
+	profiles := [][]string{
+		{"FT.PROFILE", "rt", "SEARCH", "QUERY", "alpha", "LIMIT", "0", "3"},
+		{"FT.PROFILE", "rt", "AGGREGATE", "QUERY", "alpha", "LIMIT", "0", "3"},
+		{"FT.PROFILE", "rt", "HYBRID", "QUERY", "SEARCH", "alpha", "VSIM", "@flat", "$q", "PARAMS", "2", "q", route_vector(1)},
+	}
+	for form in profiles {
+		search_route_last = .Eligible
+		profile := route_run(&r.c, form)
+		testing.expectf(t, len(profile) > 0 && profile[0] != '-', "%v answered %q", form[:3], profile)
+		testing.expect_value(t, search_route_last, Search_Route.Socketless)
+	}
 	route_run(&r.c, query)
 	testing.expect_value(t, search_route_last, Search_Route.Eligible)
 }
