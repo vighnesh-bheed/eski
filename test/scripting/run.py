@@ -8,6 +8,7 @@ import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 
@@ -51,6 +52,8 @@ return {outer,during,deepest,differ,direct}
 REENTRY_ARM = ("local failed=false collectgarbage('collect') for i=1,16 do local p=newproxy(true) "
                "getmetatable(p).__gc=function() local l=redis.call('LRANGE',KEYS[1],0,-1) "
                "if not failed then failed=true %s end end end ")
+FINALIZER_LEAVE = ("collectgarbage('collect') collectgarbage('stop') for i=1,64 do local p=newproxy(true) "
+                   "getmetatable(p).__gc=function() %s end end ")
 
 
 def unpack_message(data):
@@ -877,21 +880,68 @@ class Integration(Fixture):
         client.call('FUNCTION', 'LOAD', "#!lua name=reentry_busy\nredis.register_function('reentry_busy',function(KEYS) "+REENTRY_ARM % "redis.call('PING')"+" while true do end end)")
         for command, kill in ((('EVAL', REENTRY_ARM % "redis.call('PING')" + 'while true do end'), 'SCRIPT'), (('FCALL', 'reentry_busy'), 'FUNCTION')):
             with self.subTest(kill=kill):
-                client.send(*command, 2, 'reentry:list', 'reentry:hash')
-                control = server.client(timeout=5)
-
-                def busy():
-                    control.send('PING')
-                    reply = control.reply()
-                    return isinstance(reply, ServerError) and str(reply).startswith('BUSY ')
-                wait_for(busy, timeout=5, label='script BUSY threshold')
-                self.assertEqual(control.call(kill, 'KILL'), 'OK')
-                result = client.reply()
-                self.assertIsInstance(result, ServerError)
-                self.assertIn('kill', str(result).casefold())
+                self.kill_running(server, client, (*command, 2, 'reentry:list', 'reentry:hash'), kill)
                 self.assertEqual(client.call('EVALSHA', settle, 1, 'reentry:list'), 5000)
         self.assertEqual(client.call('FUNCTION', 'FLUSH', 'SYNC'), 'OK')
         self.assertEqual(client.call('LLEN', 'reentry:list'), 5000)
+        self.healthy(client)
+
+    def kill_running(self, server, client, command, kind):
+        client.send(*command)
+        control = server.client(timeout=5)
+
+        def busy():
+            control.send('PING')
+            reply = control.reply()
+            return isinstance(reply, ServerError) and str(reply).startswith('BUSY ')
+        wait_for(busy, timeout=5, label='script BUSY threshold')
+        self.assertEqual(control.call(kind, 'KILL'), 'OK')
+        result = client.reply()
+        self.assertIsInstance(result, ServerError)
+        self.assertIn('kill', str(result).casefold())
+
+    def finalizer_server(self):
+        server = self.new_server(('--lua-enable-deprecated-api', 'yes'))
+        client = server.client(timeout=20)
+        client.call('CONFIG', 'SET', 'busy-reply-threshold', 1)
+        return server, client
+
+    def test_looping_finalizers_answer_script_kill_and_function_kill(self):
+        server, client = self.finalizer_server()
+        loop = FINALIZER_LEAVE % "redis.call('GET','finalizer:key') while true do end" + "collectgarbage('collect') return 1"
+        client.call('FUNCTION', 'LOAD', "#!lua name=finalizer_loop\nredis.register_function('finalizer_loop',function() "+loop+' end)')
+        for command, kind in ((('EVAL', loop, 0), 'SCRIPT'), (('FCALL', 'finalizer_loop', 0), 'FUNCTION')):
+            with self.subTest(kind=kind):
+                self.kill_running(server, client, command, kind)
+                self.assertEqual(client.call('EVAL', "collectgarbage('collect') return 5", 0), 5)
+                self.healthy(client)
+
+    def test_finalizers_of_a_killed_script_never_run_afterwards(self):
+        server, client = self.finalizer_server()
+        self.kill_running(server, client, ('EVAL', FINALIZER_LEAVE % "redis.call('INCR','finalizer:count')" + 'while true do end', 0), 'SCRIPT')
+        for number in range(64):
+            source = 'return %d' % number
+            self.assertEqual(client.call('SCRIPT', 'LOAD', source), hashlib.sha1(source.encode()).hexdigest().encode())
+        self.assertIsNone(client.call('EVAL', "collectgarbage('collect') return redis.call('GET','finalizer:count')", 0))
+        self.healthy(client)
+
+    def test_leftover_finalizers_cannot_stall_loads_and_flushes(self):
+        server, client = self.finalizer_server()
+        leave = FINALIZER_LEAVE % 'while true do end' + 'return 1'
+        client.call('CONFIG', 'SET', 'busy-reply-threshold', 5000)
+        for loads in (200, 0):
+            self.assertEqual(client.call('EVAL', leave, 0), 1)
+            for number in range(loads):
+                client.call('SCRIPT', 'LOAD', 'return %d' % number)
+            self.assertEqual(client.call('SCRIPT', 'FLUSH', 'SYNC'), 'OK')
+        client.call('FUNCTION', 'LOAD', "#!lua name=finalizer_leave\nredis.register_function('finalizer_leave',function() "+leave+' end)')
+        self.assertEqual(client.call('FCALL', 'finalizer_leave', 0), 1)
+        for number in range(200):
+            client.call('FUNCTION', 'LOAD', 'REPLACE', "#!lua name=finalizer_other\nredis.register_function('finalizer_other',function() return %d end)" % number)
+        self.assertEqual(client.call('FCALL', 'finalizer_leave', 0), 1)
+        self.assertEqual(client.call('FUNCTION', 'DELETE', 'finalizer_leave'), 'OK')
+        self.assertEqual(client.call('FCALL', 'finalizer_other', 0), 199)
+        self.assertEqual(client.call('FUNCTION', 'FLUSH', 'SYNC'), 'OK')
         self.healthy(client)
 
     def test_large_argument_vectors_and_invalid_inner_values_are_atomic(self):
@@ -1494,6 +1544,20 @@ class Busy(Fixture):
         self.server.stop()
 
 
+class Collector(unittest.TestCase):
+    def test_collector_programs_pass_against_the_built_runtime(self):
+        archive = ROOT/'.build/lua/release/libeslua-runtime.a'
+        self.assertTrue(archive.is_file(), 'the release Lua runtime is missing; run ./build.sh first')
+        include = '-I'+str(ROOT/'third_party/lua/vendor/valkey-8.1.0-lua/src')
+        with tempfile.TemporaryDirectory(prefix='eski-collector-') as folder:
+            for name in ('finalizer_scope', 'gc_schedule'):
+                with self.subTest(program=name):
+                    program = Path(folder)/name
+                    subprocess.run([os.environ.get('ESKI_LUA_CC', 'clang'), '-std=c11', '-D_POSIX_C_SOURCE=200809L', '-D_DEFAULT_SOURCE', '-O2', include,
+                                    str(ROOT/'test/scripting'/(name+'.c')), str(archive), '-lm', '-o', str(program)], check=True, timeout=120)
+                    subprocess.run([str(program)], check=True, stdout=subprocess.DEVNULL, timeout=60)
+
+
 def threads():
     return ('--keyspace-threads', str(KEYSPACE_THREADS)) if KEYSPACE_THREADS else ()
 
@@ -1516,7 +1580,7 @@ def main(argv=None):
         parser.error('positive timeout and an existing --server binary are required')
     if REFERENCE_PORT is not None and not 1 <= REFERENCE_PORT <= 65535:
         parser.error('--reference-port must be in 1..65535')
-    classes = (Compatibility, Parity) if REFERENCE_PORT is not None else (Compatibility, Parity, Integration, Busy)
+    classes = (Compatibility, Parity) if REFERENCE_PORT is not None else (Compatibility, Parity, Integration, Busy, Collector)
     selected = [(cls, name) for cls in classes for name in unittest.defaultTestLoader.getTestCaseNames(cls)
                 if fnmatch.fnmatchcase(cls.__name__+'.'+name, args.case)]
     if not selected:

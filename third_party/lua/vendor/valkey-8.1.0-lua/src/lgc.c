@@ -473,7 +473,7 @@ static void GCTM (lua_State *L) {
   if (tm != NULL && finalizer_allowed(g, udata, tm)) {
     lu_byte oldah = L->allowhook;
     lu_mem oldt = g->GCthreshold;
-    L->allowhook = 0;  /* stop debug hooks during GC tag method */
+    if (!udata->uv.proxy_scope) L->allowhook = 0;  /* stop debug hooks during GC tag method */
     g->GCthreshold = 2*luaC_bytes(g);  /* avoid GC steps */
     setobj2s(L, L->top, tm);
     setuvalue(L, L->top+1, udata);

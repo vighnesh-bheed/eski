@@ -2,7 +2,6 @@ package main
 
 import "core:sys/linux"
 import lb "label"
-import lr "lua_runtime"
 
 LABEL_SCHEME_MEMCACHED :: "a label scheme needs the memcached endpoint off, because its requests carry no label"
 OWNERS_RESERVED_LEVEL :: "owner mode needs a label scheme without a level named OWNER or SHARED"
@@ -382,7 +381,6 @@ label_scheme_apply :: proc() -> string {
 	if guarded {
 		keyspace_labels_enable()
 		if !was {
-			lr.enable_access()
 			access_watch_adopt()
 		}
 	}

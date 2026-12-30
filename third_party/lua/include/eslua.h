@@ -122,7 +122,6 @@ void eslua_eval_forget(eslua_arg digest);
 void eslua_free_result(eslua_result *result);
 const char *eslua_version(void);
 void eslua_reset(void);
-void eslua_enable_access(void);
 void eslua_functions_reset(void);
 eslua_stats eslua_functions_stats(void);
 eslua_stats eslua_functions_active_stats(void);

@@ -283,7 +283,7 @@ static void es_dloop(lua_State *L,const char *reason) {
         size_t argc=0;void *owned=NULL;int protocol=0;eslua_arg *args=es_drequest(L,input,&argc,&owned,&protocol);
         if(!args){
             es_release(ctx,owned);
-            if(protocol){state->inspecting=0;state->protocol_error=1;ctx->sticky=ESLUA_KILLED;ctx->failure=NULL;lua_pushliteral(L,"protocol error");lua_error(L);}
+            if(protocol){state->inspecting=0;state->protocol_error=1;es_abort(ctx,ESLUA_KILLED,NULL);lua_pushliteral(L,"protocol error");lua_error(L);}
             goto disconnected;
         }
         const char *names[]={"help","step","next","continue","abort","print","eval","trace","list","whole","maxlen","break","redis"};
@@ -295,7 +295,7 @@ static void es_dloop(lua_State *L,const char *reason) {
         switch(command){
         case 's':case 'n':state->stepping=1;resume=1;break;
         case 'c':state->stepping=0;resume=1;break;
-        case 'a':es_release(ctx,args);es_release(ctx,owned);state->inspecting=0;ctx->sticky=ESLUA_KILLED;ctx->failure=NULL;lua_pushliteral(L,"script aborted for user request");lua_error(L);break;
+        case 'a':es_release(ctx,args);es_release(ctx,owned);state->inspecting=0;es_abort(ctx,ESLUA_KILLED,NULL);lua_pushliteral(L,"script aborted for user request");lua_error(L);break;
         case 'h':es_dhelp(L);break;
         case 'p':es_dprint(L,argc,args);break;
         case 'e':es_deval(L,argc,args);break;

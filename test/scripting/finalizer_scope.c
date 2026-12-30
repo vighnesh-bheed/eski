@@ -6,11 +6,18 @@
 #include "lstate.h"
 
 static unsigned deliveries;
+static unsigned ticks;
 
 static int record(lua_State *L) {
     (void)L;
     deliveries++;
     return 0;
+}
+
+static void tick(lua_State *L, lua_Debug *debug) {
+    (void)L;
+    (void)debug;
+    ticks++;
 }
 
 static lua_State *new_vm(void) {
@@ -58,6 +65,27 @@ static void check(uint64_t owner, uint64_t installer, uint64_t collector,
     assert(deliveries == want);
 }
 
+static void check_hook(uint64_t scope) {
+    lua_State *L = new_vm();
+    if (scope != 0) {
+        proxy(L, scope);
+    } else {
+        lua_newuserdata(L, 1);
+        lua_newtable(L);
+        lua_pushvalue(L, -1);
+        lua_setmetatable(L, -3);
+    }
+    assert(luaL_loadstring(L, "for i = 1, 1000 do end") == 0);
+    lua_setfield(L, -2, "__gc");
+    lua_settop(L, 0);
+    lua_sethook(L, tick, LUA_MASKCOUNT, 10);
+    ticks = 0;
+    lua_gc(L, LUA_GCCOLLECT, 0);
+    assert((ticks > 0) == (scope != 0));
+    assert(L->allowhook == 1);
+    lua_close(L);
+}
+
 int main(void) {
     const uint64_t a = UINT64_C(0x200000004);
     const uint64_t b = UINT64_C(0x200000005);
@@ -75,5 +103,8 @@ int main(void) {
             check(1, 1, 1, 0, raw, close_vm, 1);
         }
     }
+    check_hook(0);
+    check_hook(1);
+    check_hook(a);
     return 0;
 }

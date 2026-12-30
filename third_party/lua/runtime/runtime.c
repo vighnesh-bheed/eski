@@ -41,14 +41,19 @@ es_context *es_context_of(lua_State *L) {
     return ud;
 }
 
+void es_abort(es_context *ctx, int status, const char *failure) {
+    ctx->sticky = status;
+    ctx->failure = failure;
+    if (ctx->L) G(ctx->L)->finalizer_scope = UINT64_MAX;
+}
+
 void *es_allocate(es_context *ctx, void *old, size_t size) {
     es_block *block = old ? (es_block *)old - 1 : NULL;
     size_t before = block ? block->h.size + sizeof(*block) : 0;
     if (size == 0) { es_release(ctx, old); return NULL; }
     if (size > SIZE_MAX - sizeof(*block) || ctx->stats.current_bytes < before || ctx->stats.current_bytes - before > ctx->options.memory_limit ||
         size + sizeof(*block) > ctx->options.memory_limit - (ctx->stats.current_bytes - before)) {
-        ctx->sticky = ESLUA_MEMORY;
-        ctx->failure = "script memory limit exceeded";
+        es_abort(ctx, ESLUA_MEMORY, "script memory limit exceeded");
         return NULL;
     }
     es_block *prev = block ? block->h.prev : NULL;
@@ -58,8 +63,7 @@ void *es_allocate(es_context *ctx, void *old, size_t size) {
     uint64_t transient = block ? block->h.transient : 0;
     es_block *grown = realloc(block, sizeof(*grown) + size);
     if (!grown) {
-        ctx->sticky = ESLUA_MEMORY;
-        ctx->failure = "script allocation failed";
+        es_abort(ctx, ESLUA_MEMORY, "script allocation failed");
         return NULL;
     }
     grown->h.prev = prev;
@@ -133,7 +137,7 @@ static void *es_lua_allocate(void *ud, void *ptr, size_t old_size, size_t new_si
 
 int es_fail(lua_State *L, int status, const char *message) {
     es_context *ctx = es_context_of(L);
-    if (!ctx->sticky) { ctx->sticky = status; ctx->failure = message; }
+    if (!ctx->sticky) es_abort(ctx, status, message);
     return luaL_error(L, "%s", ctx->failure ? ctx->failure : message);
 }
 
@@ -767,6 +771,14 @@ static void es_load_cached(lua_State *L, es_context *ctx) {
     lua_replace(L, -3); lua_pop(L, 1);
 }
 
+static void es_enter(lua_State *L) {
+    es_context *ctx = es_context_of(L);
+    lua_sethook(L, es_hook, LUA_MASKCOUNT | (ctx->debug ? LUA_MASKLINE : 0), (int)ctx->options.hook_count);
+    if (ctx->loading) return;
+    uint64_t scope = ctx->options.finalizer_scope;
+    G(L)->finalizer_scope = !ctx->options.isolate ? 1 : scope < UINT64_MAX - 2 ? scope + 2 : UINT64_MAX;
+}
+
 static int es_run(lua_State *L) {
     es_context *ctx = es_context_of(L);
     if (!ctx->compile_only && !ctx->library) es_debug_begin(L);
@@ -777,7 +789,7 @@ static int es_run(lua_State *L) {
         for (size_t i = 0; i < ctx->numkeys; i++) { lua_pushlstring(L, (const char *)ctx->keys[i].data, ctx->keys[i].len); lua_rawseti(L, -2, (int)i + 1); }
         lua_createtable(L, (int)ctx->argc, 0);
         for (size_t i = 0; i < ctx->argc; i++) { lua_pushlstring(L, (const char *)ctx->args[i].data, ctx->args[i].len); lua_rawseti(L, -2, (int)i + 1); }
-        lua_sethook(L, es_hook, LUA_MASKCOUNT | (ctx->debug ? LUA_MASKLINE : 0), (int)ctx->options.hook_count);
+        es_enter(L);
         lua_call(L, 2, 1);
         es_check_abort(L); es_serialize(L, -1, ctx->client_resp, &ctx->output); return 0;
     }
@@ -803,7 +815,7 @@ static int es_run(lua_State *L) {
     } else es_load(L, ctx);
     es_check_abort(L);
     if (ctx->compile_only) { es_append(L, &ctx->output, "+OK\r\n", 5); return 0; }
-    lua_sethook(L, es_hook, LUA_MASKCOUNT | (ctx->debug ? LUA_MASKLINE : 0), (int)ctx->options.hook_count);
+    es_enter(L);
     lua_call(L, 0, ctx->loading ? 0 : 1);
     es_check_abort(L);
     if (ctx->loading) {
@@ -851,6 +863,7 @@ static int es_protected(lua_State *L) {
     int status = lua_pcall(L, 0, 0, 1);
     es_debug_finish(L);
     lua_gc(L, status || es_context_of(L)->sticky ? LUA_GCCOLLECT : LUA_GCSTEP, 1);
+    es_context_of(L)->collected = 1;
     if (status) return lua_error(L);
     return 0;
 }
@@ -959,6 +972,17 @@ eslua_result eslua_compile(eslua_arg source, const eslua_options *options) {
     return es_invoke(source, 0, NULL, 0, NULL, 2, options, NULL, 1);
 }
 
+static int es_collect(lua_State *L) { lua_gc(L, LUA_GCCOLLECT, 0); return 0; }
+
+static void es_discard(es_context *ctx) {
+    int top = lua_gettop(ctx->L);
+    int32_t sticky = ctx->sticky;
+    const char *failure = ctx->failure;
+    lua_cpcall(ctx->L, es_collect, NULL);
+    lua_settop(ctx->L, top);
+    ctx->sticky = sticky; ctx->failure = failure;
+}
+
 static eslua_result es_library_invoke(eslua_library *library) {
     es_context *ctx = es_library_context(library);
     eslua_result result = {0};
@@ -968,18 +992,15 @@ static eslua_result es_library_invoke(eslua_library *library) {
     ctx->script_resp = 2;
     ctx->compile_failed = 0;
     ctx->load_plain = 0;
+    ctx->collected = 0;
     ctx->debug = NULL;
     es_module_bind(ctx->L);
     lua_settop(ctx->L, 0);
-    uint64_t idle_scope = ctx->options.isolate ? UINT64_MAX : 1;
-    uint64_t active_scope = idle_scope;
-    if (ctx->options.isolate && !ctx->compile_only && !ctx->loading &&
-        ctx->options.finalizer_scope < UINT64_MAX - 2)
-        active_scope = ctx->options.finalizer_scope + 2;
-    G(ctx->L)->finalizer_scope = active_scope;
+    G(ctx->L)->finalizer_scope = UINT64_MAX;
     int status = lua_cpcall(ctx->L, es_protected, ctx);
-    G(ctx->L)->finalizer_scope = idle_scope;
+    G(ctx->L)->finalizer_scope = UINT64_MAX;
     lua_sethook(ctx->L, NULL, 0, 0);
+    if (ctx->sticky && !ctx->collected) es_discard(ctx);
     if (status || ctx->sticky) {
         result.status = ctx->sticky ? ctx->sticky : (status == LUA_ERRMEM ? ESLUA_MEMORY : ESLUA_ERROR);
         const char *error = ctx->failure;
@@ -1125,14 +1146,6 @@ void eslua_library_free(eslua_library *library) {
 eslua_stats eslua_library_stats(eslua_library *library) { return library ? es_library_context(library)->stats : (eslua_stats){0}; }
 
 static _Thread_local eslua_library *es_eval_engine;
-
-void eslua_enable_access(void) {
-    if (es_eval_engine && es_eval_engine->context.L)
-        G(es_eval_engine->context.L)->finalizer_scope = UINT64_MAX;
-    for (eslua_library *engine = es_functions_engines; engine; engine = engine->engine_next) {
-        if (engine->context.L) G(engine->context.L)->finalizer_scope = UINT64_MAX;
-    }
-}
 
 eslua_stats eslua_eval_stats(void) { return es_eval_engine ? es_eval_engine->context.stats : (eslua_stats){0}; }
 eslua_stats eslua_eval_active_stats(void) {

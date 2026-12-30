@@ -53,13 +53,14 @@ typedef struct es_context {
     int globals_reference, cleanup_reference, load_globals_reference, scripts_reference;
     struct es_debug_state *debug;
     uint64_t random_state;
-    int cjson_reference, gc_pause, gc_stepmul, converting;
+    int cjson_reference, gc_pause, gc_stepmul, converting, collected;
 } es_context;
 
 es_context *es_context_of(lua_State *L);
 void *es_allocate(es_context *ctx, void *old, size_t size);
 void es_release(es_context *ctx, void *ptr);
 void es_transient(es_context *ctx, void *ptr);
+void es_abort(es_context *ctx, int status, const char *failure);
 int es_fail(lua_State *L, int status, const char *message);
 void es_append(lua_State *L, es_buffer *out, const void *data, size_t len);
 void es_byte(lua_State *L, es_buffer *out, unsigned char value);
