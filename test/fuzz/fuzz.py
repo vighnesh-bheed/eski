@@ -17,7 +17,7 @@ os.environ.pop("DEBUGINFOD_URLS", None)
 sys.path.insert(0, str(HERE))
 import seeds
 
-TARGETS = ("resp", "query", "json", "jsonpath", "vfilter", "snapshot")
+TARGETS = ("resp", "query", "json", "jsonpath", "vfilter", "snapshot", "changelog")
 DEFAULT_RUNS = 100000
 DEFAULT_SEED = 1
 MAX_LEN = 4096

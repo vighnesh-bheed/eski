@@ -12,6 +12,7 @@ Target :: enum {
 	Json_Path,
 	Vector_Filter,
 	Snapshot,
+	Change_Log,
 }
 
 TARGET_NAMES := [Target]string {
@@ -21,6 +22,7 @@ TARGET_NAMES := [Target]string {
 	.Json_Path     = "jsonpath",
 	.Vector_Filter = "vfilter",
 	.Snapshot      = "snapshot",
+	.Change_Log    = "changelog",
 }
 
 harness_ready: bool
@@ -78,6 +80,8 @@ run_one :: proc(target: Target, data: []u8) -> bool {
 		return fuzz_vector_filter(data)
 	case .Snapshot:
 		return fuzz_snapshot(data)
+	case .Change_Log:
+		return fuzz_change_log(data)
 	}
 	return true
 }
