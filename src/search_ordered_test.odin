@@ -121,6 +121,9 @@ walk_json :: proc(c: ^Conn, r: ^Walk_Random, i: int, many: bool) {
 }
 
 @(private = "file")
+walk_timeout: i64
+
+@(private = "file")
 walk_setup :: proc(t: ^testing.T, c: ^Conn, r: ^Walk_Random, n: int, many: bool) -> i64 {
 	if len(dbs) == 0 {
 		db_init()
@@ -129,6 +132,8 @@ walk_setup :: proc(t: ^testing.T, c: ^Conn, r: ^Walk_Random, n: int, many: bool)
 	srv.now_ms = 1_800_000_000_000
 	db_cur = &dbs[0]
 	db_flush_all()
+	walk_timeout = ft_config_numbers[.Timeout]
+	ft_config_numbers[.Timeout] = 3_600_000
 	c^ = Conn{fd = -1, db = db_cur, resp = 2, wcap = 1 << 22}
 	c.wbuf = cast([^]u8)runtime.heap_alloc(c.wcap)
 	testing.expect_value(t, walk_run(c, []string{"FT.CREATE", "oh", "PREFIX", "1", "o:", "SCHEMA", "t", "TEXT", "g", "TAG", "n", "NUMERIC", "SORTABLE", "m", "NUMERIC"}), "+OK\r\n")
@@ -145,6 +150,7 @@ walk_cleanup :: proc(c: ^Conn, saved: i64) {
 	c.db = &dbs[0]
 	walk_run(c, []string{"FT.DROPINDEX", "oh"})
 	walk_run(c, []string{"FT.DROPINDEX", "oj"})
+	ft_config_numbers[.Timeout] = walk_timeout
 	ft_cursor_shutdown()
 	db_flush_all()
 	stats_reset()

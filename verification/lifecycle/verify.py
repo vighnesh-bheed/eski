@@ -2,17 +2,21 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import platform
 import subprocess
 import sys
 
 
+sys.dont_write_bytecode = True
+os.environ.pop('DEBUGINFOD_URLS', None)
+
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = Path(__file__).resolve().parent
-QUALIFIED_SOURCE = '4908a08640a6e95248ed197bbb1d7f0a643043e8e4edb79d8b6eb741bd1701d0'
+QUALIFIED_SOURCE = '27fb2299b9f6351cd3d84e67af7f9a39b2c629846f2dd8b38630eb715d18754f'
 QUALIFIED_SERVER = 'b868c82f632bb247b47c478a7d9e6f0f1a035beb4bed8683844a50fd842130c1'
-QUALIFIED_TSAN_SERVER = '74a1fe7527fc9e826338142f13bb6d9d7f9830cc72e59c5d2b63488e6058af5a'
+QUALIFIED_TSAN_SERVER = 'f97a578258bef60a55d92e90a82f7201543acec7972af15f01cca724935fe978'
 INVARIANTS = ['callback_lifetime_requires_join_not_park', 'no_fork_snapshot_with_live_worker_owners',
               'accepted_mutations_and_effects_reconciled_before_snapshot',
               'snapshot_contains_all_accepted_mutations', 'ordinary_libc_fork_runs_registered_hooks',

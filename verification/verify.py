@@ -6,6 +6,8 @@ from pathlib import Path
 import subprocess
 import sys
 
+os.environ.pop('DEBUGINFOD_URLS', None)
+
 ROOT = Path(__file__).resolve().parents[1]
 VERIFICATION = Path(__file__).resolve().parent
 AREAS = {'scheduling': 7, 'lifecycle': 8}

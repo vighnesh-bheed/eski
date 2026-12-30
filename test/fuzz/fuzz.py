@@ -12,6 +12,8 @@ import time
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+sys.dont_write_bytecode = True
+os.environ.pop("DEBUGINFOD_URLS", None)
 sys.path.insert(0, str(HERE))
 import seeds
 

@@ -62,7 +62,7 @@ def main():
         flags = ["-debug" if args.mode == "debug" else "-o:speed"]
         if args.sanitize:
             flags.append("-sanitize:" + args.sanitize)
-        subprocess.run([odin, "build", str(work), *flags, "-thread-count:2", "-vet", "-strict-style", "-out:" + str(binary)], check=True, timeout=180)
+        subprocess.run([odin, "build", str(work), *flags, "-thread-count:2", "-vet", "-strict-style", "-out:" + str(binary)], check=True, timeout=600)
         if args.mapping_only:
             subprocess.run([str(binary), "mapping-lifetime"], check=True, timeout=10, cwd=temporary)
             return

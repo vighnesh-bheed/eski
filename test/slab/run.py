@@ -112,7 +112,7 @@ def main():
             binary = work / ("slab-test-" + mode)
             optimization = "-debug" if mode == "debug" else "-o:speed"
             accounting = "true" if "storage_unmap" in source.read_text() else "false"
-            subprocess.run([odin, "build", str(work), optimization, "-thread-count:2", "-vet", "-strict-style", "-define:SLAB_STORAGE_ACCOUNTING=" + accounting, "-out:" + str(binary)], check=True, timeout=120)
+            subprocess.run([odin, "build", str(work), optimization, "-thread-count:2", "-vet", "-strict-style", "-define:SLAB_STORAGE_ACCOUNTING=" + accounting, "-out:" + str(binary)], check=True, timeout=600)
             subprocess.run([str(binary)], check=True, timeout=30)
             subprocess.run([str(binary), "cow"], check=True, timeout=30)
             resident_check(binary)

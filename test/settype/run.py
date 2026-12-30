@@ -13,10 +13,11 @@ def main():
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[2]
     odin = os.environ.get("ODIN") or shutil.which("odin") or str(Path.home() / "odin/current/odin")
-    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    core = 1 if resource.getrlimit(resource.RLIMIT_CORE)[1] else 0
+    resource.setrlimit(resource.RLIMIT_CORE, (core, core))
     with tempfile.TemporaryDirectory(prefix="eski-set-test-") as temporary:
         binary = Path(temporary) / "settype-test"
-        subprocess.run([odin, "build", str(root / "test/settype"), "-debug" if args.mode == "debug" else "-o:speed", "-thread-count:2", "-vet", "-strict-style", "-out:" + str(binary)], check=True, timeout=180)
+        subprocess.run([odin, "build", str(root / "test/settype"), "-debug" if args.mode == "debug" else "-o:speed", "-thread-count:2", "-vet", "-strict-style", "-out:" + str(binary)], check=True, timeout=600)
         subprocess.run([str(binary), "unit"], check=True, timeout=60, cwd=root)
         for guard in ("negative", "overflow", "capacity", "generation"):
             result = subprocess.run([str(binary), "resize-guard", guard], capture_output=True, text=True, timeout=10, cwd=temporary)

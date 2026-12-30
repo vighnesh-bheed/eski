@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 
+sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2]
 MAX_SEED = (1 << 64) - 1
 CASES = ('disk', 'restart', 'network', 'labels', 'owners')

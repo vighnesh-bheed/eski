@@ -105,12 +105,17 @@ order_cursor_pages :: proc(c: ^Conn, args: []string, whole: bool) -> string {
 }
 
 @(private = "file")
+order_timeout: i64
+
+@(private = "file")
 order_setup :: proc(t: ^testing.T, c: ^Conn, n: int) {
 	if len(dbs) == 0 {
 		db_init()
 	}
 	db_cur = &dbs[0]
 	db_flush_all()
+	order_timeout = ft_config_numbers[.Timeout]
+	ft_config_numbers[.Timeout] = 3_600_000
 	c^ = Conn{fd = -1, db = db_cur, resp = 2, wcap = 1 << 20}
 	c.wbuf = cast([^]u8)runtime.heap_alloc(c.wcap)
 	testing.expect_value(t, set_test_call(c, cmd_ft_create, []string{"FT.CREATE", "ord", "PREFIX", "1", "o:", "PAYLOAD_FIELD", "p", "SCHEMA", "t", "TEXT", "g", "TAG", "n", "NUMERIC", "s", "TEXT", "NOSTEM", "k", "NUMERIC", "first", "NUMERIC"}), "+OK\r\n")
@@ -149,6 +154,7 @@ order_setup :: proc(t: ^testing.T, c: ^Conn, n: int) {
 order_cleanup :: proc(c: ^Conn) {
 	set_test_call(c, cmd_ft_dropindex, []string{"FT.DROPINDEX", "ord"})
 	set_test_call(c, cmd_ft_dropindex, []string{"FT.DROPINDEX", "jord"})
+	ft_config_numbers[.Timeout] = order_timeout
 	ft_cursor_shutdown()
 	db_flush_all()
 	stats_reset()

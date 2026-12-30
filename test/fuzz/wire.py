@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 
+os.environ.pop("DEBUGINFOD_URLS", None)
 TARGETS = ("memcached", "expression", "restore", "restore-sanitized", "aof", "snapshot-file")
 DEFAULT_ROUNDS = {"memcached": 2000, "expression": 3000, "restore": 3000, "restore-sanitized": 3000, "aof": 100, "snapshot-file": 100}
 START_BOUND = 30

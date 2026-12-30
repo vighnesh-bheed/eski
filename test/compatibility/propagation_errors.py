@@ -31,7 +31,7 @@ class ReplayFixture:
         (aof / 'replay.aof.1.incr.aof').write_bytes(payload)
         (aof / 'replay.aof.manifest').write_text('file ' + base_name + ' seq 1 type b\nfile replay.aof.1.incr.aof seq 1 type i\n')
         wrapper = self.directory / 'server-wrapper'
-        wrapper.write_text('#!/bin/sh\nulimit -c 0\nexec ' + shlex.quote(str(BINARY)) + ' "$@"\n')
+        wrapper.write_text('#!/bin/sh\nprlimit --pid $$ --core=1 || ulimit -c 0\nexec ' + shlex.quote(str(BINARY)) + ' "$@"\n')
         wrapper.chmod(0o700)
         with socket.socket() as probe:
             probe.bind(('127.0.0.1', 0))

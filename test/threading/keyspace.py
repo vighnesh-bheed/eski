@@ -46,6 +46,12 @@ def blocked_waits(pid, tid):
     raise AssertionError('thread %d has no voluntary_ctxt_switches row' % tid)
 
 
+def parked_waits(pid, tid):
+    stat = Path('/proc', str(pid), 'task', str(tid), 'stat')
+    wait_for(lambda: stat.read_text().rsplit(')', 1)[1].split()[0] == 'S', label='worker to park')
+    return blocked_waits(pid, tid)
+
+
 class Keyspace(unittest.TestCase):
     def setUp(self):
         self.server = server()
@@ -342,10 +348,10 @@ class Keyspace(unittest.TestCase):
             self.assertEqual(len(workers), 1)
 
             def wakes(clients, rounds):
-                before = blocked_waits(instance.process.pid, workers[0])
+                before = parked_waits(instance.process.pid, workers[0])
                 for _ in range(rounds):
                     together(clients)
-                return blocked_waits(instance.process.pid, workers[0])-before
+                return parked_waits(instance.process.pid, workers[0])-before
 
             self.assertLessEqual(wakes(readers[:2], 24), 2)
             self.assertLessEqual(wakes(readers[:3], 24), 2)

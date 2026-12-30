@@ -25,7 +25,7 @@ class DiagnosticServer(Server):
         original = Path(binary).resolve()
         super().__init__(original, **options)
         wrapper = self.directory / 'diagnostic-server'
-        wrapper.write_text('#!/bin/sh\nulimit -c 0\nexec ' + shlex.quote(str(original)) + ' "$@"\n')
+        wrapper.write_text('#!/bin/sh\nprlimit --pid $$ --core=1 || ulimit -c 0\nexec ' + shlex.quote(str(original)) + ' "$@"\n')
         wrapper.chmod(0o700)
         self.binary = wrapper
 
