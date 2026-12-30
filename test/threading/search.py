@@ -10,6 +10,7 @@ import unittest
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import search_support as ss
+import vsim
 import vsim_support as vs
 from support import ROOT, Client, ServerError, encode, info, planted_race, wait_for
 
@@ -17,6 +18,7 @@ BINARY = ROOT / 'bin/eski'
 THREADS = 2
 SEED = 0
 HOLD = 0.5
+ROOM = 600000
 PATIENCE = 600000
 COUNTED = ('compute_jobs_submitted', 'compute_jobs_completed', 'compute_jobs_cancelled', 'compute_jobs_redone',
            'compute_sync_fallbacks', 'compute_jobs_pending', 'compute_memory_reserved')
@@ -25,6 +27,11 @@ RESP3_ONLY = ('json-expand',)
 SWEEP_OFF = ('DEBUG', 'SET-ACTIVE-EXPIRE', 0)
 SWEEP_ON = ('DEBUG', 'SET-ACTIVE-EXPIRE', 1)
 LINGER = ('DEBUG', 'SLEEP', 0.05)
+LOGGED = ('--slowlog-log-slower-than', '0', '--slowlog-max-len', '100000')
+SCOPED = ss.MODES[1:]
+ANYONE = ('reset', 'on', 'nopass', '~*', '&*', '+@all')
+LOGIN = ('AUTH', 'reader', 'x')
+LOGINS = (('plain', ()), ('labels', ('clearance:C',)), ('owners', ('owner:u1',)))
 NESTED = ('FT.SEARCH', 'cap', '@title:memory @flat:[VECTOR_RANGE 9 $q]', 'NOCONTENT', 'PARAMS', 2, 'q', ss.PROBE, 'DIALECT', 2)
 OPENS = (('FT.AGGREGATE', 'cap', '*', 'LOAD', 2, '@__key', '@title', 'SORTBY', 2, '@__key', 'ASC', 'MAX', 1000, 'WITHCURSOR', 'COUNT', 30),
          ('FT.HYBRID', 'cap', 'SEARCH', 'index', 'VSIM', '@flat', '$q', 'WITHCURSOR', 'COUNT', 3, 'PARAMS', 2, 'q', ss.PROBE))
@@ -37,6 +44,11 @@ def refused(name, resp):
 def eligible(mode, *resps):
     return [name for resp in resps or ss.RESPS for name, unused, unused_args in ss.battery()
             if not refused(name, resp) and (mode == 'plain' or name not in ss.GRAPH)]
+
+
+def logged(client, prefix=()):
+    entries = [entry[3] for entry in client.call(*prefix, 'SLOWLOG', 'GET', -1)]
+    return [[*argv[:3], b'id', *argv[4:]] if argv[0] == b'FT.CURSOR' else argv for argv in entries]
 
 
 class Base(unittest.TestCase):
@@ -55,6 +67,18 @@ class Base(unittest.TestCase):
         readers = ss.load(c, mode, SEED)
         c.call(*vs.top(mode), 'FT.CONFIG', 'SET', 'TIMEOUT', PATIENCE)
         return s, c, readers
+
+    def callers(self, s, count, *login):
+        clients = [s.client(timeout=120) for unused in range(count)]
+        for client in clients:
+            client.call(*(login or ('PING',)))
+        return clients
+
+    def report(self, c, section, mode='plain'):
+        return vsim.fields(c.call(*vs.top(mode), 'INFO', section))
+
+    def digest(self, c, mode='plain'):
+        return c.call(*vs.top(mode), 'DEBUG', 'DIGEST' if mode == 'plain' else 'DIGEST-SCOPES')
 
     def alive(self, s):
         return s.process is not None and s.process.poll() is None
@@ -82,16 +106,25 @@ class Base(unittest.TestCase):
     def jobs(self, n):
         return [n, n, 0, 0, 0, 0, 0] if THREADS else [0] * len(COUNTED)
 
+    def answer(self, asker):
+        try:
+            return ss.steady(vs.Raw(asker).frame())
+        except (EOFError, ConnectionError):
+            return None
+
+    def answers(self, askers):
+        got = [self.answer(asker) for asker in askers]
+        for asker in askers:
+            asker.close()
+        return got
+
     def during(self, s, requests, events, touches=True, login=()):
-        askers, other = [s.client(timeout=120) for unused in requests], s.client(timeout=120)
-        for asker in askers if login else ():
-            asker.call(*login)
-        vs.warm([*askers, other])
-        with vs.Hold(s, seconds=HOLD):
+        askers, [other] = self.callers(s, len(requests), *login), self.callers(s, 1)
+        with vs.Hold(s, s.mode, HOLD):
             for asker, request in zip(askers, requests):
                 asker.send(*request)
             other.send_many(events)
-        return [ss.steady(vs.Raw(asker).frame()) for asker in askers], [other.reply() for unused in events]
+        return self.answers(askers), [other.reply() for unused in events]
 
     def halt(self, s, c, stop):
         if stop:
@@ -101,19 +134,19 @@ class Base(unittest.TestCase):
         self.assertEqual(s.process.wait(60), 0)
 
     def watched(self, s, c):
-        monitor = s.client(timeout=120)
-        monitor.call('MONITOR')
-        c.call('CONFIG', 'RESETSTAT')
-        c.call('SLOWLOG', 'RESET')
+        [monitor], top = self.callers(s, 1), vs.top(s.mode)
+        monitor.call(*top, 'MONITOR')
+        c.call(*top, 'CONFIG', 'RESETSTAT')
+        c.call(*top, 'SLOWLOG', 'RESET')
         return monitor
 
     def searches(self, c, monitor):
-        return [argv for unused, argv in vs.monitor_collect(monitor, c) if argv[0].startswith(b'FT.')]
+        return [argv for unused, argv in vs.monitor_collect(monitor, c) if argv[0].startswith((b'FT.', b'VADD'))]
 
-    def untold(self, c, monitor):
-        self.assertEqual(self.searches(c, monitor), [], 'the monitor shows a search nobody was answered')
-        self.assertEqual([name for name in info(c, 'commandstats') if 'ft.' in name.lower()], [])
-        self.assertEqual([entry[3] for entry in c.call('SLOWLOG', 'GET', -1) if entry[3][0].startswith(b'FT.')], [])
+    def untold(self, c, monitor, mode='plain'):
+        self.assertEqual(self.searches(c, monitor), [], 'the monitor shows a request nobody was answered')
+        self.assertEqual([name for name in self.report(c, 'commandstats', mode) if 'ft.' in name.lower() or 'vadd' in name.lower()], [])
+        self.assertEqual([argv for argv in logged(c, vs.top(mode)) if argv[0].startswith((b'FT.', b'VADD'))], [])
 
     def run(self, result=None):
         mark = None if result is None else len(result.failures) + len(result.errors)
@@ -276,6 +309,115 @@ class Changes(Jobs):
                 wait_for(lambda: c.call('DEBUG', 'DIGEST') == b.call('DEBUG', 'DIGEST'), 30, 'both servers to hold the same data')
 
 
+def shift(name, *events, setup=(), changed, renewed=None, stopped=None, closed=()):
+    renewed = changed if renewed is None else renewed
+    return name, events, setup, changed, renewed, renewed if stopped is None else stopped, closed
+
+
+def shifts(mode):
+    base, middle, high, readers = ss.layout(mode)
+    every, top = [name for name, unused in readers], vs.top(mode)
+    nearer, farther = (every[1:], every[2:]) if mode == 'labels' else (every[1:2], every[2:3])
+    mark, other = ('HSET', 'cap:mark', *ss.MARK), ('HSET', 'cap:mark', 'title', 'store', 'kind', 'beta')
+    text, gone = ('SET', 'cap:mark', 'text'), ('DEL', 'cap:mark')
+    still, lapse = (*top, *SWEEP_OFF), [(*middle, 'PEXPIRE', 'cap:mark', 1), (*top, *LINGER)]
+    rows = [
+        shift('a document is written at the lowest scope', (*base, *mark), changed=every),
+        shift('a document is written at a higher scope', (*high, *mark), changed=farther),
+        shift('a string that hides a document is deleted', (*middle, *gone), setup=[(*middle, *text), (*base, *mark)], changed=nearer, renewed=()),
+        shift('a hash that hides a document is deleted', (*middle, *gone), setup=[(*middle, *other), (*base, *mark)], changed=nearer),
+        shift('a string that hides a document expires', *lapse, setup=[still, (*middle, *text), (*base, *mark)], changed=nearer, renewed=()),
+        shift('a document expires', *lapse, setup=[still, (*middle, *mark)], changed=nearer, stopped=()),
+        shift('MOVE', (*middle, 'MOVE', 'cap:mark', 1), setup=[(*middle, *mark)], changed=nearer),
+        shift('SWAPDB', (*top, 'SWAPDB', 0, 1), setup=[(*base, *mark), (*base, 'COPY', 'cap:mark', 'cap:mark', 'DB', 1)], changed=every)]
+    if mode == 'labels':
+        beside, hidden = vs.at(mode, 'S//B'), vs.at(mode, 'C//A')
+        return rows + [
+            shift('LABEL DECLASSIFY', (*middle, 'LABEL', 'DECLASSIFY', 'cap:mark', 'U'), setup=[(*middle, *mark)], changed=every[:1], renewed=every),
+            shift('a string is written over a document its writer cannot see', (*beside, *text), setup=[(*hidden, *mark)], changed=every[3:], renewed=()),
+            shift('a hash is written over a document its writer cannot see', (*beside, *other),
+                  setup=[(*hidden, *mark), (*beside, 'HSET', 'cap:other', 'title', 'store')], changed=every[3:]),
+            shift('the first document of a label', (*beside, *mark), changed=every[3:], stopped=())]
+    return rows + [
+        shift('a string is written over an own copy', (*middle, *text), setup=[(*middle, *mark), (*base, *mark)], changed=nearer),
+        shift('a hash is written over an own copy', (*middle, *other), setup=[(*middle, *mark), (*base, *mark)], changed=nearer),
+        shift('the first document of an owner', (*readers[3][1], *mark), changed=every[3:], stopped=()),
+        shift('OWNERS FORGET', (*top, 'OWNERS', 'FORGET', 'u1'), changed=nearer, renewed=(), stopped=nearer, closed=nearer)]
+
+
+RIGHTS = {'labels': (('clearance:C', 'clearance:S//A', (), b'*', 3), ('clearance:C', 'clearance:S//A', vs.at('labels', 'C'), b'*', 0),
+                     ('clearance:C', 'clearance:U', (), b'*', None), ('clearance:C', 'clearance:U', vs.at('labels', 'C'), b'-ERR invalid label', 0)),
+          'owners': (('owner:u1', 'owner:u2', (), b'*', 3), ('owner:u1', 'owner:u2', vs.at('owners', owner='u1'), b'-ERR invalid owner', 0))}
+
+
+class Scoped(Jobs):
+    workers = None
+    turns = 1
+
+    def check(self, mode):
+        s, c, readers = self.loaded(mode, self.workers)
+        twin, b, unused = self.loaded(mode, workers=0)
+        twins = {resp: self.callers(twin, 1, 'HELLO', resp)[0] for resp in ss.RESPS}
+        for n, (name, events, setup, changed, renewed, stopped, closed) in enumerate(shifts(mode)):
+            spared = [reader for reader, unused in readers if reader not in stopped]
+            for turn, first in enumerate(list(dict.fromkeys([changed[0], *spared[:1]]))[:self.turns]):
+                with self.subTest(change=name, first=first):
+                    resp = ss.RESPS[(n + turn) % 2]
+                    order = sorted(readers, key=lambda reader: reader[0] != first)
+                    asking = [reader for reader, unused in order for unused in ss.COMMANDS]
+                    requests = [request for unused, prefix in order for request in ss.asked(prefix=prefix)]
+                    for client in (c, b):
+                        ss.reload(client, mode, SEED)
+                        self.assertEqual([reply for reply in client.pipeline(setup) if isinstance(reply, ServerError)], [])
+                    old = ss.exchange(twins[resp], requests)
+                    before = vs.compute(c, mode)
+                    got, done = self.during(s, requests, events, first in stopped, ('HELLO', resp))
+                    self.assertEqual(done, b.pipeline(events))
+                    new = ss.exchange(twins[resp], requests)
+                    self.assertEqual([was != frame for was, frame in zip(old, new)], [reader in changed for reader in asking], 'the change shows to other readers than it should')
+                    self.assertEqual(got, [None if reader in closed else frame for reader, frame in zip(asking, new)])
+                    lost = len(ss.COMMANDS) * len(closed)
+                    self.assertEqual(self.moved(c, before, mode)[:4], [len(requests), len(requests) - lost, lost, len(ss.COMMANDS) * len(renewed)])
+                    for client in (c, b):
+                        client.call(*vs.top(mode), *SWEEP_ON)
+                    wait_for(lambda: self.digest(c, mode) == self.digest(b, mode), 30, 'both servers to hold the same data')
+
+    def test_a_change_during_jobs_shows_to_the_labels_that_see_it(self):
+        self.check('labels')
+
+    def test_a_change_during_jobs_shows_to_the_owners_that_see_it(self):
+        self.check('owners')
+
+    def test_a_login_whose_scope_changes_during_jobs_is_answered_with_its_new_rights(self):
+        for mode in SCOPED:
+            s, c, unused = self.loaded(mode, self.workers)
+            twin, b, unused = self.loaded(mode, workers=0)
+            top = vs.top(mode)
+            for old, new, prefix, start, renewed in RIGHTS[mode]:
+                with self.subTest(rule=new, prefix=prefix):
+                    for client, rule in ((c, old), (b, new)):
+                        client.call(*top, 'ACL', 'SETUSER', 'reader', *ANYONE, rule)
+                    before = vs.compute(c, mode)
+                    events = [(*top, 'ACL', 'SETUSER', 'reader', new), (*top, *LINGER)]
+                    got, done = self.during(s, ss.asked(prefix=prefix), events, None if renewed is None else False, LOGIN)
+                    want = ss.exchange(*self.callers(twin, 1, *LOGIN), ss.asked(prefix=prefix))
+                    self.assertEqual([frame[:len(start)] for frame in want], [start] * 3)
+                    self.assertEqual((done, got), (['OK', 'OK'], [None] * 3 if renewed is None else want))
+                    self.assertEqual(self.moved(c, before, mode)[:4], [3, 0, 3, 0] if renewed is None else [3, 3, 0, renewed])
+
+    def test_a_label_renamed_during_jobs_is_unknown_to_the_requests_that_name_it(self):
+        s, c, readers = self.loaded('labels', self.workers)
+        b = self.loaded('labels', workers=0)[1]
+        rename = (*vs.top('labels'), 'CONFIG', 'SET', 'label-levels', 'U,D,S')
+        requests = [request for unused, prefix in readers for request in ss.asked(prefix=prefix)]
+        before = vs.compute(c, 'labels')
+        got, done = self.during(s, requests, [rename], False)
+        self.assertEqual((done, b.call(*rename)), (['OK'], 'OK'))
+        self.assertEqual(got, ss.exchange(b, requests))
+        self.assertEqual([frame == b'-ERR invalid label\r\n' for frame in got], [reader == 'C' for reader, unused in readers for unused in ss.COMMANDS])
+        self.assertEqual(self.moved(c, before, 'labels')[:4], [len(requests), len(requests), 0, 0])
+
+
 class Rules(Jobs):
     def stays(self, c, send, want, fallbacks=0):
         before = vs.compute(c)
@@ -300,6 +442,23 @@ class Rules(Jobs):
             if command:
                 c.call(*command)
             move(c, lambda: ss.exchange(c, ss.asked('few')), ss.exchange(c, ss.asked('few'), wrapped=True))
+
+    def test_neither_the_size_nor_a_lapse_of_hidden_data_moves_a_search(self):
+        for mode in SCOPED:
+            with self.subTest(mode=mode):
+                c = self.server(mode).client(timeout=120)
+                rng = vs.seeded(SEED)
+                base, unused, high, unused_readers = ss.layout(mode)
+                c.call(*base, 'FT.CREATE', 'few', 'PREFIX', 1, 'few:', 'SCHEMA', *ss.HASH_SCHEMA)
+                c.pipeline([(*high, 'HSET', 'few:h%d' % n, *ss.fields(rng, n)) for n in range(100)])
+                c.pipeline([(*base, 'HSET', 'few:%d' % n, *ss.fields(rng, n)) for n in range(ss.threshold() - 1)])
+                lapse = [(*vs.top(mode), *SWEEP_OFF), (*high, 'PEXPIRE', 'few:h0', 1), (*vs.top(mode), *LINGER)]
+                for commands, jobs in (((), (0, 3)), ([(*base, 'HSET', 'few:last', *ss.MARK)], (3, 3)), (lapse, (3, 0))):
+                    c.pipeline(commands)
+                    for prefix, n in zip((base, high), jobs):
+                        before = vs.compute(c, mode)
+                        ss.exchange(c, ss.asked('few', prefix=prefix))
+                        self.assertEqual(self.moved(c, before, mode), self.jobs(n))
 
     def test_a_transaction_a_script_and_a_function_stay(self):
         c = self.loaded()[1]
@@ -387,8 +546,75 @@ class Capacity(Jobs):
     def test_searches_beyond_the_memory_budget_are_answered_in_order_at_the_tick(self):
         self.check(5, 0, memory=1024)
 
+    def pressed(self, mode, policy):
+        s = self.server(mode)
+        c, reader, writer = self.callers(s, 3)
+        top = vs.top(mode)
+        c.call(*top, 'FT.CREATE', 'room', 'PREFIX', 1, 'room:', 'SCHEMA', 'kind', 'TAG')
+        for start in range(0, 40000, 1000):
+            c.pipeline([(*top, 'HSET', 'room:%d' % n, 'kind', 'rare' if n < 10 else 'common') for n in range(start, start + 1000)])
+        c.call(*top, 'CONFIG', 'SET', 'maxmemory-policy', policy)
+        c.call(*top, 'CONFIG', 'SET', 'maxmemory', int(self.report(c, 'memory', mode)['used_memory']) + ROOM)
+        with vs.Hold(s, mode, seconds=HOLD):
+            reader.send(*top, 'FT.AGGREGATE', 'room', '@kind:{rare}', 'GROUPBY', 1, '@kind', 'REDUCE', 'COUNT', 0, 'AS', 'n')
+            c.send(*top, 'INFO', 'server')
+            writer.send(*top, 'SET', 'beside', 'value')
+            c.send(*top, 'INFO', 'stats')
+        self.assertGreater(int(vsim.fields(c.reply())['compute_memory_reserved']), 2 * ROOM, 'the reservation is too small to press on the limit')
+        self.assertEqual(writer.reply(), 'OK')
+        self.assertEqual(int(vsim.fields(c.reply())['evicted_keys']), 0)
+        self.assertEqual(reader.reply(), [1, [b'kind', b'rare', b'n', b'10']])
+        self.settled(c, mode)
+        self.assertEqual(int(self.report(c, 'stats', mode)['evicted_keys']), 0)
+        self.assertEqual(c.call(*top, 'DBSIZE'), 40001)
+
+    def test_a_pending_search_refuses_no_write_and_evicts_no_key(self):
+        for mode in ss.MODES:
+            for policy in ('noeviction', 'allkeys-random'):
+                with self.subTest(mode=mode, policy=policy):
+                    self.pressed(mode, policy)
+
 
 class Clients(Jobs):
+    def test_a_deleted_login_gets_no_reply_and_inserts_nothing(self):
+        for mode, rules in LOGINS:
+            with self.subTest(mode=mode):
+                s, c, unused = self.loaded(mode, arguments=LOGGED)
+                top, home, rng = vs.top(mode), ss.layout(mode)[1], vs.seeded(SEED)
+                c.call(*top, 'ACL', 'SETUSER', 'reader', *ANYONE, *rules)
+                vs.fill(c, home, 'set', rng, 4, vs.smallest_job(mode))
+                leavers = self.callers(s, 4, *LOGIN)
+                monitor = self.watched(s, c)
+                before = vs.compute(c, mode)
+                with vs.Hold(s, mode, HOLD):
+                    for leaver, request in zip(leavers, [*ss.asked(), vs.vadd((), 'set', rng, 4, 'late', 'CAS')]):
+                        leaver.send(*request)
+                    c.send_many([(*top, 'ACL', 'DELUSER', 'reader'), (*top, *LINGER)])
+                self.assertEqual([c.reply(), c.reply()], [1, 'OK'])
+                self.assertEqual(self.answers(leavers), [None] * 4)
+                self.assertEqual(self.moved(c, before, mode), [4, 0, 4, 0, 0, 0, 0])
+                self.untold(c, monitor, mode)
+                self.assertEqual(c.call(*home, 'VCARD', 'set'), vs.smallest_job(mode))
+
+    def test_an_insertion_that_needs_no_worker_is_complete_before_its_login_is_deleted(self):
+        for mode, rules in LOGINS:
+            with self.subTest(mode=mode):
+                s, c, unused = self.loaded(mode)
+                top, home, rng = vs.top(mode), ss.layout(mode)[1], vs.seeded(SEED)
+                c.call(*top, 'ACL', 'SETUSER', 'reader', *ANYONE, *rules)
+                vs.fill(c, home, 'set', rng, 4, vs.smallest_job(mode) - 1)
+                [leaver] = self.callers(s, 1, *LOGIN)
+                before = vs.compute(c, mode)
+                with vs.Hold(s, mode, HOLD):
+                    leaver.send(*vs.vadd((), 'set', rng, 4, 'late', 'CAS'))
+                    c.send(*top, 'ACL', 'DELUSER', 'reader')
+                self.assertEqual(c.reply(), 1)
+                self.assertEqual(self.answer(leaver), b':1\r\n')
+                with self.assertRaises((EOFError, ConnectionError)):
+                    leaver.read()
+                self.assertEqual(self.moved(c, before, mode), [0] * len(COUNTED))
+                self.assertEqual(c.call(*home, 'VCARD', 'set'), vs.smallest_job(mode))
+
     def test_a_killed_client_gets_no_reply_and_leaves_no_trace(self):
         s, c, unused = self.loaded(arguments=('--slowlog-log-slower-than', '0'))
         victims = [s.client(timeout=120) for unused in ss.asked()]
@@ -484,6 +710,98 @@ class Clients(Jobs):
                 self.assertEqual([frame[:8] for frame in got], [b'-NOPERM '] * 3)
 
 
+CROWD = 60
+CROWDED = ('FT.SEARCH', 'cap', '@title:memory', 'NOCONTENT')
+WORK = (*(('HSET', 'cap:x%d' % n, *ss.MARK) for n in range(100)), ('FT.CREATE', 'extra', 'PREFIX', 1, 'cap:', 'SCHEMA', 'title', 'TEXT'),
+        ('FT.ALIASADD', 'al', 'cap'), ('FT.AGGREGATE', 'cap', '*', 'WITHCURSOR', 'COUNT', 1), ('FT.SEARCH', 'cap', 'memory', 'DIALECT', 3))
+
+
+class Hidden(Jobs):
+    def opened(self, mode, lows, others=0, login=(), **options):
+        s, c, unused = self.loaded(mode, arguments=LOGGED, **options)
+        c.call(*vs.top(mode), 'ACL', 'SETUSER', 'reader', *ANYONE, {'labels': 'clearance:U', 'owners': 'owner:u3'}[mode])
+        low, crowd = self.callers(s, lows, *LOGIN), self.callers(s, others, *login)
+        c.call(*vs.top(mode), 'SLOWLOG', 'RESET')
+        return s, c, low, crowd
+
+    def figures(self, low):
+        return {'statistics': [vsim.low_info(low.call('INFO', section)) for section in ('everything', 'commandstats')],
+                'connections': vsim.own_clients(low.call('CLIENT', 'LIST')), 'slow log': sorted(logged(low))}
+
+    def view(self, mode, actor=None):
+        s, c, (idle, low, other), unused = self.opened(mode, 3)
+        if actor:
+            client, prefix = (idle, ()) if actor == 'low' else (c, ss.layout(mode)[2])
+            self.assertEqual([reply for reply in client.pipeline([(*prefix, *command) for command in WORK]) if isinstance(reply, ServerError)], [])
+        other.call('HELLO', 3)
+        before = vs.compute(c, mode)
+        seen = {'replies': ss.read_battery(low), 'replies in RESP3': ss.read_battery(other)}
+        self.assertEqual(self.moved(c, before, mode), self.jobs(len(eligible(mode))))
+        seen['definitions'], seen['index'] = low.call('FT._LIST'), [low.call('FT.INFO', name) for name in ('cap', 'jcap')]
+        seen['alias'], seen['new index'] = ss.exchange(low, [('FT.SEARCH', name, 'memory') for name in ('al', 'extra')])
+        return {**seen, **self.figures(low)}
+
+    def test_hidden_documents_definitions_aliases_and_cursors_change_nothing_a_low_login_reads(self):
+        for mode in SCOPED:
+            alone, above, among = [self.view(mode, actor) for actor in (None, 'high', 'low')]
+            for name, seen in alone.items():
+                with self.subTest(mode=mode, figure=name):
+                    self.assertEqual(above[name], seen, 'hidden work shows')
+                    self.assertNotEqual(among[name], seen, 'visible work does not show')
+
+    def reservation(self, mode):
+        s, c, unused = self.loaded(mode)
+        [member] = self.callers(s, 1)
+        with vs.Hold(s, mode, HOLD):
+            member.send(*ss.layout(mode)[2], *CROWDED)
+            c.send(*vs.top(mode), 'INFO', 'server')
+        taken = int(vsim.fields(c.reply())['compute_memory_reserved'])
+        self.assertGreater(taken, 0)
+        member.reply()
+        return taken
+
+    def crowded(self, mode, kind, memory=512 << 20, login=()):
+        s, c, low, crowd = self.opened(mode, 5, 64, login, memory=memory)
+        searching, saves = {'queue': 64, 'budget': CROWD}.get(kind, 0), int(self.report(c, 'persistence', mode)['rdb_saves'])
+        before = vs.compute(c, mode)
+        with vs.Hold(s, mode, HOLD):
+            for n, member in enumerate(crowd):
+                member.send(*(() if login else ss.layout(mode)[2]), *(CROWDED if n < searching else ('EXISTS', 'cap:1')))
+            for client, request in zip(low, ss.asked()):
+                client.send(*request)
+            c.send(*vs.top(mode), 'BGSAVE' if kind == 'fork' else 'DBSIZE')
+            low[3].send('HSET', 'cap:low', *ss.MARK)
+            low[4].send_many([('INFO', 'everything'), ('CLIENT', 'LIST')])
+        for client in (*crowd, c):
+            self.assertNotIsInstance(client.reply(), ServerError)
+        seen = {'replies': [self.answer(client) for client in low[:4]], 'statistics during jobs': vsim.low_info(low[4].reply()),
+                'connections during jobs': vsim.own_clients(low[4].reply())}
+        self.assertIn(b'cap:low', seen['replies'][0], 'a search was answered before the commands that came with it')
+        moved = self.moved(c, before, mode)
+        wait_for(lambda: self.report(c, 'persistence', mode)['rdb_bgsave_in_progress'] == '0', 60, 'the end of the snapshot')
+        saved = int(self.report(c, 'persistence', mode)['rdb_saves']) - saves
+        self.assertEqual((moved[0], moved[4], saved), (searching + 3, 3 if searching else 0, int(kind == 'fork')))
+        return {**seen, **self.figures(low[4])}
+
+    def crowds(self, mode):
+        quiet = self.crowded(mode, 'quiet')
+        for kind, options in (('queue', {}), ('fork', {}), ('budget', {'memory': CROWD * self.reservation(mode)})):
+            busy = self.crowded(mode, kind, **options)
+            for name, seen in quiet.items():
+                with self.subTest(kind=kind, figure=name):
+                    self.assertEqual(busy[name], seen, 'hidden work shows')
+        among = self.crowded(mode, 'queue', login=LOGIN)
+        for name in ('connections during jobs', 'connections', 'slow log'):
+            with self.subTest(kind='a crowd of the same login', figure=name):
+                self.assertNotEqual(among[name], quiet[name], 'visible work does not show')
+
+    def test_a_hidden_crowd_or_a_fork_during_the_jobs_of_a_low_login_changes_nothing_it_reads_with_labels(self):
+        self.crowds('labels')
+
+    def test_a_hidden_crowd_or_a_fork_during_the_jobs_of_a_low_login_changes_nothing_it_reads_in_owner_mode(self):
+        self.crowds('owners')
+
+
 class Lifecycle(Jobs):
     LOG = ('--appendonly', 'yes')
 
@@ -566,28 +884,45 @@ class Expiry(Jobs):
 
 
 class Statistics(Base):
-    def observe(self, workers):
-        s, c, readers = self.loaded(workers=workers, arguments=('--slowlog-log-slower-than', '0', '--slowlog-max-len', '100000'))
-        before = vs.compute(c)
-        c.call('CONFIG', 'RESETSTAT')
-        c.call('SLOWLOG', 'RESET')
+    def observe(self, workers, mode):
+        s, c, readers = self.loaded(mode, workers, arguments=LOGGED)
+        top, before = vs.top(mode), vs.compute(c, mode)
+        c.call(*top, 'CONFIG', 'RESETSTAT')
+        c.call(*top, 'SLOWLOG', 'RESET')
         for resp in ss.RESPS:
             ss.battery_replies(s, readers, resp)
-        stats, commands, errors = [info(c, section) for section in ('stats', 'commandstats', 'errorstats')]
-        slow = [entry[3] for entry in c.call('SLOWLOG', 'GET', -1)]
-        return self.moved(c, before)[0], {
+        stats, commands, errors = [self.report(c, section, mode) for section in ('stats', 'commandstats', 'errorstats')]
+        slow = logged(c, top)
+        return self.moved(c, before, mode)[0], {
             'commands': {name: [part for part in value.split(',') if not part.startswith('usec')] for name, value in commands.items()},
             'errors': errors,
             'totals': [stats[name] for name in ('total_commands_processed', 'keyspace_hits', 'keyspace_misses', 'total_error_replies', 'unexpected_error_replies')],
-            'slow log': [[*argv[:3], b'id', *argv[4:]] if argv[0] == b'FT.CURSOR' else argv for argv in slow]}
+            'slow log': slow}
 
     def test_jobs_are_counted_and_logged_like_the_searches_of_an_inline_server(self):
-        (jobs, threaded), (none, inline) = self.observe(None), self.observe(0)
-        for name in inline:
-            self.assertEqual(threaded[name], inline[name], name)
-        for name in ss.COMMANDS:
-            self.assertIn('cmdstat_' + name.lower(), {command.lower() for command in inline['commands']})
-        self.assertEqual((jobs > 0, none), (THREADS > 0, 0))
+        for mode in ss.MODES:
+            (jobs, threaded), (none, inline) = self.observe(None, mode), self.observe(0, mode)
+            for name in inline:
+                self.assertEqual(threaded[name], inline[name], '%s mode: %s' % (mode, name))
+            for name in ss.COMMANDS:
+                self.assertIn('cmdstat_' + name.lower(), {command.lower() for command in inline['commands']})
+            self.assertEqual((jobs > 0, none), (THREADS > 0, 0))
+
+    def test_a_search_is_logged_and_counted_only_where_its_scope_is_seen(self):
+        for mode, rules, tags in (('labels', ('clearance:*',), [[1], [2, 1], [3, 2, 1], [4, 3, 2, 1]]), ('owners', ('owners:*', 'owner-shared'), [[1], [2, 1], [3, 1], [4, 1]])):
+            with self.subTest(mode=mode):
+                s, c, readers = self.loaded(mode, arguments=LOGGED)
+                c.call(*vs.top(mode), 'ACL', 'SETUSER', 'reader', *ANYONE, *rules)
+                [asker] = self.callers(s, 1, *LOGIN)
+                self.watched(s, c)
+                before = vs.compute(c, mode)
+                for n, (unused, prefix) in enumerate(readers):
+                    asker.call(*prefix, 'FT.SEARCH', 'cap', 'memory', 'LIMIT', 0, n + 1)
+                self.assertEqual(self.moved(c, before, mode), self.jobs(len(readers)))
+                self.assertEqual([[int(argv[-1]) for argv in logged(asker, prefix) if argv[0] == b'FT.SEARCH'] for unused, prefix in readers], tags)
+                self.assertEqual([vsim.fields(asker.call(*prefix, 'INFO', 'commandstats')) for unused, prefix in readers[:3]], [{}] * 3)
+                counted = {name.lower(): value for name, value in self.report(c, 'commandstats', mode).items()}
+                self.assertTrue(counted['cmdstat_ft.search'].startswith('calls=%d,' % len(readers)), counted['cmdstat_ft.search'])
 
 
 class Cursors(Base):
@@ -622,10 +957,11 @@ class Cursors(Base):
 
 
 FORMS = [(name, args) for name, kind, args in ss.battery() if kind == 'one' and '@graph' not in repr(args)]
+TRIED = ('EVAL', 'return redis.pcall(unpack(ARGV))', 0)
 
 
-def writes(rng):
-    key, other, away = 'cap:%d' % rng.randrange(120), 'cap:%d' % rng.randrange(120), 'away:%d' % rng.randrange(20)
+def writes(rng, span=120):
+    key, other, away = 'cap:%d' % rng.randrange(span), 'cap:%d' % rng.randrange(span), 'away:%d' % rng.randrange(20)
     document, free = 'jcap:%d' % rng.randrange(80), 'free:%d' % rng.randrange(20)
     return rng.choice((
         [('HSET', key, *ss.fields(rng, rng.randrange(100)))],
@@ -649,66 +985,77 @@ class Writers(Base):
     def protocol(self, n):
         return 2 if n < 3 else 3
 
-    def stream(self, rng, share, resp):
+    def stream(self, rng, share, mode, resp):
         commands, jobs = [], 0
         while len(commands) < 60:
             if rng.random() < share:
                 name, args = rng.choice(FORMS)
                 commands.append(args)
                 jobs += not refused(name, resp)
-            else:
+            elif mode == 'plain':
                 commands += writes(rng)
+            else:
+                commands += [(*TRIED, *command) for command in writes(rng, 30) if command[0] not in ('MULTI', 'EXEC')]
         return commands, jobs
 
-    def batch(self, c, monitor, roles, rng):
-        before = vs.compute(c)
-        streams = [self.stream(rng, 1 if n % 2 else 0.3, self.protocol(n)) for n in range(len(roles))]
-        for (client, unused), (commands, unused_jobs) in zip(roles, streams):
-            client.send_many(commands)
+    def batch(self, c, monitor, roles, rng, mode):
+        before = vs.compute(c, mode)
+        streams = [self.stream(rng, 1 if n % 2 else 0.3, mode, self.protocol(n)) for n in range(len(roles))]
+        for (client, unused, prefix), (commands, unused_jobs) in zip(roles, streams):
+            client.send_many([(*prefix, *command) for command in commands])
         frames = {}
-        for (client, echo), (commands, unused_jobs) in zip(roles, streams):
+        for (client, echo, prefix), (commands, unused_jobs) in zip(roles, streams):
             raw = vs.Raw(client)
-            frames[vs.peer(client)] = echo, iter([ss.steady(raw.frame()) for unused in commands])
+            frames[vs.peer(client)] = echo, prefix, iter([ss.steady(raw.frame()) for unused in commands])
         order = [(who, argv) for who, argv in vs.monitor_collect(monitor, c) if who in frames]
-        for (client, unused), (commands, unused_jobs) in zip(roles, streams):
+        for (client, unused, unused_prefix), (commands, unused_jobs) in zip(roles, streams):
             sent = [[value if isinstance(value, bytes) else str(value).encode() for value in command] for command in commands]
             self.assertEqual([argv for who, argv in order if who == vs.peer(client)], sent, 'the monitor does not show the commands of a connection as they were sent')
         for who, argv in order:
-            echo, answers = frames[who]
-            echo.send(*argv)
-            self.assertEqual(next(answers), ss.steady(vs.Raw(echo).frame()), 'replayed in the order of the monitor, %r answers differently' % argv[:6])
-        self.assertEqual(self.moved(c, before)[:3], self.jobs(sum(jobs for unused, jobs in streams))[:3])
+            echo, prefix, answers = frames[who]
+            echo.send(*prefix, *argv)
+            self.assertEqual(next(answers), ss.steady(vs.Raw(echo).frame()), 'replayed in the order of the monitor, %r at %r answers differently' % (argv[:6], prefix))
+        self.assertEqual(self.moved(c, before, mode)[:3], self.jobs(sum(jobs for unused, jobs in streams))[:3])
 
-    def expire(self, client, batch):
-        before = info(client, 'stats')
+    def expire(self, client, batch, mode):
+        before, home = self.report(client, 'stats', mode), ss.layout(mode)[1]
         lapses = [('PEXPIRE', 'cap:h%d' % (10 * batch + n), 1) for n in range(5)] + [('HPEXPIRE', 'cap:h%d' % (10 * batch + 5), 1, 'FIELDS', 1, 'title')]
-        client.pipeline(lapses)
+        client.pipeline([(*home, *lapse) for lapse in lapses])
 
         def swept():
-            after = info(client, 'stats')
+            after = self.report(client, 'stats', mode)
             return [int(after[name]) - int(before[name]) for name in ('expired_keys', 'expired_subkeys')] == [5, 1]
         wait_for(swept, 60, 'the sweep of what has expired')
 
-    def check(self, **options):
-        s, c, unused = self.loaded(**options)
-        twin, b, unused = self.loaded(workers=0)
+    def check(self, mode='plain', **options):
+        s, c, readers = self.loaded(mode, **options)
+        twin, b, unused = self.loaded(mode, workers=0)
         rng = vs.seeded(SEED + 7)
-        roles = [(s.client(timeout=120), twin.client(timeout=120)) for unused in range(6)]
-        for n, pair in enumerate(roles):
-            for client in pair:
-                client.call('HELLO', self.protocol(n))
+        reading = ([prefix for unused, prefix in readers] * 3)[-3:]
+        scopes = [prefix for pair in zip(ss.layout(mode)[:3], reading) for prefix in pair]
+        roles = [(s.client(timeout=120), twin.client(timeout=120), prefix) for prefix in scopes]
+        for n, (client, echo, unused) in enumerate(roles):
+            for one in (client, echo):
+                one.call('HELLO', self.protocol(n))
         monitor = self.watched(s, c)
         for batch in range(3):
-            self.batch(c, monitor, roles, rng)
+            self.batch(c, monitor, roles, rng, mode)
             for client in (c, b):
-                self.expire(client, batch)
-        self.assertEqual(c.call('DEBUG', 'DIGEST'), b.call('DEBUG', 'DIGEST'))
+                self.expire(client, batch, mode)
+        self.assertEqual(self.digest(c, mode), self.digest(b, mode))
         requests = [args for unused, args in FORMS]
-        self.assertEqual(ss.exchange(c, requests), ss.exchange(b, requests))
+        for unused, prefix in readers:
+            self.assertEqual(ss.exchange(c, requests, prefix=prefix), ss.exchange(b, requests, prefix=prefix))
         return c
 
     def test_writers_and_readers_of_one_index_replay_in_the_order_of_the_monitor(self):
         self.check()
+
+    def test_writers_and_readers_at_several_labels_replay_in_the_order_of_the_monitor(self):
+        self.check('labels')
+
+    def test_writers_and_readers_of_several_owners_replay_in_the_order_of_the_monitor(self):
+        self.check('owners')
 
     def test_writers_and_readers_of_one_index_replay_in_the_order_of_the_monitor_with_keyspace_workers(self):
         c = self.check(arguments=('--keyspace-threads', '2'))
@@ -746,7 +1093,7 @@ def main(argv=None):
     parser.add_argument('--seed', type=int, default=0, help='seed of the corpus; printed again when a case fails')
     parser.add_argument('--ports', default=os.environ.get('ESKI_SEARCH_PORTS', ''), help='inclusive port range such as 7100-7199; default: ESKI_SEARCH_PORTS, otherwise any free port')
     parser.add_argument('--case', default='*', help='unittest method glob')
-    parser.add_argument('--timeout', type=int, default=900, help='whole-run wall-clock limit in seconds')
+    parser.add_argument('--timeout', type=int, default=1800, help='whole-run wall-clock limit in seconds')
     args = parser.parse_args(argv)
     BINARY = args.server.resolve()
     THREADS = args.compute_threads
@@ -754,7 +1101,7 @@ def main(argv=None):
     if args.timeout <= 0 or not BINARY.is_file() or not 0 <= THREADS <= 64:
         parser.error('a positive timeout, a thread count from 0 through 64 and an existing --server binary are required')
     vs.use_ports(args.ports)
-    suite = chosen((Placement, Order, Twins, Pairs, Changes, Rules, Capacity, Clients, Lifecycle, Expiry, Statistics, Cursors, Writers, Control), args.case)
+    suite = chosen((Placement, Order, Twins, Pairs, Changes, Scoped, Rules, Capacity, Clients, Hidden, Lifecycle, Expiry, Statistics, Cursors, Writers, Control), args.case)
     if suite.countTestCases() == 0:
         parser.error('--case selected no tests')
     return run(suite, args.timeout)

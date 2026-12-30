@@ -22,6 +22,9 @@ def capture(binary, threads, modes, seed):
             server.start()
             readers = ss.load(server.client(), mode, seed)
             found['modes'][mode] = {str(resp): ss.encode(ss.battery_replies(server, readers, resp)) for resp in ss.RESPS}
+            jobs = vs.compute(server.client(), mode)['compute_jobs_submitted']
+            if (jobs > 0) != (threads > 0):
+                raise AssertionError('%s mode: %d searches left the coordinator with %d compute threads' % (mode, jobs, threads))
         finally:
             server.close()
     return found

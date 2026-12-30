@@ -243,6 +243,15 @@ def threshold():
     return int(found.group(1))
 
 
+def smallest_job(mode):
+    if mode == 'plain':
+        return threshold()
+    found = re.search(r'FLAT_LIMIT_DEFAULT\s*::\s*(\d+)', (support.ROOT / 'src/vsettype/grow.odin').read_text())
+    if not found:
+        raise AssertionError('the size of the largest partition without a graph is not named in src/vsettype/grow.odin')
+    return max(threshold(), int(found.group(1)) + 1)
+
+
 def threaded_count(results, missing=(), visible=None):
     floor = threshold()
     if visible is not None and visible < floor:

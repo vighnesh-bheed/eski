@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import random
+import re
 import sys
 import tempfile
 import time
@@ -22,9 +23,15 @@ VDIM = 8
 BATTERY = {"filter": 30, "scored": 15, "knn": 6, "range": 3, "hybrid": 6}
 PADDING = "7777"
 ALLOWED_ERRORS = ("ERR no such key", "ERR source and destination objects are the same", "ERR new objects must be created at the root", "ERR Path", "ERR path",
-                  "WRONGTYPE", "ERR could not perform this operation on a key that doesn't exist")
+                  "WRONGTYPE", "ERR could not perform this operation on a key that doesn't exist", "Existing key has wrong Redis type")
 WAIT = 30
-OPERATOR = ("on", "nopass", "~*", "&*", "+@all", "owner-operator")
+RIGHTS = ("on", "nopass", "~*", "&*", "+@all")
+LEVELS = ("S", "C", "U")
+LOGINS = {"owners": (("keeper", "owner-operator"), ("alice", "owner:alice"), ("bob", "owner:bob")),
+          "labels": (("keeper", "clearance:*"), *((level, "clearance:" + level) for level in LEVELS))}
+SETTINGS = {"owners": ("--owners", "yes"), "labels": ("--label-levels", ",".join(reversed(LEVELS)), "--label-compartments", "A")}
+FLAT = "flat:"
+KEYS_ONLY = {"scored": "filter", "hybrid": "hybrid-keys"}
 
 
 def parse_seeds(text):
@@ -66,6 +73,9 @@ class User:
         self.client = client
         self.extra = False
         self.indexes = {}
+        self.maker = self
+        self.below = []
+        self.allowed = ALLOWED_ERRORS
 
 
 class Run:
@@ -76,9 +86,7 @@ class Run:
         self.folder = folder
         self.failures = failures
         self.rng = random.Random("consistency-%s-%s" % (mode, seed))
-        base = ["--save", "", "--enable-debug-command", "local"]
-        if mode == "owners":
-            base += ["--owners", "yes"]
+        base = ["--save", "", "--enable-debug-command", "local", *SETTINGS.get(mode, ())]
         if args.threads:
             base += ["--keyspace-threads", str(args.threads), "--compute-threads", str(args.threads)]
         self.server = c.Server(args.server, args.port, folder, base)
@@ -92,28 +100,31 @@ class Run:
         self.sample_docs = [c.make_doc(vocabulary, True) for _ in range(60)]
         self.vectors = [c.random_vector(vocabulary) for _ in range(4)]
 
+    def login(self, name):
+        client = c.Client(self.args.port)
+        client.ok("AUTH", name, "x")
+        return client
+
     def start(self):
         pid = self.server.start(["--appendonly", "yes" if self.appendonly else "no"])
         self.counts["server starts"] += 1
         print("  %s seed %d server pid %d" % (self.mode, self.seed, pid), flush=True)
         root = c.Client(self.args.port)
-        if self.mode == "owners":
-            root.ok("ACL", "SETUSER", "keeper", *OPERATOR)
-            for name in ("alice", "bob"):
-                root.ok("ACL", "SETUSER", name, "on", "nopass", "~*", "&*", "+@all", "owner:" + name)
-            self.keeper = c.Client(self.args.port)
-            self.keeper.ok("AUTH", "keeper", "x")
-            clients = []
-            for name in ("alice", "bob"):
-                client = c.Client(self.args.port)
-                client.ok("AUTH", name, "x")
-                clients.append((name, client))
+        if self.mode in LOGINS:
+            for name, rule in LOGINS[self.mode]:
+                root.ok("ACL", "SETUSER", name, *RIGHTS, rule)
             root.close()
+            (_, self.keeper), *clients = [(name, self.login(name)) for name, _ in LOGINS[self.mode]]
         else:
             self.keeper = root
             clients = [("plain", c.Client(self.args.port))]
         if not self.users:
             self.users = [User(name, client) for name, client in clients]
+            if self.mode == "labels":
+                for i, user in enumerate(self.users):
+                    user.maker = self.users[-1]
+                    user.below = self.users[i + 1:]
+                    user.allowed += tuple("INUSE %s in use at %s" % (what, other.name) for other in user.below for what in ("name", "element"))
         else:
             for user, (_, client) in zip(self.users, clients):
                 user.client = client
@@ -126,7 +137,7 @@ class Run:
 
     def stop(self):
         try:
-            if self.args.threads and self.mode == "off":
+            if self.args.threads:
                 self.counts["compute jobs"] += c.compute_jobs(self.keeper)
             self.keeper.send([("SHUTDOWN", "NOSAVE")])
             self.keeper.read()
@@ -162,7 +173,7 @@ class Run:
     def call(self, user, argv, may_fail=True):
         reply = user.client.call(*argv)
         self.counts[argv[0]] += 1
-        if isinstance(reply, c.Error) and not (may_fail and str(reply).startswith(ALLOWED_ERRORS)):
+        if isinstance(reply, c.Error) and not (may_fail and str(reply).startswith(user.allowed)):
             self.failures.add(mode=self.mode, seed=self.seed, phase=self.phase, user=user.name, kind="write",
                               argv=c.shown(argv), problems=["unexpected error reply %s" % reply])
         return reply
@@ -268,25 +279,55 @@ class Run:
                 replies = [self.call(user, argv, argv[0] not in ("MULTI", "EXEC")) for argv in commands]
                 if isinstance(replies[-1], list):
                     for argv, reply in zip(commands[1:-1], replies[-1]):
-                        if isinstance(reply, c.Error) and not str(reply).startswith(ALLOWED_ERRORS):
+                        if isinstance(reply, c.Error) and not str(reply).startswith(user.allowed):
                             self.failures.add(mode=self.mode, seed=self.seed, phase=self.phase, user=user.name,
                                               kind="write", argv=c.shown(argv), problems=["error in EXEC %s" % reply])
                 continue
             for argv in commands:
                 self.call(user, argv)
 
+    def layer(self):
+        for i in self.rng.sample(range(2 * KEYS), KEYS):
+            key = ("doc:%d" if i < KEYS else "jdoc:%d") % (i % KEYS)
+            for user in reversed(self.users):
+                user.client.ok("DEL", key)
+            for user in self.users:
+                if self.rng.random() < 0.3:
+                    continue
+                if user.below and self.rng.random() < 0.2:
+                    self.call(user, ["SET", key, "shadow"])
+                elif i < KEYS:
+                    self.call(user, self.hash_write(user, key))
+                else:
+                    self.call(user, ["JSON.SET", key, "$", c.json_value(c.make_doc(self.rng, user.extra))])
+
+    def writes(self, seconds=False):
+        if self.mode == "labels":
+            self.layer()
+        for user in self.users:
+            self.batch(user, self.args.steps)
+            self.expire_burst(user, seconds)
+
+    def held(self, user, key):
+        if self.mode == "labels":
+            return user.client.ok("LABEL", "OF", key) == user.name.encode()
+        return user.client.ok("EXISTS", key) == 1
+
+    def expired(self):
+        return int(re.search(rb"expired_keys:(\d+)", self.keeper.ok("INFO", "stats")).group(1))
+
     def expire_burst(self, user, seconds=False):
         client = user.client
         keys = sorted({self.rng.choice(["doc:%d", "jdoc:%d"]) % self.rng.randrange(KEYS) for _ in range(8)})
-        keys = [key for key in keys if client.call("EXISTS", key) == 1]
+        keys = [key for key in keys if self.held(user, key)]
         if not keys:
             return
         past, keys = keys[:2], keys[2:]
-        before = client.ok("DBSIZE")
         for key, argv in zip(past, (["EXPIRE", 0], ["PEXPIREAT", 1])):
-            if client.call(argv[0], key, argv[1]) != 1 or client.call("EXISTS", key) != 0:
+            if client.call(argv[0], key, argv[1]) != 1 or self.held(user, key):
                 raise c.Error("%s %s with a past deadline kept the key" % (argv[0], key))
             self.counts["expired by a past deadline"] += 1
+        before = self.expired()
         lazy, active = keys[::2], keys[1::2]
         for i, key in enumerate(keys):
             argv = ["EXPIRE", key, 1] if seconds and i == len(keys) - 1 else ["PEXPIRE", key, 1]
@@ -296,8 +337,8 @@ class Run:
         self.counts["expired lazily"] += len(lazy)
         self.counts["expired actively"] += len(active)
         for key in lazy:
-            wait_until(lambda: client.call("EXISTS", key) == 0, "lazy expiry of %s" % key)
-        wait_until(lambda: client.call("DBSIZE") <= before - len(keys) - len(past), "active expiry of %s" % active)
+            wait_until(lambda: not self.held(user, key), "lazy expiry of %s" % key)
+        wait_until(lambda: self.expired() >= before + len(keys), "active expiry of %s" % active)
 
     def battery(self, user):
         rng = random.Random("battery-%s-%s" % (self.seed, user.extra))
@@ -368,8 +409,9 @@ class Run:
     def differ(self, left, right):
         problems = []
         for (kind, argv, a), (_, _, b) in zip(left, right):
-            if kind in ("aggregate", "info") or a[0] == "error" or b[0] == "error":
-                if a != b:
+            failed = any(isinstance(side, tuple) and side[:1] == ("error",) for side in (a, b))
+            if kind in ("aggregate", "info") or failed:
+                if failed or a != b:
                     problems.append({"argv": c.shown(argv), "left": repr(a)[:600], "right": repr(b)[:600]})
                 continue
             total_a, rows_a = a
@@ -402,24 +444,61 @@ class Run:
             battery = self.battery(user)
             for storage, live in (("hash", "lh"), ("json", "lj")):
                 if live not in [n.decode() for n in user.client.ok("FT._LIST")]:
-                    self.create(user, live, storage)
+                    self.create(user.maker, live, storage)
                     self.counts["live index recreated after a flush"] += 1
                 twin = "twin_" + live
-                self.create(user, twin, storage)
+                self.create(user.maker, twin, storage)
                 wait_until(lambda: int(info_map(user.client.ok("FT.INFO", twin))[b"indexing"]) == 0,
                            "the initial scan of %s" % twin)
                 left = self.answers(user, live, battery)
                 right = self.answers(user, twin, battery)
-                user.client.ok("FT.DROPINDEX", twin)
+                user.maker.client.ok("FT.DROPINDEX", twin)
                 problems = self.differ(left, right)
                 self.counts["twin comparisons"] += 1
                 self.counts["twin queries"] += len(left)
                 if problems:
                     self.failures.add(mode=self.mode, seed=self.seed, phase=label, user=user.name, kind="twin",
                                       index=live, problems=problems[:6], differing=len(problems))
+                if self.mode == "labels":
+                    self.view_check(user, live, storage, battery, left)
                 snapshot[user.name, live] = left
             snapshot[user.name, "vector sets"] = self.vector_state(user)
         return snapshot
+
+    def view(self, user, prefix, kind):
+        keys = [prefix + name for name in (*map(str, range(KEYS)), *("pad%d" % i for i in range(self.args.padding)))]
+        seen = {}
+        for key, copies in zip(keys, self.keeper.pipeline([["LABEL", "COPIES", key] for key in keys])):
+            held = {label.decode(): value for label, value in copies}
+            holder = next((other for other in (user, *user.below) if other.name in held), None)
+            if holder is not None and held[holder.name] == kind:
+                seen[key] = holder
+            self.counts["names held at several labels"] += len(held) > 1
+        return seen
+
+    def view_check(self, user, live, storage, battery, left):
+        prefix, kind = ("doc:", b"hash") if storage == "hash" else ("jdoc:", b"ReJSON-RL")
+        maker = user.maker
+        seen = self.view(user, prefix, kind)
+        for key, holder in seen.items():
+            maker.client.ok("RESTORE", FLAT + key, 0, holder.client.ok("DUMP", key))
+        maker.client.ok(*c.create_command("flat", storage, FLAT + prefix, self.schema(storage, maker)))
+
+        def keyed(answers):
+            rows = []
+            for shape, argv, answer in answers:
+                if shape not in ("aggregate", "info") and answer[0] != "error":
+                    answer = (answer[0], {key.removeprefix(FLAT): value for key, value in answer[1].items()})
+                if shape != "info":
+                    rows.append((KEYS_ONLY.get(shape, shape), argv, answer))
+            return rows
+        problems = self.differ(keyed(left), keyed(self.answers(maker, "flat", battery)))
+        maker.client.ok("FT.DROPINDEX", "flat")
+        maker.client.pipeline([["DEL", FLAT + key] for key in seen])
+        self.counts["view comparisons"] += 1
+        if problems:
+            self.failures.add(mode=self.mode, seed=self.seed, phase=self.phase, user=user.name, kind="view",
+                              index=live, problems=problems[:6], differing=len(problems))
 
     def vector_state(self, user):
         client = user.client
@@ -473,16 +552,13 @@ class Run:
         try:
             self.phase = "writes"
             for user in self.users:
-                self.create_live(user)
-                self.pad(user)
-            for user in self.users:
-                self.batch(user, steps)
-                self.expire_burst(user, seconds=True)
+                if user.maker is user:
+                    self.create_live(user)
+                    self.pad(user)
+            self.writes(seconds=True)
             self.twin_check("after writes")
 
-            for user in self.users:
-                self.batch(user, steps)
-                self.expire_burst(user)
+            self.writes()
             before = self.twin_check("before DEBUG RELOAD")
             self.keeper.ok("DEBUG", "RELOAD")
             self.counts["DEBUG RELOAD"] += 1
@@ -491,13 +567,12 @@ class Run:
             self.phase = "alter"
             for user in self.users:
                 user.extra = True
-                user.client.ok("FT.ALTER", "lh", "SCHEMA", "ADD", "extra", "TEXT", "NOSTEM")
-                user.client.ok("FT.ALTER", "lj", "SCHEMA", "ADD", "$.extra", "AS", "extra", "TEXT", "NOSTEM")
-                self.counts["FT.ALTER"] += 2
+                if user.maker is user:
+                    user.client.ok("FT.ALTER", "lh", "SCHEMA", "ADD", "extra", "TEXT", "NOSTEM")
+                    user.client.ok("FT.ALTER", "lj", "SCHEMA", "ADD", "$.extra", "AS", "extra", "TEXT", "NOSTEM")
+                    self.counts["FT.ALTER"] += 2
             self.twin_check("after FT.ALTER")
-            for user in self.users:
-                self.batch(user, steps)
-                self.expire_burst(user)
+            self.writes()
             before = self.twin_check("before snapshot restart")
             self.keeper.ok("SAVE")
             self.stop()
@@ -508,9 +583,7 @@ class Run:
             self.keeper.ok("CONFIG", "SET", "appendonly", "yes")
             self.appendonly = True
             self.wait_rewrite()
-            for user in self.users:
-                self.batch(user, steps)
-                self.expire_burst(user)
+            self.writes()
             before = self.twin_check("before append-only restart")
             self.stop()
             dump = self.folder / "dump.rdb"
@@ -520,22 +593,25 @@ class Run:
             self.same_state(before, self.twin_check("after append-only restart"), "append-only restart")
 
             self.phase = "flush"
+            if self.mode == "labels":
+                self.layer()
             for user in self.users:
                 self.batch(user, steps // 2)
-                others = {other.name: self.answers(other, "lh", self.battery(other)) for other in self.users if other is not user}
+                others = {other: self.answers(other, "lh", self.battery(other)) for other in self.users
+                          if other is not user and user not in other.below}
                 user.client.ok("FLUSHDB")
                 self.counts["FLUSHDB"] += 1
                 if "lh" not in [n.decode() for n in user.client.ok("FT._LIST")]:
-                    self.create_live(user)
+                    self.create_live(user.maker)
                     self.counts["live index recreated after a flush"] += 1
-                self.pad(user)
-                for other in self.users:
-                    if other is not user:
-                        problems = self.differ(others[other.name], self.answers(other, "lh", self.battery(other)))
-                        self.counts["other user unchanged by a flush"] += 1
-                        if problems:
-                            self.failures.add(mode=self.mode, seed=self.seed, phase="FLUSHDB of %s" % user.name,
-                                              user=other.name, kind="flush", problems=problems[:6], differing=len(problems))
+                if user.maker is user:
+                    self.pad(user)
+                for other, seen in others.items():
+                    problems = self.differ(seen, self.answers(other, "lh", self.battery(other)))
+                    self.counts["other user unchanged by a flush"] += 1
+                    if problems:
+                        self.failures.add(mode=self.mode, seed=self.seed, phase="FLUSHDB of %s" % user.name,
+                                          user=other.name, kind="flush", problems=problems[:6], differing=len(problems))
                 self.batch(user, steps // 2)
             self.twin_check("after FLUSHDB")
             before = self.twin_check("before final DEBUG RELOAD")
@@ -544,7 +620,7 @@ class Run:
         finally:
             if self.server.alive():
                 self.stop()
-        if self.args.threads and self.mode == "off" and not self.counts["compute jobs"]:
+        if self.args.threads and not self.counts["compute jobs"]:
             self.failures.add(mode=self.mode, seed=self.seed, phase=self.phase, kind="jobs",
                               problems=["no search ran on a compute worker; --padding makes the indexes large enough for them"])
         return self.counts
@@ -557,7 +633,7 @@ def main():
     parser.add_argument("--seeds", type=parse_seeds, default=parse_seeds("1-4"), help="seed range low-high")
     parser.add_argument("--steps", type=int, default=200, help="random operations per user and phase")
     parser.add_argument("--large", action="store_true", help="use seeds 1-12 and 800 operations per phase")
-    parser.add_argument("--modes", default="off,owners", help="comma-separated modes: off, owners")
+    parser.add_argument("--modes", default="off,labels,owners", help="comma-separated modes: off, labels, owners")
     parser.add_argument("--threads", type=int, default=0, help="keyspace and compute threads of the server, 0 through 64")
     parser.add_argument("--padding", type=int, default=0, help="further documents in every index that no write touches")
     parser.add_argument("--out", type=Path, help="empty output directory")
@@ -569,8 +645,8 @@ def main():
     if args.large:
         args.seeds, args.steps = parse_seeds("1-12"), 800
     modes = [m for m in args.modes.split(",") if m]
-    if not modes or set(modes) - {"off", "owners"}:
-        parser.error("modes are off and owners")
+    if not modes or set(modes) - {"off", *LOGINS}:
+        parser.error("modes are off, labels and owners")
     if args.port and not 1024 <= args.port <= 65535:
         parser.error("choose a non-privileged loopback port, or 0 for any free one")
     args.port = args.port or c.free_port(0)

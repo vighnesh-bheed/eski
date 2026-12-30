@@ -36,35 +36,47 @@ class Gated:
 
     def leave_open(self, s):
         if self.alive(s):
-            self.gate(s.client(), 'OPEN')
+            self.gate(s.client(), 'OPEN', mode=s.mode)
 
-    def gate(self, c, *words):
-        return c.call('DEBUG', 'SEARCH-GATE', *words)
+    def gate(self, c, *words, mode='plain'):
+        return c.call(*vs.top(mode), 'DEBUG', 'SEARCH-GATE', *words)
 
     def hold(self, c, asker, request, at=1):
         self.gate(c, 'CLOSE', at)
         asker.send(*request)
         wait_for(lambda: self.gate(c, 'HELD') == 1, 60, 'a worker to stop inside the query')
 
-    def answer(self, asker):
-        return ss.steady(vs.Raw(asker).frame())
 
-
-class Held(Gated, search.Changes):
+class Holding(Gated):
     workers = 1
 
-    def during(self, s, requests, events, touches=True):
-        askers, other = [s.client(timeout=120) for unused in requests], s.client(timeout=120)
-        vs.warm([*askers, other])
-        self.gate(other, 'CLOSE')
-        for asker, request in zip(askers, requests):
+    def during(self, s, requests, events, touches=True, login=()):
+        askers, [other] = self.callers(s, len(requests), *login), self.callers(s, 1)
+
+        def held():
+            return self.gate(other, 'HELD', mode=s.mode)
+        self.gate(other, 'CLOSE', mode=s.mode)
+        askers[0].send(*requests[0])
+        wait_for(lambda: held() == 1, 60, 'the first search to stop inside its query')
+        for asker, request in zip(askers[1:], requests[1:]):
             asker.send(*request)
-        wait_for(lambda: self.gate(other, 'HELD') == 1 and vs.compute(other)['compute_jobs_pending'] == len(requests), 60, 'one search inside its query and the others behind it')
+        wait_for(lambda: vs.compute(other, s.mode)['compute_jobs_pending'] == len(requests), 60, 'the other searches to wait behind it')
         done = other.pipeline(events)
-        self.assertEqual(self.gate(other, 'HELD'), 0 if touches else 1)
+        if touches is None:
+            wait_for(lambda: held() == 0, 60, 'the worker to leave the query')
+        else:
+            self.assertEqual(held(), 0 if touches else 1)
         if not touches:
-            self.gate(other, 'OPEN')
-        return [self.answer(asker) for asker in askers], done
+            self.gate(other, 'OPEN', mode=s.mode)
+        return self.answers(askers), done
+
+
+class Held(Holding, search.Changes):
+    pass
+
+
+class HeldScoped(Holding, search.Scoped):
+    turns = 2
 
 
 class Gate(Gated, search.Jobs):
@@ -163,6 +175,23 @@ class Gate(Gated, search.Jobs):
                 self.assertEqual(self.moved(c, before), [1, 0, 1, 0, 0, 0, 0])
         self.untold(c, monitor)
 
+    def test_a_login_deleted_just_before_its_jobs_end_gets_no_reply_and_inserts_nothing(self):
+        s, c, unused = self.loaded(workers=1, arguments=search.LOGGED)
+        rng = vs.seeded(search.SEED)
+        c.call('ACL', 'SETUSER', 'reader', *search.ANYONE)
+        vs.fill(c, (), 'set', rng, 4, vs.threshold())
+        leavers = self.callers(s, 2, *search.LOGIN)
+        monitor = self.watched(s, c)
+        before = vs.compute(c)
+        self.hold(c, leavers[0], SEARCHED)
+        leavers[1].send(*vs.vadd((), 'set', rng, 4, 'late', 'CAS'))
+        wait_for(lambda: vs.compute(c)['compute_jobs_pending'] == 2, 60, 'the insertion to wait behind the search')
+        self.assertEqual(c.pipeline([('ACL', 'DELUSER', 'reader'), ('DEBUG', 'SEARCH-GATE', 'OPEN'), search.LINGER]), [1, 'OK', 'OK'])
+        self.assertEqual(self.answers(leavers), [None, None])
+        self.assertEqual(self.moved(c, before), [2, 0, 2, 0, 0, 0, 0])
+        self.untold(c, monitor)
+        self.assertEqual(c.call('VCARD', 'set'), vs.threshold())
+
     def test_a_closed_connection_keeps_its_search_until_the_worker_is_done(self):
         s, c, unused = self.loaded(workers=1)
         leaver = s.client(timeout=120)
@@ -234,9 +263,9 @@ def main(argv=None):
     parser.add_argument('--seed', type=int, default=0, help='seed of the corpus; printed again when a case fails')
     parser.add_argument('--ports', default=os.environ.get('ESKI_SEARCH_PORTS', ''), help='inclusive port range such as 7100-7199; default: ESKI_SEARCH_PORTS, otherwise any free port')
     parser.add_argument('--case', default='*', help='unittest method glob')
-    parser.add_argument('--timeout', type=int, default=900, help='wall-clock limit of the tests in seconds, without the builds')
+    parser.add_argument('--timeout', type=int, default=1800, help='wall-clock limit of the tests in seconds, without the builds')
     args = parser.parse_args(argv)
-    suite = search.chosen((Gate, Held, AuditedPairs, AuditedWriters), args.case)
+    suite = search.chosen((Gate, Held, HeldScoped, AuditedPairs, AuditedWriters), args.case)
     if args.timeout <= 0 or suite.countTestCases() == 0:
         parser.error('a positive timeout and a --case that selects a test are required')
     vs.use_ports(args.ports)
@@ -244,7 +273,7 @@ def main(argv=None):
     for tool in ('tools/build_lua.sh', 'tools/build_diagnostics.sh'):
         subprocess.run(['bash', tool, 'release'], check=True, cwd=ROOT, stdout=subprocess.DEVNULL, timeout=600)
     with tempfile.TemporaryDirectory(prefix='eski-search-gate-') as scratch:
-        Gate.binary = Held.binary = build(args.odin, 'ESKI_SEARCH_GATE', Path(scratch) / 'eski-gate')
+        Gate.binary = Held.binary = HeldScoped.binary = build(args.odin, 'ESKI_SEARCH_GATE', Path(scratch) / 'eski-gate')
         Gate.audit = AuditedPairs.binary = AuditedWriters.binary = build(args.odin, 'SEARCH_JOB_AUDIT', Path(scratch) / 'eski-audit')
         return search.run(suite, args.timeout)
 
