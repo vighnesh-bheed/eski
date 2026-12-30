@@ -4238,7 +4238,7 @@ OWN_DEFAULTS = {"syslog-ident": (b"eski", b"redis")}
 assert sorted(OWN_DEFAULTS) == ["syslog-ident"], "only syslog-ident carries Eski's own default; every other parameter must match the reference byte for byte"
 COMPUTE_DEFAULTS = {"compute-threads": str(int(sys.argv[5])).encode(), "compute-max-memory": b"134217728"}
 COMPUTE_INFO = ("compute_threads_configured", "compute_threads_active", "compute_jobs_pending", "compute_memory_reserved",
-                "compute_jobs_submitted", "compute_jobs_completed", "compute_jobs_cancelled", "compute_sync_fallbacks", "compute_worker_nanoseconds")
+                "compute_jobs_submitted", "compute_jobs_completed", "compute_jobs_cancelled", "compute_jobs_redone", "compute_sync_fallbacks", "compute_worker_nanoseconds")
 KEYSPACE_DEFAULTS = {"keyspace-threads": str(int(sys.argv[4])).encode(), "keyspace-max-memory": b"134217728"}
 LUA_DEFAULTS = {"lua-max-memory": b"9223372036854775807", "lua-max-output": b"536870912",
                 "lua-max-bridge-memory": b"9223372036854775807", "lua-max-cache-memory": b"9223372036854775807"}
@@ -8404,7 +8404,7 @@ CMDS
 			printf 'CONFIG SET slowlog-log-slower-than 10000\nCONFIG SET slowlog-max-len 128\nCONFIG SET latency-monitor-threshold 0\nCONFIG SET latency-tracking yes\nFLUSHALL\nSLOWLOG RESET\nLATENCY RESET\nCONFIG RESETSTAT\n' | ref_pipe >/dev/null
 		}
 		info_layout() {
-			docker exec "$CLI_CONTAINER" redis-cli -p "$1" info "${@:2}" 2>&1 | tr -d '\r' | awk -F: -v keep=" $info_stat_values " -v extra=" eski_version compute_threads_configured compute_threads_active compute_jobs_pending compute_memory_reserved compute_jobs_submitted compute_jobs_completed compute_jobs_cancelled compute_sync_fallbacks compute_worker_nanoseconds keyspace_threads_configured keyspace_threads_active keyspace_jobs_pending keyspace_memory_used keyspace_records keyspace_jobs_submitted keyspace_jobs_completed keyspace_gets keyspace_sets keyspace_sync_fallbacks keyspace_inline keyspace_barriers keyspace_worker_signals keyspace_worker_nanoseconds " '/^#/ || $0 == "" { print; next } index(extra, " " $1 " ") || $1 ~ /^(cmdstat_|errorstat_|latency_percentiles_usec_)/ { next } index(keep, " " $1 " ") { print; next } { print $1 }'
+			docker exec "$CLI_CONTAINER" redis-cli -p "$1" info "${@:2}" 2>&1 | tr -d '\r' | awk -F: -v keep=" $info_stat_values " -v extra=" eski_version compute_threads_configured compute_threads_active compute_jobs_pending compute_memory_reserved compute_jobs_submitted compute_jobs_completed compute_jobs_cancelled compute_jobs_redone compute_sync_fallbacks compute_worker_nanoseconds keyspace_threads_configured keyspace_threads_active keyspace_jobs_pending keyspace_memory_used keyspace_records keyspace_jobs_submitted keyspace_jobs_completed keyspace_gets keyspace_sets keyspace_sync_fallbacks keyspace_inline keyspace_barriers keyspace_worker_signals keyspace_worker_nanoseconds " '/^#/ || $0 == "" { print; next } index(extra, " " $1 " ") || $1 ~ /^(cmdstat_|errorstat_|latency_percentiles_usec_)/ { next } index(keep, " " $1 " ") { print; next } { print $1 }'
 		}
 		info_headers() {
 			docker exec "$CLI_CONTAINER" redis-cli -p "$1" info "${@:2}" 2>&1 | tr -d '\r' | grep '^#'

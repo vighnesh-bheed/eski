@@ -1,0 +1,477 @@
+package main
+
+import "base:intrinsics"
+import "base:runtime"
+import cp "compute"
+import dt "doctable"
+import fi "ftindex"
+import fq "ftquery"
+import ow "owner"
+import "retrieve"
+
+SEARCH_JOB_AUDIT :: #config(SEARCH_JOB_AUDIT, false)
+
+SEARCH_JOB_SLACK :: 64 * 1024
+
+Search_Memo :: struct {
+	ready:       bool,
+	problem:     fi.Error,
+	query_error: fq.Error,
+	result:      fi.Result,
+}
+
+Search_Task :: struct {
+	using base: Compute_Task,
+	arena:      cp.Arena,
+	plan:       Search_Walk_Plan,
+	memos:      []Search_Memo,
+	view:       fi.Execution_View,
+	keys:       map[string]bool,
+	dialects:   bit_set[1 ..= 4],
+	timeout:    u64,
+	deadline:   u64,
+	checks:     u64,
+	reading:    bool,
+	expired:    bool,
+	taken:      bool,
+	missed:     bool,
+}
+
+Search_Job_Event :: enum u8 {
+	Withdrawn,
+	Waited,
+	Answered,
+	Missed,
+}
+
+#assert(offset_of(Search_Task, base) == 0)
+#assert(intrinsics.type_struct_field_count(fi.Result) == 12)
+
+search_commit_task: ^Search_Task
+search_reading: int
+
+Search_Gate :: struct {
+	at:      int,
+	seen:    int,
+	entered: u32,
+	release: u32,
+}
+
+search_gate: ^Search_Gate
+search_job_events: [Search_Job_Event]int
+search_job_work: [cp.CAPACITY]Search_Walk_Work
+
+when ODIN_TEST {
+	@(private = "file")
+	search_gate_hold :: proc "contextless" (task: ^Search_Task) -> bool {
+		gate := intrinsics.atomic_load_explicit(&search_gate, .Acquire)
+		if gate == nil || intrinsics.atomic_add_explicit(&gate.seen, 1, .Acq_Rel) + 1 != gate.at {
+			return false
+		}
+		intrinsics.atomic_store_explicit(&gate.entered, 1, .Release)
+		for intrinsics.atomic_load_explicit(&gate.release, .Acquire) == 0 && !cp.cancelled(&task.job) {
+			intrinsics.cpu_relax()
+		}
+		return true
+	}
+}
+
+@(private = "file")
+search_job_note :: #force_inline proc "contextless" (event: Search_Job_Event) {
+	when ODIN_TEST {
+		search_job_events[event] += 1
+	}
+}
+
+search_threads_install :: proc() {
+	if compute_threads > 0 || ODIN_DEBUG {
+		intrinsics.volatile_store(&fi.write_hook, search_write_hook)
+	}
+}
+
+search_write_hook :: proc(ix: ^fi.Index) {
+	if vset_role != .Coordinator {
+		if refusal := search_foreign_refusal(); refusal != "" {
+			store_fatal(refusal)
+		}
+		return
+	}
+	if search_reading == 0 {
+		return
+	}
+	search_quiesce(ix)
+}
+
+search_foreign_refusal :: proc "contextless" () -> string {
+	if vset_role == .Worker {
+		return "a search index write ran on a compute worker"
+	}
+	if intrinsics.atomic_load_explicit(&search_reading, .Acquire) != 0 {
+		return "a search index was changed off the coordinator while a search read one"
+	}
+	return ""
+}
+
+@(private = "file")
+search_pin :: proc(task: ^Search_Task) {
+	task.reading = true
+	intrinsics.atomic_add_explicit(&search_reading, 1, .Release)
+}
+
+search_pin_intact :: proc(task: ^Search_Task) -> bool {
+	when ODIN_DEBUG {
+		if task.reading {
+			for walk in task.plan.walks {
+				for part in walk.parts {
+					if part.data.serial != part.serial || part.data.version != part.version {
+						return false
+					}
+				}
+			}
+		}
+	}
+	return true
+}
+
+@(private = "file")
+search_unpin :: proc(task: ^Search_Task) {
+	if !search_pin_intact(task) {
+		store_fatal("a search index changed while a search read it")
+	}
+	task.reading = false
+	intrinsics.atomic_sub_explicit(&search_reading, 1, .Release)
+}
+
+@(private = "file")
+search_halt :: proc(task: ^Search_Task) {
+	if cp.withdraw(&compute_pool, &task.job) {
+		search_job_note(.Withdrawn)
+	} else if cp.reading(&task.job) {
+		cp.cancel(&task.job)
+	}
+}
+
+search_settle :: proc(task: ^Search_Task) {
+	if !task.reading {
+		return
+	}
+	start := mono_now()
+	if cp.reading(&task.job) {
+		search_halt(task)
+		if cp.reading(&task.job) {
+			search_job_note(.Waited)
+			cp.wait_done(&compute_pool, &task.job)
+		}
+	}
+	search_unpin(task)
+	compute_settle_ticks += mono_now() - start
+}
+
+@(private = "file")
+search_job_reads :: proc(base: ^Compute_Task, ix: ^fi.Index) -> ^Search_Task {
+	if base == nil || base.kind != .Search {
+		return nil
+	}
+	task := cast(^Search_Task)base
+	return task if task.reading && fi.view_includes(task.view.indexes, ix) else nil
+}
+
+search_quiesce :: proc(ix: ^fi.Index) {
+	for base in compute_tasks {
+		if task := search_job_reads(base, ix); task != nil && cp.reading(&task.job) {
+			search_halt(task)
+		}
+	}
+	for base in compute_tasks {
+		if task := search_job_reads(base, ix); task != nil {
+			search_settle(task)
+		}
+	}
+}
+
+search_job_open :: proc(c: ^Conn, argv: [][]u8) -> ^Search_Task {
+	if labels_on || c.compute != nil || c.kind != .Redis {
+		return nil
+	}
+	index := search_find(string(argv[1]), ow.SHARED_BOTTOM)
+	if index == nil {
+		return nil
+	}
+	part := index.partitions[ow.SHARED_BOTTOM]
+	if part == nil || dt.count(&part.data.docs) < SEARCH_THREAD_MIN_DOCUMENTS || !compute_admits(c) {
+		return nil
+	}
+	total, sized := compute_pages(u128(size_of(Search_Task)) + vset_argv_bytes(argv))
+	if !sized {
+		compute_fallbacks += 1
+		return nil
+	}
+	block := mem_alloc(total)
+	if block == nil {
+		compute_fallbacks += 1
+		return nil
+	}
+	region := block[:total]
+	task := cast(^Search_Task)raw_data(region)
+	task^ = Search_Task{}
+	task.kind = .Search
+	task.region = region
+	task.dialects = index.dialects
+	offset := size_of(Search_Task)
+	task.argv = vset_copy_argv(region, &offset, argv)
+	return task
+}
+
+search_job_abandon :: proc(task: ^Search_Task) {
+	cp.arena_destroy(&task.arena)
+	region := task.region
+	mem_free(raw_data(region))
+}
+
+search_job_admit :: proc(c: ^Conn, task: ^Search_Task, view: ^Search_Query_View, timeout_ms: Maybe(i64), route: Search_Route) -> bool {
+	if route != .Eligible {
+		return false
+	}
+	task.memos = make([]Search_Memo, len(task.plan.walks), cp.arena_allocator(&task.arena))
+	task.keys = view.state.keys
+	task.view = {indexes = view.view.indexes, ctx = task, timed_out = search_job_sampled, timed_out_now = search_job_reached, screened = view.view.screened}
+	if task.keys != nil {
+		task.view.accept = search_job_accept
+	}
+	task.timeout = u64(timeout_ms.? or_else ft_config_numbers[.Timeout])
+	task.plan.index.dialects = task.dialects
+	bytes := u128(len(task.region)) + u128(task.arena.held) + SEARCH_JOB_SLACK
+	for &walk in task.plan.walks {
+		if !walk.optional {
+			bytes += fi.execute_bytes(walk.parts[walk.ordinal].data, walk.parsed, &walk.options)
+		}
+	}
+	reserved, pooled := compute_route(bytes)
+	compute_bind(c, task)
+	if pooled {
+		task.reserved = reserved
+		task.arena.limit = reserved - len(task.region)
+		task.job.procedure = search_worker
+		task.job.data = task
+		search_pin(task)
+		if !task.arena.spent && cp.submit(&compute_pool, &task.job) {
+			compute_admitted(c, task)
+			return true
+		}
+		search_unpin(task)
+		task.reserved = 0
+		compute_fallbacks += 1
+	}
+	cp.arena_destroy(&task.arena)
+	task.plan = {}
+	task.memos = nil
+	task.keys = nil
+	task.view = {}
+	compute_coordinate(c, task)
+	return true
+}
+
+search_worker :: proc "contextless" (job: ^cp.Job) {
+	context = runtime.default_context()
+	task := cast(^Search_Task)job.data
+	context.allocator = cp.arena_allocator(&task.arena)
+	context.temp_allocator = context.allocator
+	when ODIN_TEST {
+		search_walk_work_take()
+	}
+	if task.timeout > 0 {
+		start := mono_posix_ns()
+		task.deadline = start + min(task.timeout, (max(u64) - start) / 1_000_000) * 1_000_000
+	}
+	for &walk, at in task.plan.walks {
+		if !walk.optional && !task.arena.spent && !cp.cancelled(job) {
+			search_job_walk(task, &walk, &task.memos[at])
+		}
+	}
+	when ODIN_TEST {
+		search_job_work[task.slot] = search_walk_work_take()
+	}
+}
+
+@(private = "file")
+search_job_walk :: proc(task: ^Search_Task, walk: ^Search_Walk_Request, memo: ^Search_Memo) {
+	options := walk.options
+	options.view = &task.view
+	memo.result, memo.problem, memo.query_error = fi.execute(walk.parts[walk.ordinal].data, walk.parsed, options)
+	if memo.problem == .None && task.deadline != 0 && mono_posix_ns() >= task.deadline {
+		memo.problem = .Timeout
+	}
+	memo.ready = memo.problem != .Out_Of_Memory && !task.arena.spent && !cp.cancelled(&task.job)
+}
+
+search_job_accept :: proc(ctx: rawptr, data: ^fi.Index, id: u32, key: string) -> bool {
+	task := cast(^Search_Task)ctx
+	return task.keys[key]
+}
+
+search_job_reached :: proc(ctx: rawptr) -> bool {
+	task := cast(^Search_Task)ctx
+	if task.expired || task.arena.spent || cp.cancelled(&task.job) {
+		task.expired = true
+		return true
+	}
+	if task.deadline == 0 {
+		return false
+	}
+	search_work_note(.Clock_Reads)
+	task.expired = mono_posix_ns() >= task.deadline
+	return task.expired
+}
+
+search_job_sampled :: proc(ctx: rawptr) -> bool {
+	task := cast(^Search_Task)ctx
+	if task.deadline != 0 {
+		search_work_note(.Deadline_Checks)
+	}
+	when ODIN_TEST {
+		if search_gate_hold(task) {
+			return search_job_reached(ctx)
+		}
+	}
+	if task.expired || task.arena.spent {
+		return true
+	}
+	due := task.checks % SEARCH_DEADLINE_STRIDE == 0
+	task.checks += 1
+	if due || search_order_whole() {
+		return search_job_reached(ctx)
+	}
+	return false
+}
+
+@(private = "file")
+search_job_credit :: proc "contextless" (task: ^Search_Task) -> u64 {
+	return task.own + compute_worker_ticks(task)
+}
+
+search_commit :: proc(c: ^Conn, base: ^Compute_Task) {
+	task := cast(^Search_Task)base
+	search_settle(task)
+	saved := search_commit_task
+	search_commit_task = task
+	compute_rerun(c, base)
+	search_commit_task = saved
+	if task.taken {
+		compute_settle_ticks += search_job_credit(task)
+	}
+	if task.missed {
+		compute_redone += 1
+	}
+}
+
+search_commit_take :: proc(c: ^Conn) -> ^Search_Task {
+	task := search_commit_task
+	if task == nil || task.client_id != c.id {
+		return nil
+	}
+	search_commit_task = nil
+	task.taken = true
+	compute_settle_ticks -= search_job_credit(task)
+	return task
+}
+
+search_task_release :: proc(base: ^Compute_Task) {
+	task := cast(^Search_Task)base
+	search_settle(task)
+	cp.arena_destroy(&task.arena)
+}
+
+search_memo_find :: proc(walker: ^Search_Walker, walk: ^Search_Walk_Request) -> ^Search_Memo {
+	task := walker.task
+	if walk.kind == .Highlight || walker.next >= len(task.memos) {
+		return nil
+	}
+	planned := &task.plan.walks[walker.next]
+	memo := &task.memos[walker.next]
+	walker.next += 1
+	if !memo.ready || !search_walk_inputs_same(&task.plan, walker.plan) || !search_walk_same(planned, walk) || !search_walk_same_parsed(planned.parsed, walk.parsed) {
+		task.missed = true
+		search_job_note(.Missed)
+		return nil
+	}
+	memo.ready = false
+	search_job_note(.Answered)
+	when ODIN_TEST {
+		search_walk_work_carry(search_job_work[task.slot])
+		search_job_work[task.slot] = {}
+	}
+	return memo
+}
+
+search_memo_take :: proc(memo: ^Search_Memo, data: ^fi.Index, parsed: ^fq.Parsed, options: fi.Execute_Options) -> (fi.Result, fi.Error, fq.Error) {
+	when SEARCH_JOB_AUDIT {
+		again: Search_Memo
+		again.result, again.problem, again.query_error = fi.execute(data, parsed, options)
+		if memo.problem != .Timeout && again.problem != .Timeout && !search_memo_same(memo, &again) {
+			store_fatal("search job audit: a worker and the coordinator disagree about a walk")
+		}
+		fi.result_destroy(&again.result)
+	}
+	return memo.result, memo.problem, memo.query_error
+}
+
+search_memo_same :: proc(a, b: ^Search_Memo) -> bool {
+	if a.problem != b.problem || a.query_error != b.query_error {
+		return false
+	}
+	x, y := &a.result, &b.result
+	if x.total != y.total || x.knn != y.knn || x.knn_field != y.knn_field || x.knn_alias != y.knn_alias || x.truncated != y.truncated || x.ordered != y.ordered {
+		return false
+	}
+	if len(x.hits) != len(y.hits) || len(x.yields) != len(y.yields) || len(x.matches) != len(y.matches) || len(x.explanations) != len(y.explanations) {
+		return false
+	}
+	for hit, i in x.hits {
+		other := y.hits[i]
+		if hit.doc != other.doc || transmute(u64)hit.score != transmute(u64)other.score || transmute(u64)hit.distance != transmute(u64)other.distance {
+			return false
+		}
+	}
+	for yield, i in x.yields {
+		other := y.yields[i]
+		if yield.alias != other.alias || yield.field != other.field || len(yield.hits) != len(other.hits) {
+			return false
+		}
+		for hit, at in yield.hits {
+			if hit.doc != other.hits[at].doc || transmute(u64)hit.distance != transmute(u64)other.hits[at].distance {
+				return false
+			}
+		}
+	}
+	for id, words in x.matches {
+		others, found := y.matches[id]
+		if !found || len(words) != len(others) {
+			return false
+		}
+		for word, i in words {
+			if word != others[i] {
+				return false
+			}
+		}
+	}
+	for id, explanation in x.explanations {
+		other, found := y.explanations[id]
+		if !found || !search_memo_same_explanation(explanation, other) {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+search_memo_same_explanation :: proc(a, b: retrieve.Explanation) -> bool {
+	if a.text != b.text || len(a.children) != len(b.children) {
+		return false
+	}
+	for child, i in a.children {
+		if !search_memo_same_explanation(child, b.children[i]) {
+			return false
+		}
+	}
+	return true
+}

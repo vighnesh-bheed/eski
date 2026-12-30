@@ -293,7 +293,7 @@ vset_task_release :: proc(task: ^Compute_Task) {
 	case .Vadd_Cas:
 		t := cast(^Vset_Cas_Task)task
 		vt.cas_discard(&t.plan)
-	case .Lcs:
+	case .Lcs, .Search:
 	}
 }
 
@@ -702,20 +702,8 @@ vset_cas_commit :: proc(c: ^Conn, task: ^Compute_Task) {
 	vset_settle(task)
 	saved := vset_commit_task
 	vset_commit_task = t
-	if task.suppressed && c.reply == {} {
-		c.reply += {.Skip}
-	}
-	pending := c.wlen - c.wpos
-	tx_reply_managed = false
-	execute_slot(c, t.argv, lookup_entry(t.argv[0]))
+	compute_rerun(c, task)
 	vset_commit_task = saved
-	if !tx_reply_managed && c.reply & {.Off, .Skip} != {} {
-		c.wlen = c.wpos + pending
-	}
-	c.reply -= {.Skip}
-	if labels_on {
-		access_reset_to_bottom()
-	}
 }
 
 vset_commit_take :: proc(c: ^Conn) -> ^Vset_Cas_Task {

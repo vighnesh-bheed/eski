@@ -7,7 +7,7 @@ import fq "ftquery"
 SEARCH_THREAD_MIN_DOCUMENTS :: 64
 
 Search_Route :: enum u8 {
-	Unthreaded,
+	Eligible,
 	Disabled,
 	Transaction,
 	Script,
@@ -18,6 +18,8 @@ Search_Route :: enum u8 {
 	Empty,
 	Lapsed,
 	Small,
+	Labelled,
+	Unjudged,
 }
 
 search_route_work: [Search_Route]int
@@ -51,7 +53,15 @@ search_route_of :: proc(c: ^Conn, view: ^Search_Query_View, scorer: fi.Scorer_Ki
 	for data in view.view.indexes {
 		documents += dt.count(&data.docs)
 	}
-	return .Small if documents < SEARCH_THREAD_MIN_DOCUMENTS else .Unthreaded
+	switch {
+	case documents < SEARCH_THREAD_MIN_DOCUMENTS:
+		return .Small
+	case labels_on:
+		return .Labelled
+	case !view.state.judged:
+		return .Unjudged
+	}
+	return .Eligible
 }
 
 @(private = "file")

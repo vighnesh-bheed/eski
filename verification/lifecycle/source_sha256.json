@@ -2,7 +2,7 @@
   "src/runtime_fork.odin": "e784de62df3abe159203acc4377296294927eafd0e8658e9a0b2929e45ac502e",
   "src/runtime_operations.odin": "3a3a4f294ff8a7e87d20cf54136d477003bbdb64fcc2b91dd765468b19632931",
   "src/runtime_tuning.odin": "d6a4fd927fa3afcd0dae24408771c96b8ab86ec288b77ea840f58da045d234aa",
-  "src/compute_integration.odin": "48f33cbde59a587dfa6fd124416a434b8418ddd43c7fa2324847cd1f28dd6b33",
+  "src/compute_integration.odin": "5ad25619d4285cd8edc374a276fc3f99e6a386e4339916d6bbfbf035396b5208",
   "src/keyspace_integration.odin": "0172d0212bbdd71946b4ef57e558f4cffa812219be0629eec9cc6332f79ec6a9",
   "src/keyspace/pool.odin": "0263f07567f34ffdd1c8246f723538795a20c473e78af3d412054765745e3238",
   "src/compute/pool.odin": "82554f4473357752297b33f097bb7efaa4c01228176fb9a7de34a031c332f9b7",
