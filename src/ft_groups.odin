@@ -467,7 +467,7 @@ ft_direct_run :: proc(c: ^Conn, index: ^Search_Index, view: ^Search_Query_View, 
 	if ft_direct_probes(plan, parsed) {
 		probe := opts
 		probe.limit = 0
-		counted, problem, query_error := search_walk_query(walker, .Probe, view, data, parsed, probe)
+		counted, problem, query_error := search_walk_query(walker, .Probe, view, 0, parsed, probe)
 		if problem == .None && search_deadline_reached(state) {
 			problem = .Timeout
 		}
@@ -505,7 +505,7 @@ ft_direct_run :: proc(c: ^Conn, index: ^Search_Index, view: ^Search_Query_View, 
 		}
 	}
 	if !done {
-		found, problem, query_error := search_walk_query(walker, .Direct, view, data, parsed, opts)
+		found, problem, query_error := search_walk_query(walker, .Direct, view, 0, parsed, opts)
 		if problem == .None && search_deadline_reached(state) {
 			problem = .Timeout
 		}

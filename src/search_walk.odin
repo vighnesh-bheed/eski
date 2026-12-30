@@ -26,7 +26,6 @@ Search_Walk_Request :: struct {
 	keyed:    bool,
 	ordinal:  int,
 	k:        u64,
-	parts:    []Search_Walk_Part,
 	accept:   fi.Document_Accept,
 	parsed:   ^fq.Parsed,
 	options:  fi.Execute_Options,
@@ -38,13 +37,14 @@ Search_Walk_Plan :: struct {
 	age:    u64,
 	config: u64,
 	query:  fi.Query_Options,
+	parts:  []Search_Walk_Part,
 	walks:  [dynamic]Search_Walk_Request,
 }
 
 Search_Walker :: struct {
 	walks: [dynamic]Search_Walk_Request,
 	task:  ^Search_Task,
-	plan:  ^Search_Walk_Plan,
+	same:  bool,
 	next:  int,
 }
 
@@ -52,24 +52,26 @@ Search_Walker :: struct {
 #assert(intrinsics.type_struct_field_count(fi.Query_Options) == 6)
 #assert(intrinsics.type_struct_field_count(fi.Hybrid_Vector) == 8)
 #assert(intrinsics.type_struct_field_count(fi.Execution_View) == 7)
-#assert(intrinsics.type_struct_field_count(Search_Walk_Request) == 12)
+#assert(intrinsics.type_struct_field_count(Search_Walk_Request) == 11)
 #assert(intrinsics.type_struct_field_count(fq.Parsed) == 3)
 #assert(intrinsics.type_struct_field_count(fq.Query) == 4)
 #assert(intrinsics.type_struct_field_count(fq.Node) == 29)
 #assert(intrinsics.type_struct_field_count(fq.Vector_Query) == 8)
 
-search_walk_query :: #force_inline proc(walker: ^Search_Walker, kind: Search_Walk_Kind, view: ^Search_Query_View, data: ^fi.Index, parsed: ^fq.Parsed, options: fi.Execute_Options) -> (fi.Result, fi.Error, fq.Error) {
+search_walk_query :: #force_inline proc(walker: ^Search_Walker, kind: Search_Walk_Kind, view: ^Search_Query_View, ordinal: int, parsed: ^fq.Parsed, options: fi.Execute_Options) -> (fi.Result, fi.Error, fq.Error) {
+	data := view.view.indexes[ordinal]
 	if walker != nil {
-		if memo := search_walker_visit(walker, kind, view, data, parsed, options, nil); memo != nil {
+		if memo := search_walker_visit(walker, kind, view, ordinal, parsed, options, nil); memo != nil {
 			return search_memo_take(memo, data, parsed, options)
 		}
 	}
 	return fi.execute(data, parsed, options)
 }
 
-search_walk_vector :: #force_inline proc(walker: ^Search_Walker, view: ^Search_Query_View, data: ^fi.Index, vector: ^fi.Hybrid_Vector, options: ^fi.Execute_Options, out: ^[dynamic]fi.Vector_Hit) -> (fi.Error, fq.Error) {
+search_walk_vector :: #force_inline proc(walker: ^Search_Walker, view: ^Search_Query_View, ordinal: int, vector: ^fi.Hybrid_Vector, options: ^fi.Execute_Options, out: ^[dynamic]fi.Vector_Hit) -> (fi.Error, fq.Error) {
+	data := view.view.indexes[ordinal]
 	if walker != nil {
-		if memo := search_walker_visit(walker, .Vector, view, data, vector.filter, options^, vector); memo != nil {
+		if memo := search_walker_visit(walker, .Vector, view, ordinal, vector.filter, options^, vector); memo != nil {
 			return search_memo_take_vector(memo, data, vector, options, out)
 		}
 	}
@@ -77,14 +79,7 @@ search_walk_vector :: #force_inline proc(walker: ^Search_Walker, view: ^Search_Q
 }
 
 @(private = "file")
-search_walker_visit :: proc(walker: ^Search_Walker, kind: Search_Walk_Kind, view: ^Search_Query_View, data: ^fi.Index, parsed: ^fq.Parsed, options: fi.Execute_Options, vector: ^fi.Hybrid_Vector) -> ^Search_Memo {
-	ordinal := -1
-	for other, i in view.view.indexes {
-		if other == data {
-			ordinal = i
-			break
-		}
-	}
+search_walker_visit :: proc(walker: ^Search_Walker, kind: Search_Walk_Kind, view: ^Search_Query_View, ordinal: int, parsed: ^fq.Parsed, options: fi.Execute_Options, vector: ^fi.Hybrid_Vector) -> ^Search_Memo {
 	k: u64
 	if vector == nil && parsed != nil {
 		if knn := search_knn(parsed); knn != nil {
@@ -102,10 +97,6 @@ search_walker_visit :: proc(walker: ^Search_Walker, kind: Search_Walk_Kind, view
 search_walk_request :: proc(kind: Search_Walk_Kind, ordinal: int, view: ^Search_Query_View, parsed: ^fq.Parsed, options: fi.Execute_Options, k: u64, vector: ^fi.Hybrid_Vector = nil) -> (out: Search_Walk_Request) {
 	out = {kind = kind, ordinal = ordinal, k = k, parsed = parsed, options = options}
 	out.options.view = nil
-	out.parts = make([]Search_Walk_Part, len(view.view.indexes), context.temp_allocator)
-	for data, i in view.view.indexes {
-		out.parts[i] = {data, data.serial, data.version}
-	}
 	out.accept = view.view.accept
 	out.screened = view.view.screened
 	out.timed = view.view.timed_out != nil
@@ -117,8 +108,21 @@ search_walk_request :: proc(kind: Search_Walk_Kind, ordinal: int, view: ^Search_
 	return
 }
 
-search_walk_plan_begin :: proc(plan: ^Search_Walk_Plan, index: ^Search_Index, query: ^fi.Query_Options) {
+search_walk_aim :: proc(walk: ^Search_Walk_Request) {
+	if walk.kind == .Vector || walk.parsed == nil {
+		return
+	}
+	if knn := search_knn(walk.parsed); knn != nil {
+		knn.k = walk.k
+	}
+}
+
+search_walk_plan_begin :: proc(plan: ^Search_Walk_Plan, index: ^Search_Index, view: ^Search_Query_View, query: ^fi.Query_Options) {
 	plan.index, plan.age, plan.config, plan.query = index, index.age, ft_config_generation, query^
+	plan.parts = make([]Search_Walk_Part, len(view.view.indexes), context.temp_allocator)
+	for data, i in view.view.indexes {
+		plan.parts[i] = {data, data.serial, data.version}
+	}
 	if plan.walks == nil {
 		plan.walks = make([dynamic]Search_Walk_Request, context.temp_allocator)
 	}
@@ -134,7 +138,11 @@ search_walk_same :: proc(a, b: ^Search_Walk_Request) -> bool {
 	if a.kind != b.kind || a.ordinal != b.ordinal || a.k != b.k || a.screened != b.screened || a.timed != b.timed || a.keyed != b.keyed || a.accept != b.accept {
 		return false
 	}
-	if len(a.parts) != len(b.parts) {
+	return search_walk_same_options(&a.options, &b.options) && search_walk_same_vector(&a.vector, &b.vector)
+}
+
+search_walk_inputs_same :: proc(a, b: ^Search_Walk_Plan) -> bool {
+	if a.index != b.index || a.age != b.age || a.config != b.config || len(a.parts) != len(b.parts) {
 		return false
 	}
 	for part, i in a.parts {
@@ -142,11 +150,7 @@ search_walk_same :: proc(a, b: ^Search_Walk_Request) -> bool {
 			return false
 		}
 	}
-	return search_walk_same_options(&a.options, &b.options) && search_walk_same_vector(&a.vector, &b.vector)
-}
-
-search_walk_inputs_same :: proc(a, b: ^Search_Walk_Plan) -> bool {
-	return a.index == b.index && a.age == b.age && a.config == b.config && search_walk_same_query(&a.query, &b.query)
+	return search_walk_same_query(&a.query, &b.query)
 }
 
 search_walk_plans_same :: proc(a, b: ^Search_Walk_Plan) -> bool {

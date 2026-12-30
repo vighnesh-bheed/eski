@@ -131,7 +131,7 @@ ft_hybrid_prepare :: proc(c: ^Conn, argv: [][]u8, p: ^FT_Hybrid_Prepared, plan: 
 		search_route_note(c, view, exec.scorer_kind, p.parsed, req.vector.filter, req.vector.field)
 	}
 	if plan != nil {
-		search_walk_plan_begin(plan, index, &req.pipeline.search.query_options)
+		search_walk_plan_begin(plan, index, view, &req.pipeline.search.query_options)
 		walked := search_collect_options(view, exec^)
 		for _, i in view.view.indexes {
 			search_walk_plan_add(plan, .Query, i, view, p.parsed, walked, 0)
@@ -238,11 +238,11 @@ ft_hybrid_vector_widen :: #force_inline proc(data: ^fi.Index, vector: ^fi.Hybrid
 ft_hybrid_collect_vector :: proc(c: ^Conn, view: ^Search_Query_View, req: ^FT_Hybrid_Request, opts: fi.Execute_Options, walker: ^Search_Walker) -> ([]Search_Row, bool) {
 	local_opts := opts
 	out := make([dynamic]Search_Row, context.temp_allocator)
-	for data in view.view.indexes {
+	for data, ordinal in view.view.indexes {
 		found := make([dynamic]fi.Vector_Hit, context.temp_allocator)
 		vector := req.vector
 		ft_hybrid_vector_widen(data, &vector)
-		err, problem := search_walk_vector(walker, view, data, &vector, &local_opts, &found)
+		err, problem := search_walk_vector(walker, view, ordinal, &vector, &local_opts, &found)
 		if err == .None && search_deadline_reached(&view.state) {
 			err = .Timeout
 		}

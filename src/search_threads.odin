@@ -6,7 +6,6 @@ import cp "compute"
 import dt "doctable"
 import fi "ftindex"
 import fq "ftquery"
-import ow "owner"
 import "retrieve"
 
 SEARCH_JOB_AUDIT :: #config(SEARCH_JOB_AUDIT, false)
@@ -175,11 +174,9 @@ search_pin :: proc(task: ^Search_Task) {
 search_pin_intact :: proc(task: ^Search_Task) -> bool {
 	when ODIN_DEBUG {
 		if task.reading {
-			for walk in task.plan.walks {
-				for part in walk.parts {
-					if part.data.serial != part.serial || part.data.version != part.version {
-						return false
-					}
+			for part in task.plan.parts {
+				if part.data.serial != part.serial || part.data.version != part.version {
+					return false
 				}
 			}
 		}
@@ -256,8 +253,8 @@ search_threaded :: proc(
 		again: P
 		defer close(&again)
 		plan: Search_Walk_Plan
-		walker := Search_Walker{task = published, plan = &plan}
 		if prepare(c, argv, &again, &plan) {
+			walker := Search_Walker{task = published, same = search_walk_inputs_same(&published.plan, &plan)}
 			finish(c, &again, &walker)
 		}
 		return true
@@ -271,11 +268,11 @@ search_threaded :: proc(
 	{
 		context.temp_allocator = cp.arena_allocator(&task.arena)
 		p.allocator = context.temp_allocator
-		ready = prepare(c, task.argv, &p, &task.plan)
+		ready = prepare(c, task.argv[len(task.argv) - len(argv):], &p, &task.plan)
 	}
 	if ready {
 		known := facts(&p)
-		route := search_route_of(c, known.view, known.scorer, search_route_graph(known.view.view.indexes[0], known.parsed, known.filter, known.field))
+		route := search_route_of(c, known.view, known.scorer, search_route_clauses(known.view.view.indexes[0], known.parsed, known.filter, known.field))
 		if search_job_admit(c, task, known.view, known.timeout_ms, route) {
 			return true
 		}
@@ -287,18 +284,22 @@ search_threaded :: proc(
 }
 
 search_job_open :: proc(c: ^Conn, argv: [][]u8) -> ^Search_Task {
-	if labels_on || c.compute != nil || c.kind != .Redis {
+	if c.compute != nil || c.kind != .Redis {
 		return nil
 	}
-	index := search_find(string(argv[1]), ow.SHARED_BOTTOM)
-	if index == nil {
+	reader := search_scope()
+	index := search_find(string(argv[1]), reader)
+	if index == nil || search_documents(index, reader) < SEARCH_THREAD_MIN_DOCUMENTS {
 		return nil
 	}
-	part := index.partitions[ow.SHARED_BOTTOM]
-	if part == nil || dt.count(&part.data.docs) < SEARCH_THREAD_MIN_DOCUMENTS || !compute_admits(c) {
+	original, recovered := argv, true
+	if labels_on {
+		original, recovered = vset_original_argv(argv)
+	}
+	if !recovered || !compute_admits(c) {
 		return nil
 	}
-	total, sized := compute_pages(u128(size_of(Search_Task)) + vset_argv_bytes(argv))
+	total, sized := compute_pages(u128(size_of(Search_Task)) + vset_argv_bytes(original))
 	if !sized {
 		compute_fallbacks += 1
 		return nil
@@ -315,7 +316,7 @@ search_job_open :: proc(c: ^Conn, argv: [][]u8) -> ^Search_Task {
 	task.region = region
 	task.dialects = index.dialects
 	offset := size_of(Search_Task)
-	task.argv = vset_copy_argv(region, &offset, argv)
+	task.argv = vset_copy_argv(region, &offset, original)
 	return task
 }
 
@@ -332,6 +333,22 @@ search_job_vector :: proc "contextless" (walk: ^Search_Walk_Request) -> fi.Hybri
 	return vector
 }
 
+@(private = "file")
+search_job_options :: proc "contextless" (task: ^Search_Task, walk: ^Search_Walk_Request) -> (options: fi.Execute_Options, runs: bool) {
+	options = walk.options
+	options.view = &task.view
+	if walk.optional {
+		return options, false
+	}
+	if limit, limited := options.limit.?; limited && walk.screened {
+		if limit > 0 {
+			return options, false
+		}
+		options.limit = nil
+	}
+	return options, true
+}
+
 search_job_admit :: proc(c: ^Conn, task: ^Search_Task, view: ^Search_Query_View, timeout_ms: Maybe(i64), route: Search_Route) -> bool {
 	if route != .Eligible {
 		return false
@@ -345,19 +362,25 @@ search_job_admit :: proc(c: ^Conn, task: ^Search_Task, view: ^Search_Query_View,
 	task.timeout = u64(timeout_ms.? or_else ft_config_numbers[.Timeout])
 	task.plan.index.dialects = task.dialects
 	bytes := u128(len(task.region)) + u128(task.arena.held) + SEARCH_JOB_SLACK
+	most: u128
 	for &walk in task.plan.walks {
-		if walk.optional {
+		options, runs := search_job_options(task, &walk)
+		if !runs {
 			continue
 		}
-		data := walk.parts[walk.ordinal].data
+		data := task.plan.parts[walk.ordinal].data
+		kept, working: u128
 		if walk.kind == .Vector {
 			vector := search_job_vector(&walk)
-			bytes += fi.vector_branch_bytes(data, &vector, &walk.options)
+			kept, working = fi.vector_branch_bytes(data, &vector, &options)
 		} else {
-			bytes += fi.execute_bytes(data, walk.parsed, &walk.options)
+			search_walk_aim(&walk)
+			kept, working = fi.execute_bytes(data, walk.parsed, &options)
 		}
+		bytes += kept
+		most = max(most, working)
 	}
-	reserved, pooled := compute_route(bytes)
+	reserved, pooled := compute_route(bytes + most)
 	compute_bind(c, task)
 	if pooled {
 		task.reserved = reserved
@@ -398,11 +421,12 @@ search_worker :: proc "contextless" (job: ^cp.Job) {
 		if task.arena.spent || cp.cancelled(job) {
 			break
 		}
-		if walk.optional {
+		options, runs := search_job_options(task, &walk)
+		if !runs {
 			continue
 		}
 		memo := &task.memos[at]
-		search_job_walk(task, &walk, memo)
+		search_job_walk(task, &walk, &options, memo)
 		if memo.problem != .None {
 			break
 		}
@@ -413,16 +437,18 @@ search_worker :: proc "contextless" (job: ^cp.Job) {
 }
 
 @(private = "file")
-search_job_walk :: proc(task: ^Search_Task, walk: ^Search_Walk_Request, memo: ^Search_Memo) {
-	data := walk.parts[walk.ordinal].data
-	options := walk.options
-	options.view = &task.view
+search_job_walk :: proc(task: ^Search_Task, walk: ^Search_Walk_Request, options: ^fi.Execute_Options, memo: ^Search_Memo) {
+	data := task.plan.parts[walk.ordinal].data
 	if walk.kind == .Vector {
 		vector := search_job_vector(walk)
 		memo.vectors = make([dynamic]fi.Vector_Hit, context.allocator)
-		memo.problem, memo.query_error = fi.vector_branch(data, &vector, &options, &memo.vectors)
+		memo.problem, memo.query_error = fi.vector_branch(data, &vector, options, &memo.vectors)
 	} else {
-		memo.result, memo.problem, memo.query_error = fi.execute(data, walk.parsed, options)
+		search_walk_aim(walk)
+		memo.result, memo.problem, memo.query_error = fi.execute(data, walk.parsed, options^)
+		if memo.problem == .None {
+			fi.result_settle(&memo.result)
+		}
 	}
 	if memo.problem == .None && task.deadline != 0 && mono_posix_ns() >= task.deadline {
 		memo.problem = .Timeout
@@ -476,7 +502,7 @@ search_job_credit :: proc "contextless" (task: ^Search_Task) -> u64 {
 }
 
 search_job_ns :: proc "contextless" (walker: ^Search_Walker) -> u64 {
-	if walker == nil || walker.task == nil {
+	if walker == nil || walker.task == nil || !walker.task.taken {
 		return 0
 	}
 	return u64(u128(search_job_credit(walker.task)) * 1000 / u128(mono_ticks_per_us))
@@ -503,6 +529,11 @@ search_commit_take :: proc(c: ^Conn) -> ^Search_Task {
 		return nil
 	}
 	search_commit_task = nil
+	if labels_on && access_resume_capture() != task.scope {
+		task.missed = len(task.memos) > 0
+		task.memos = nil
+		return task
+	}
 	task.taken = true
 	compute_settle_ticks -= search_job_credit(task)
 	return task
@@ -522,10 +553,11 @@ search_memo_find :: proc(walker: ^Search_Walker, walk: ^Search_Walk_Request) -> 
 	planned := &task.plan.walks[walker.next]
 	memo := &task.memos[walker.next]
 	walker.next += 1
-	if planned.optional {
+	if _, runs := search_job_options(task, planned); !runs {
 		return nil
 	}
-	if !memo.ready || !search_walk_inputs_same(&task.plan, walker.plan) || !search_walk_same(planned, walk) || !search_walk_same_parsed(planned.parsed, walk.parsed) {
+	search_walk_aim(planned)
+	if !memo.ready || !walker.same || !search_walk_same(planned, walk) || !search_walk_same_parsed(planned.parsed, walk.parsed) {
 		task.missed = true
 		search_job_note(.Missed)
 		return nil
@@ -539,22 +571,55 @@ search_memo_find :: proc(walker: ^Search_Walker, walk: ^Search_Walk_Request) -> 
 	return memo
 }
 
+@(private = "file")
+search_memo_screen :: proc(hits: ^[dynamic]$T, data: ^fi.Index, options: ^fi.Execute_Options, problem: fi.Error) -> fi.Error {
+	all := hits[:]
+	kept := 0
+	defer resize(hits, kept)
+	if problem != .None {
+		return problem
+	}
+	for hit in all {
+		if fi.execution_timed_out(options) {
+			kept = 0
+			return .Timeout
+		}
+		if fi.execution_accepts(data, options, hit.doc, dt.get(&data.docs, hit.doc)) {
+			all[kept] = hit
+			kept += 1
+		}
+	}
+	return .None
+}
+
 search_memo_take :: proc(memo: ^Search_Memo, data: ^fi.Index, parsed: ^fq.Parsed, options: fi.Execute_Options) -> (fi.Result, fi.Error, fq.Error) {
+	memo.result.arena = {}
+	if options.view.screened {
+		opts := options
+		memo.problem = search_memo_screen(&memo.result.hits, data, &opts, memo.problem)
+		memo.result.total = len(memo.result.hits)
+		if _, limited := opts.limit.?; limited {
+			clear(&memo.result.hits)
+		}
+	}
 	when SEARCH_JOB_AUDIT {
 		again: Search_Memo
 		again.result, again.problem, again.query_error = fi.execute(data, parsed, options)
-		search_memo_audit(memo, &again)
+		search_memo_audit(memo, &again, options.view.screened)
 		fi.result_destroy(&again.result)
 	}
 	return memo.result, memo.problem, memo.query_error
 }
 
 search_memo_take_vector :: proc(memo: ^Search_Memo, data: ^fi.Index, vector: ^fi.Hybrid_Vector, options: ^fi.Execute_Options, out: ^[dynamic]fi.Vector_Hit) -> (fi.Error, fq.Error) {
+	if options.view.screened {
+		memo.problem = search_memo_screen(&memo.vectors, data, options, memo.problem)
+	}
 	when SEARCH_JOB_AUDIT {
 		again: Search_Memo
 		again.vectors = make([dynamic]fi.Vector_Hit, context.temp_allocator)
 		again.problem, again.query_error = fi.vector_branch(data, vector, options, &again.vectors)
-		search_memo_audit(memo, &again)
+		search_memo_audit(memo, &again, options.view.screened)
 	}
 	if _, err := append(out, ..memo.vectors[:]); err != nil {
 		return .Out_Of_Memory, {}
@@ -563,21 +628,27 @@ search_memo_take_vector :: proc(memo: ^Search_Memo, data: ^fi.Index, vector: ^fi
 }
 
 @(private = "file")
-search_memo_audit :: proc(memo, again: ^Search_Memo) {
-	if memo.problem != .Timeout && again.problem != .Timeout && !search_memo_same(memo, again) {
+search_memo_audit :: proc(memo, again: ^Search_Memo, screened: bool) {
+	if memo.problem != .Timeout && again.problem != .Timeout && !search_memo_same(memo, again, screened) {
 		store_fatal("search job audit: a worker and the coordinator disagree about a walk")
 	}
 }
 
-search_memo_same :: proc(a, b: ^Search_Memo) -> bool {
+search_memo_same :: proc(a, b: ^Search_Memo, screened := false) -> bool {
 	if a.problem != b.problem || a.query_error != b.query_error || !search_memo_same_vectors(a.vectors[:], b.vectors[:]) {
 		return false
 	}
 	x, y := &a.result, &b.result
-	if x.total != y.total || x.knn != y.knn || x.knn_field != y.knn_field || x.knn_alias != y.knn_alias || x.truncated != y.truncated || x.ordered != y.ordered {
+	if x.total != y.total || x.truncated != y.truncated || x.ordered != y.ordered || len(x.hits) != len(y.hits) {
 		return false
 	}
-	if len(x.hits) != len(y.hits) || len(x.yields) != len(y.yields) || len(x.matches) != len(y.matches) || len(x.explanations) != len(y.explanations) {
+	if screened {
+		return len(x.hits) == 0 || search_memo_same_shown(x, y)
+	}
+	if x.knn != y.knn || x.knn_field != y.knn_field || x.knn_alias != y.knn_alias {
+		return false
+	}
+	if len(x.yields) != len(y.yields) || len(x.matches) != len(y.matches) || len(x.explanations) != len(y.explanations) {
 		return false
 	}
 	for hit, i in x.hits {
@@ -594,18 +665,50 @@ search_memo_same :: proc(a, b: ^Search_Memo) -> bool {
 	}
 	for id, words in x.matches {
 		others, found := y.matches[id]
-		if !found || len(words) != len(others) {
+		if !found || !search_memo_same_words(words, others) {
 			return false
-		}
-		for word, i in words {
-			if word != others[i] {
-				return false
-			}
 		}
 	}
 	for id, explanation in x.explanations {
 		other, found := y.explanations[id]
 		if !found || !search_memo_same_explanation(explanation, other) {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+search_memo_same_shown :: proc(x, y: ^fi.Result) -> bool {
+	if x.knn != y.knn || x.knn_field != y.knn_field || x.knn_alias != y.knn_alias || len(x.yields) != len(y.yields) {
+		return false
+	}
+	for hit, i in x.hits {
+		other := y.hits[i]
+		if hit.doc != other.doc || transmute(u64)hit.score != transmute(u64)other.score || transmute(u64)hit.distance != transmute(u64)other.distance {
+			return false
+		}
+		for yield, k in x.yields {
+			value, known := search_yield_value(yield.hits, hit.doc)
+			again, found := search_yield_value(y.yields[k].hits, hit.doc)
+			if yield.alias != y.yields[k].alias || known != found || transmute(u64)value != transmute(u64)again {
+				return false
+			}
+		}
+		if !search_memo_same_words(x.matches[hit.doc], y.matches[hit.doc]) || !search_memo_same_explanation(x.explanations[hit.doc], y.explanations[hit.doc]) {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+search_memo_same_words :: proc "contextless" (a, b: []string) -> bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for word, i in a {
+		if word != b[i] {
 			return false
 		}
 	}

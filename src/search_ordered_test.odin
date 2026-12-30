@@ -11,12 +11,10 @@ import "roaring"
 
 WALK_TEST_SEED :: 20261124
 
-@(private = "file")
 Walk_Random :: struct {
 	state: u64,
 }
 
-@(private = "file")
 walk_next :: proc(r: ^Walk_Random, bound: int) -> int {
 	r.state = r.state * 6364136223846793005 + 1442695040888963407
 	return int((r.state >> 33) % u64(bound))

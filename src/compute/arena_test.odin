@@ -131,3 +131,36 @@ arena_over_its_limit_is_spent_and_still_serves :: proc(t: ^testing.T) {
 	kept, err := runtime.mem_alloc_bytes(100, 16, allocator)
 	testing.expect(t, kept != nil && err == nil)
 }
+
+@(test)
+arena_takes_back_a_block_freed_without_its_size_and_leaves_shared_ones :: proc(t: ^testing.T) {
+	a: Arena
+	defer arena_destroy(&a)
+	allocator := arena_allocator(&a)
+	shared, _ := runtime.mem_alloc_bytes(100, 16, allocator)
+	first, _ := runtime.mem_alloc_bytes(ARENA_APART, 16, allocator)
+	second, _ := runtime.mem_alloc_bytes(4 * ARENA_BLOCK, 64, allocator)
+	third, _ := runtime.mem_alloc_bytes(70_000, 16, allocator)
+	testing.expect(t, shared != nil && first != nil && second != nil && third != nil)
+	arena_test_fill(shared, 3)
+	arena_test_fill(third, 4)
+	count, bytes := arena_test_blocks(&a)
+	testing.expect_value(t, count, 4)
+	for memory, i in ([][]byte{second, first}) {
+		testing.expect(t, runtime.mem_free(raw_data(memory), allocator) == nil)
+		count, bytes = arena_test_blocks(&a)
+		testing.expect_value(t, count, 3 - i)
+		testing.expect_value(t, a.held, bytes)
+	}
+	testing.expect(t, runtime.mem_free(raw_data(shared), allocator) == nil)
+	count, bytes = arena_test_blocks(&a)
+	testing.expect_value(t, count, 2)
+	testing.expect_value(t, a.held, bytes)
+	testing.expect(t, arena_test_holds(shared, 3) && arena_test_holds(third, 4), "freeing a block changed another one")
+	again, _ := runtime.mem_alloc_bytes(200, 16, allocator)
+	testing.expect(t, again != nil && arena_test_holds(shared, 3))
+	testing.expect(t, runtime.mem_free(raw_data(third), allocator) == nil)
+	count, bytes = arena_test_blocks(&a)
+	testing.expect_value(t, count, 1)
+	testing.expect_value(t, a.held, bytes)
+}

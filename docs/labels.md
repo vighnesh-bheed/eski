@@ -118,7 +118,7 @@ The header line, `marking`, `expires` (Unix time in milliseconds) and `audience`
 
 The audit file named by `label-audit-file` is opened at startup, append-only with mode 0600, and receives one JSON line per event with the time in milliseconds, the login, the client id and address, the event and its details: `scheme-load` at startup, `scheme-change` with the list before and after, `scheme-adopt` with the list before and after when a data file extends the scheme at load, `acl-setuser` with the rules (password rules redacted), `acl-deluser`, `acl-load`, `declassify` with the key, the element and both labels (never values), and `label-quota`. The file holds one JSON record per line, so standard log tools can read, rotate, ship and search it.
 
-While a scheme is configured every command runs on the coordinator; the keyspace workers stay idle.
+While a scheme is configured the keyspace workers stay idle, and every command runs on the coordinator. [Compute workers](threading.md#lcs-compute-workers) still take the long part of an `LCS`, a `VSIM`, a `VADD` with `CAS`, an `FT.SEARCH`, an `FT.AGGREGATE` or an `FT.HYBRID`; the coordinator alone decides what a caller may read.
 
 ## Keys
 
@@ -148,7 +148,7 @@ A vector set element carries the label of the command that wrote it, and each la
 
 ## Search indexes
 
-Search index definitions are scoped like keys and live in a separate registry. `FT._LIST` shows visible names once. `FT.INFO` resolves a visible name like a read. `FT.ALTER` and `FT.DROPINDEX` can change only a definition at the command's own scope. Definitions occupy no keyspace partition and do not appear in key listings or counts. An indexed hash or JSON key contributes to definitions its own write scope can see. `FT.SEARCH`, `FT.AGGREGATE` and `FT.HYBRID` check prefix permissions and use the visible definition and resolved document copies. `FT.DROPINDEX ... DD` deletes indexed keys only at the command's exact scope.
+Search index definitions are scoped like keys and live in a separate registry. `FT._LIST` shows visible names once. `FT.INFO` resolves a visible name like a read. `FT.ALTER` and `FT.DROPINDEX` can change only a definition at the command's own scope. Definitions occupy no keyspace partition and do not appear in key listings or counts. An indexed hash or JSON key contributes to definitions its own write scope can see. `FT.SEARCH`, `FT.AGGREGATE` and `FT.HYBRID` check prefix permissions and use the visible definition and resolved document copies. With compute workers a worker walks the visible partitions and the coordinator resolves the copies when the command takes effect; [Threading](threading.md#with-labels-and-owners) says what a write in between does and what a caller can tell from it. `FT.DROPINDEX ... DD` deletes indexed keys only at the command's exact scope.
 
 A cursor belongs to the opening access scope and ACL user. Each read checks permissions again. A cursor can expire while idle, and dropping the index releases its cursors. [Search](search.md#command-and-execution-boundaries)
 

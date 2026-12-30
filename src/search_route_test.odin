@@ -244,31 +244,30 @@ search_route_keeps_hamming_labelled_graphs_and_lapsed_views_inline :: proc(t: ^t
 	flat_field, _ := fi.field_index(data, "flat")
 	kept_labels := labels_on
 	defer labels_on = kept_labels
-	argv := [][]u8{transmute([]u8)string("FT.SEARCH"), transmute([]u8)string("rt"), transmute([]u8)string("alpha")}
 	labels_on = false
-	testing.expect(t, !search_route_graph(data, graph))
-	testing.expect(t, !search_route_graph(data, ranged))
-	testing.expect(t, !search_route_graph(data, nil, nil, graph_field))
+	testing.expect_value(t, search_route_clauses(data, graph), Search_Route.Eligible)
+	testing.expect_value(t, search_route_clauses(data, ranged), Search_Route.Eligible)
+	testing.expect_value(t, search_route_clauses(data, nil, nil, graph_field), Search_Route.Eligible)
 	labels_on = true
-	testing.expect(t, search_route_graph(data, graph))
-	testing.expect(t, search_route_graph(data, ranged))
-	testing.expect(t, search_route_graph(data, flat, graph))
-	testing.expect(t, search_route_graph(data, nil, nil, graph_field))
-	testing.expect(t, !search_route_graph(data, flat))
-	testing.expect(t, !search_route_graph(data, flat, nil, flat_field))
-	testing.expect(t, search_job_open(&r.c, argv) == nil)
+	testing.expect_value(t, search_route_clauses(data, graph), Search_Route.Labelled_Graph)
+	testing.expect_value(t, search_route_clauses(data, ranged), Search_Route.Labelled_Graph)
+	testing.expect_value(t, search_route_clauses(data, flat, graph), Search_Route.Labelled_Graph)
+	testing.expect_value(t, search_route_clauses(data, nil, nil, graph_field), Search_Route.Labelled_Graph)
+	testing.expect_value(t, search_route_clauses(data, flat), Search_Route.Eligible)
+	testing.expect_value(t, search_route_clauses(data, flat, nil, flat_field), Search_Route.Eligible)
 	labels_on = kept_labels
 	view: Search_Query_View
 	testing.expect(t, search_query_view_open(&view, index, ow.SHARED_BOTTOM, nil))
-	testing.expect_value(t, search_route_of(&r.c, &view, .Bm25std, true), Search_Route.Labelled_Graph)
-	testing.expect_value(t, search_route_of(&r.c, &view, .Bm25std, false), Search_Route.Eligible)
+	testing.expect_value(t, search_route_of(&r.c, &view, .Bm25std, .Labelled_Graph), Search_Route.Labelled_Graph)
+	testing.expect_value(t, search_route_of(&r.c, &view, .Bm25std, .Labelled_Nested), Search_Route.Labelled_Nested)
+	testing.expect_value(t, search_route_of(&r.c, &view, .Bm25std, .Eligible), Search_Route.Eligible)
 	labels_on = true
-	testing.expect_value(t, search_route_of(&r.c, &view, .Bm25std, false), Search_Route.Labelled)
 	search_route_note(&r.c, &view, .Bm25std, graph)
-	labels_on = kept_labels
 	testing.expect_value(t, search_route_last, Search_Route.Labelled_Graph)
 	view.state.judged = false
-	testing.expect_value(t, search_route_of(&r.c, &view, .Bm25std, false), Search_Route.Unjudged)
+	testing.expect_value(t, search_route_of(&r.c, &view, .Bm25std, .Eligible), Search_Route.Eligible)
+	labels_on = kept_labels
+	testing.expect_value(t, search_route_of(&r.c, &view, .Bm25std, .Eligible), Search_Route.Unjudged)
 	search_query_view_close(&view)
 	route_run(&r.c, []string{"PEXPIRE", "rt:3", "5000"})
 	route_run(&r.c, []string{"FT.SEARCH", "rt", "alpha", "LIMIT", "0", "3"})
@@ -276,4 +275,53 @@ search_route_keeps_hamming_labelled_graphs_and_lapsed_views_inline :: proc(t: ^t
 	srv.now_ms += 6000
 	route_run(&r.c, []string{"FT.SEARCH", "rt", "alpha", "LIMIT", "0", "3"})
 	testing.expect_value(t, search_route_last, Search_Route.Lapsed)
+}
+
+@(test)
+search_route_keeps_a_vector_clause_below_another_clause_inline_with_labels :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	defer free_all(context.temp_allocator)
+	r: Route_Test
+	route_open(t, &r, SEARCH_THREAD_MIN_DOCUMENTS)
+	defer route_close(&r)
+	index := search_find("rt", ow.SHARED_BOTTOM)
+	testing.expect(t, index != nil && index.partitions[ow.SHARED_BOTTOM] != nil)
+	if index == nil || index.partitions[ow.SHARED_BOTTOM] == nil {
+		return
+	}
+	data := &index.partitions[ow.SHARED_BOTTOM].data
+	params := []fq.Param{{name = "q", value = route_vector(2)}}
+	kept_labels := labels_on
+	defer labels_on = kept_labels
+	cases := []struct {
+		query:           string,
+		alone, filtered: Search_Route,
+	}{
+		{"alpha @g:{t1} -@n:[0 9]", .Eligible, .Eligible},
+		{"@flat:[VECTOR_RANGE 0.5 $q]", .Eligible, .Eligible},
+		{"@flat:[VECTOR_RANGE 0.5 $q]=>{$yield_distance_as: near}", .Eligible, .Eligible},
+		{"@g:{t1}=>[KNN 3 @flat $q AS d]", .Eligible, .Labelled_Nested},
+		{"*=>[KNN 3 @flat $q AS d]", .Eligible, .Labelled_Nested},
+		{"@g:{t1} @flat:[VECTOR_RANGE 0.5 $q]", .Labelled_Nested, .Labelled_Nested},
+		{"@g:{t1} | @flat:[VECTOR_RANGE 0.5 $q]", .Labelled_Nested, .Labelled_Nested},
+		{"-@flat:[VECTOR_RANGE 0.5 $q]", .Labelled_Nested, .Labelled_Nested},
+		{"~@flat:[VECTOR_RANGE 0.5 $q]", .Labelled_Nested, .Labelled_Nested},
+		{"(@flat:[VECTOR_RANGE 0.5 $q])=>[KNN 3 @flat $q AS d]", .Labelled_Nested, .Labelled_Nested},
+		{"@g:{t1} @graph:[VECTOR_RANGE 0.5 $q]", .Labelled_Graph, .Labelled_Graph},
+	}
+	plain, plain_error := fi.parse(data, "alpha", fi.Query_Options{dialect = 2})
+	defer fq.parsed_destroy(plain)
+	testing.expect(t, plain_error.code == .None)
+	for example in cases {
+		parsed, problem := fi.parse(data, example.query, fi.Query_Options{dialect = 2, params = params})
+		testing.expectf(t, problem.code == .None, "%s: %v", example.query, problem)
+		labels_on = true
+		alone, filtered := search_route_clauses(data, parsed), search_route_clauses(data, plain, parsed)
+		labels_on = false
+		open := search_route_clauses(data, parsed)
+		labels_on = kept_labels
+		testing.expectf(t, alone == example.alone && filtered == example.filtered, "%s is %v alone and %v as a filter", example.query, alone, filtered)
+		testing.expectf(t, open == .Eligible, "%s is %v without labels", example.query, open)
+		fq.parsed_destroy(parsed)
+	}
 }

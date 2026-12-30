@@ -367,7 +367,8 @@ compute_task_conn :: proc(task: ^Compute_Task) -> ^Conn {
 compute_handle :: proc(task: ^Compute_Task) {
 	c := compute_task_conn(task)
 	valid := c != nil && c.id == task.client_id && c.compute == task && c.compute_token == task.token
-	if !valid || (task.kind != .Search && cp.cancelled(&task.job) && !vset_task_answered(task)) {
+	evicted := valid && len(acl_doomed) > 0 && acl_is_doomed(c)
+	if !valid || evicted || (task.kind != .Search && cp.cancelled(&task.job) && !vset_task_answered(task)) {
 		compute_cancelled += 1
 		if valid {
 			c.compute = nil

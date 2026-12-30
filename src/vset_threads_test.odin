@@ -687,6 +687,45 @@ a_completed_cas_waits_for_the_pause_in_the_connection_table :: proc(t: ^testing.
 }
 
 @(test)
+an_evicted_login_commits_no_cas :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	defer free_all(context.temp_allocator)
+	p: Pin_Test
+	testing.expect(t, pin_open(&p))
+	defer pin_close(&p)
+	s := pin_fill(&p.out, "v", 80)
+	kept := srv.conns
+	srv.conns = make([dynamic]^Conn, int(p.c.fd) + 1)
+	defer {
+		delete(srv.conns)
+		srv.conns = kept
+	}
+	srv.conns[p.c.fd] = &p.c
+	words := []string{"VADD", "v", "VALUES", "3", "0.5", "0.5", "0.5", "late", "CAS"}
+	argv := make([][]u8, len(words), context.temp_allocator)
+	for word, i in words {
+		argv[i] = transmute([]u8)word
+	}
+	add := vt.Add_Request{name = argv[7], vector = []f32{0.5, 0.5, 0.5}, quant = .Q8}
+	testing.expect(t, vset_cas_submit(&p.c, argv, s, &add, lb.BOTTOM_ID, vt.SHARED, vset_scratch_get()))
+	task := p.c.compute
+	if task == nil {
+		return
+	}
+	cp.wait_done(&compute_pool, &task.job)
+	acl_init()
+	acl_evict_conn(&p.c, nil)
+	defer acl_forget(&p.c)
+	completed, cancelled := compute_completed, compute_cancelled
+	for p.c.compute != nil {
+		compute_tick()
+		thread.yield()
+	}
+	testing.expect_value(t, vt.card(s), 80)
+	testing.expect(t, p.c.wlen == 0 && compute_completed == completed && compute_cancelled == cancelled + 1 && vset_pins_live == 0, "a write of an evicted login was published")
+}
+
+@(test)
 the_compute_counters_read_zero_below_the_top_and_show_to_the_top :: proc(t: ^testing.T) {
 	kept := rules_keep()
 	kept_submitted, kept_completed, kept_cancelled, kept_redone, kept_ns := compute_submitted, compute_completed, compute_cancelled, compute_redone, compute_worker_ns
