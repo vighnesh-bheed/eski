@@ -1,10 +1,11 @@
 package main
 
-import "base:runtime"
 import "base:intrinsics"
 import ht "hashtype"
 import ld "ldfloat"
 import lp "listpack"
+import st "settype"
+import zt "zsettype"
 
 
 ERR_WRONGTYPE :: ht.WRONGTYPE_ERROR
@@ -504,7 +505,23 @@ register_hash_commands :: proc "contextless" () {
 	register_commands(hash_commands[:])
 }
 
+COLLECTION_WRITE_SCALE :: 16
+
 hash_resize_db_next: int
+
+collections_resize_by_writes :: proc "contextless" (only: bool) {
+	scale := COLLECTION_WRITE_SCALE if only else 1
+	ht.resize_write_scale = scale
+	st.resize_write_scale = scale
+	zt.resize_write_scale = scale
+}
+
+collections_upkeep_due :: proc "contextless" () -> bool {
+	if labels_on {
+		return ht.maintenance_retiring() || st.maintenance_retiring() || zt.maintenance_retiring()
+	}
+	return ht.maintenance_pending() || st.maintenance_pending() || zt.maintenance_pending()
+}
 
 hash_resize_tick :: proc "contextless" () {
 	if !ht.maintenance_pending() {
@@ -513,7 +530,7 @@ hash_resize_tick :: proc "contextless" () {
 	deadline := now_ns() + 150_000
 	scans, moves, grants := 4096, 256, 64
 	empty, visits := 0, 0
-	finished := false
+	finished := labels_on
 	for grants > 0 && empty < len(db_parts) && visits < 128 && !finished {
 		visits += 1
 		d := db_parts[hash_resize_db_next]
@@ -537,10 +554,6 @@ hash_resize_tick :: proc "contextless" () {
 				break
 			}
 		}
-	}
-	if owners_on && len(owner_active[.Hash_Resize]) > 0 && now_ns() < deadline {
-		context = runtime.default_context()
-		owner_resize_tick(.Hash_Resize, deadline)
 	}
 	ht.maintenance_release(deadline_ns = now_ns() + 50_000)
 }

@@ -18,7 +18,7 @@ RESP arrays of bulk strings are the binary-safe command form. The parser also ac
 
 ## Client controls
 
-`CLIENT ID`, `INFO`, `LIST`, `GETNAME`, `SETNAME` and `SETINFO` expose connection identity and metadata. `CLIENT KILL` closes matching connections; `CLIENT UNBLOCK` ends a blocking operation with timeout or error behaviour. `CLIENT PAUSE timeout [WRITE|ALL]` and `UNPAUSE` control foreground client progress. The recorded expanded suite has pause/expiry and buffer-accounting differences, so refer to [conformance](conformance.md) before depending on exact reference scheduling or memory statistics.
+`CLIENT ID`, `INFO`, `LIST`, `GETNAME`, `SETNAME` and `SETINFO` expose connection identity and metadata. `CLIENT KILL` closes matching connections; `CLIENT UNBLOCK` ends a blocking operation with timeout or error behaviour. `CLIENT PAUSE timeout [WRITE|ALL]` and `UNPAUSE` control foreground client progress. During a pause expired keys are hidden from reads and from `SCAN` but stay in the database until it ends. The recorded expanded suite has pause/expiry and buffer-accounting differences, so refer to [conformance](conformance.md) before depending on exact reference scheduling or memory statistics.
 
 `CLIENT REPLY ON|OFF|SKIP` controls replies. `NO-EVICT` and `NO-TOUCH` control eligible client eviction and key access touches. Tracking/caching options are described in [pub/sub and tracking](pubsub-notifications-tracking.md). `CLIENT HELP` and the generated [command reference](commands.md) list subcommands and accepted arguments.
 

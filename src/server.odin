@@ -4,9 +4,6 @@ import "base:intrinsics"
 import "base:runtime"
 import "core:slice"
 import "core:sys/linux"
-import ht "hashtype"
-import st "settype"
-import zt "zsettype"
 import "sysclock"
 
 RBUF_INIT :: 16 * 1024
@@ -1215,7 +1212,7 @@ server_run :: proc() -> bool {
 		runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 		interval := cron_interval_ms()
 		timeout := i32(clamp(srv.next_cron_ms - srv.now_ms, 0, interval))
-		if ht.maintenance_pending() || st.maintenance_pending() || zt.maintenance_pending() || slab_reclaim_pending() {
+		if collections_upkeep_due() || slab_reclaim_pending() {
 			timeout = min(timeout, 10)
 		}
 		if srv.pause_end_ms != 0 {

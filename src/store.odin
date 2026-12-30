@@ -2518,6 +2518,24 @@ db_keys :: proc(pat: []u8, all: bool) #no_bounds_check {
 	}
 }
 
+Slot_Rank :: struct {
+	hash: u64,
+	at:   int,
+}
+
+#assert(size_of(Slot_Rank) == 16)
+
+slot_rank_name :: #force_inline proc "contextless" (db: ^Db, at: int) -> string {
+	return string(key_bytes(&db.t[at & 1].slots[at >> 1].key, &db.slab))
+}
+
+slot_rank_before :: proc(a, b: Slot_Rank, data: rawptr) -> bool {
+	if a.hash != b.hash {
+		return a.hash < b.hash
+	}
+	return slot_rank_name((^Db)(data), a.at) < slot_rank_name((^Db)(data), b.at)
+}
+
 @(private = "file")
 Scan_Pass :: struct {
 	db:       ^Db,
@@ -2991,6 +3009,16 @@ db_evict_has :: proc(db: ^Db, key: []u8, volatile: bool) -> bool {
 }
 
 db_scan_purge_expired :: proc(count_misses: bool) {
+	defer {
+		clear(&scan_expired)
+		clear(&scan_expired_ends)
+	}
+	if expiry_deletion_paused() {
+		if count_misses {
+			srv.stat_misses += i64(len(scan_expired_ends))
+		}
+		return
+	}
 	db := cur_db()
 	start := 0
 	saved := lazy_set(cfg.lazyfree_lazy_expire)
@@ -3006,6 +3034,4 @@ db_scan_purge_expired :: proc(count_misses: bool) {
 		}
 		start = end
 	}
-	clear(&scan_expired)
-	clear(&scan_expired_ends)
 }

@@ -274,6 +274,27 @@ class Compatibility(unittest.TestCase):
         self.assertIsNone(client.call('GET', 'retained'))
         self.assertEqual(int(info(client, 'stats')['expired_keys']), before + 1)
 
+    def test_pause_scan_hides_expired_keys_and_deletes_them_afterwards(self):
+        client = self.client
+        client.call('DEBUG', 'SET-ACTIVE-EXPIRE', 0)
+        self.addCleanup(client.call, 'DEBUG', 'SET-ACTIVE-EXPIRE', 1)
+        client.call('SET', 'live', 'payload')
+        client.call('MULTI')
+        client.call('SET', 'retained', 'payload', 'PX', 20)
+        client.call('CLIENT', 'PAUSE', 10000, 'WRITE')
+        client.call('EXEC')
+        self.addCleanup(client.call, 'CLIENT', 'UNPAUSE')
+        time.sleep(.05)
+        before = int(info(client, 'stats')['expired_keys'])
+        for options in ((), ('TYPE', 'string')):
+            self.assertEqual(client.call('SCAN', 0, *options), [b'0', [b'live']])
+        self.assertEqual(client.call('DBSIZE'), 2)
+        self.assertEqual(int(info(client, 'stats')['expired_keys']), before)
+        client.call('CLIENT', 'UNPAUSE')
+        self.assertEqual(client.call('SCAN', 0), [b'0', [b'live']])
+        self.assertEqual(client.call('DBSIZE'), 1)
+        self.assertEqual(int(info(client, 'stats')['expired_keys']), before + 1)
+
     def test_pause_hash_fields_remain_physical_but_reads_hide_expiry(self):
         client = self.client
         client.call('HSET', 'hash-pause', 'due', 'old', 'live', 'value')

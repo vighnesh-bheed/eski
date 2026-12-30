@@ -250,7 +250,7 @@ table_insert_absent :: proc(t: ^Table, field, value: []u8, h: u64) -> ^Blob {
 	b := blob_new(t, field, value)
 	table_place(t, h, b)
 	if t.resize != nil {
-		table_step(t, RESIZE_WRITE_SCANS, RESIZE_WRITE_MOVES)
+		table_step_write(t)
 	}
 	return b
 }
@@ -275,7 +275,7 @@ table_set :: proc(t: ^Table, field, value: []u8, keep_ttl := false) -> (updated:
 	}
 	s.blob = blob_set_value(t, s.blob, value)
 	if t.resize != nil {
-		table_step(t, RESIZE_WRITE_SCANS, RESIZE_WRITE_MOVES)
+		table_step_write(t)
 	}
 	return true
 }
@@ -330,7 +330,7 @@ table_remove :: proc "contextless" (t: ^Table, slot: ^Slot) {
 		table_empty(t)
 	} else {
 		if t.resize != nil {
-			table_step(t, RESIZE_WRITE_SCANS, RESIZE_WRITE_MOVES)
+			table_step_write(t)
 		}
 		table_shrink_if_needed(t)
 	}

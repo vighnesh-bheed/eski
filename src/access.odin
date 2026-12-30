@@ -173,6 +173,7 @@ access_top_label: lb.Label
 access_scheme_changed :: proc "contextless" () {
 	access_top_label, _ = lb.config_top(&label_scheme)
 	sm.set_charge_room(labels_on)
+	collections_resize_by_writes(labels_on)
 }
 
 access_scheme_top :: #force_inline proc "contextless" () -> lb.Label {

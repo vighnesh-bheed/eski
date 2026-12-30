@@ -42,6 +42,7 @@ Resize_Work :: struct {
 	probes:  int,
 }
 
+resize_write_scale := 1
 resize_jobs: int
 resize_retired_head: ^Resize_State
 resize_retired_tail: ^Resize_State
@@ -236,8 +237,16 @@ dict_step :: proc "contextless" (t: ^Skiplist, scan_budget, move_budget: int) ->
 	return
 }
 
+dict_step_write :: #force_inline proc "contextless" (t: ^Skiplist) {
+	dict_step(t, RESIZE_WRITE_SCANS * resize_write_scale, RESIZE_WRITE_MOVES * resize_write_scale)
+}
+
+maintenance_retiring :: #force_inline proc "contextless" () -> bool {
+	return intrinsics.atomic_load_explicit(&resize_retired_count, .Acquire) > 0
+}
+
 maintenance_pending :: #force_inline proc "contextless" () -> bool {
-	return intrinsics.atomic_load_explicit(&resize_jobs, .Relaxed) > 0 || intrinsics.atomic_load_explicit(&resize_retired_count, .Acquire) > 0
+	return intrinsics.atomic_load_explicit(&resize_jobs, .Relaxed) > 0 || maintenance_retiring()
 }
 
 maintenance_step :: proc "contextless" (reg: ^Context, scans, moves: int) -> (h: Zset, work: Resize_Work) {

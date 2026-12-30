@@ -24,6 +24,23 @@ WORKER_LONE = frozenset(name.encode() for name in (
     'HPEXPIRETIME', 'HPERSIST'))
 
 
+KEY_LISTINGS = '''
+for i = tonumber(ARGV[1]), tonumber(ARGV[2]) do
+    redis.call('SET', 'key:' .. i, i)
+end
+return {redis.call('KEYS', '*'), redis.call('SCAN', 0, 'COUNT', 10), redis.call('SCAN', 0, 'COUNT', 300)}
+'''
+MEMBER_LISTINGS = '''
+for i = tonumber(ARGV[1]), tonumber(ARGV[2]) do
+    redis.call('HSET', 'hash', 'm' .. i, i)
+    redis.call('SADD', 'set', 'm' .. i)
+    redis.call('ZADD', 'zset', i, 'm' .. i)
+end
+return {redis.call('HGETALL', 'hash'), redis.call('HSCAN', 'hash', 0, 'COUNT', 10), redis.call('SMEMBERS', 'set'),
+        redis.call('SSCAN', 'set', 0, 'COUNT', 10), redis.call('ZSCAN', 'zset', 0, 'COUNT', 10)}
+'''
+
+
 class ServerError(Exception):
     pass
 

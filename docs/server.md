@@ -25,7 +25,7 @@ Startup and runtime logger messages obey `loglevel` and use `logfile` when confi
 
 `server-cpulist` applies CPU affinity to the coordinator before worker creation. `bio-cpulist` applies to the actual AOF and lazy-free background threads; `bgsave-cpulist` and `aof-rewrite-cpulist` apply to their corresponding forked children. Lists accept CPU numbers, comma-separated ranges and range strides such as `0-6:2`. Empty lists retain inherited affinity. Invalid syntax or a mask rejected by the kernel produces a warning and preserves inherited affinity.
 
-`activerehashing` controls idle coordinator database-table migration. Request-driven migration and maintenance inside individual data types continue independently. `activedefrag yes` is explicitly rejected because the libc allocator lacks the required relocation support; `jemalloc-bg-thread` remains allocator compatibility metadata in this build. Socket I/O stays on the coordinator; compatibility `io-threads` settings do not select the [compute or keyspace workers](threading.md).
+`activerehashing` controls idle coordinator database-table migration. Request-driven migration and maintenance inside individual data types continue independently, except that with a label scheme or owner mode a hash, set or sorted set migrates only with writes to it. `activedefrag yes` is explicitly rejected because the libc allocator lacks the required relocation support; `jemalloc-bg-thread` remains allocator compatibility metadata in this build. Socket I/O stays on the coordinator; compatibility `io-threads` settings do not select the [compute or keyspace workers](threading.md).
 
 ## Memory and eviction
 

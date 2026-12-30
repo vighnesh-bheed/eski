@@ -187,6 +187,16 @@
    ]
   },
   {
+   "id": "idle-maintenance",
+   "reason": "A large hash, set or sorted set moves to a new table only with writes to that collection while a label scheme or owner mode is configured, so the order of its members cannot show how much maintenance other scopes needed. Smoke's three idle checks stop writing during such a move and wait for it to end, so they still find two tables after the two-second window.",
+   "doc": "docs/labels.md#keys",
+   "entries": [
+    "idle hash member migration",
+    "idle set member migration",
+    "idle zset dictionary migration"
+   ]
+  },
+  {
    "id": "wrapper",
    "reason": "The gate's wrapper declares the default login with user default ... clearance:* on the command line, which a server refuses together with an ACL file or a configuration file that declares the default login, and CONFIG REWRITE writes the label settings and that clearance rule, which the reference server cannot load.",
    "doc": "docs/build-run-test.md#labelled-mode-gate",

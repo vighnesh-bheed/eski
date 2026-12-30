@@ -10,7 +10,7 @@ import unittest
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'test/threading'))
-from support import Client, Push, Server, ServerError
+from support import KEY_LISTINGS, MEMBER_LISTINGS, Client, Push, Server, ServerError
 
 BINARY = ROOT / 'bin/eski'
 KEYSPACE_THREADS = 0
@@ -536,6 +536,23 @@ class Resolution(OwnerServer):
         found = set(names)
         for i in range(60):
             self.assertIn(b'keep%d' % i, found)
+
+    def test_key_listings_ignore_how_far_a_resize_has_come(self):
+        for i in range(40):
+            self.ok('U', SHARED, 'SET', 'shared:%d' % i, i)
+        for first in range(1, 6000, 97):
+            fresh = self.ok('U', 'u1', 'EVAL', KEY_LISTINGS, 0, first, first + 96)
+            time.sleep(.01)
+            self.assertEqual(self.ok('U', 'u1', 'EVAL', KEY_LISTINGS, 0, 1, 0), fresh, first)
+        self.assertEqual(sorted(fresh[0]), sorted([b'key:%d' % i for i in range(1, first + 97)] + [b'shared:%d' % i for i in range(40)]))
+        names, _ = self.scan_all('U', 'u1', 10)
+        self.assertEqual(names, fresh[0])
+
+    def test_member_listings_keep_their_order_while_nobody_writes(self):
+        fresh = self.ok('U', 'u1', 'EVAL', MEMBER_LISTINGS, 0, 1, 3073)
+        time.sleep(1)
+        self.assertEqual(self.ok('U', 'u1', 'EVAL', MEMBER_LISTINGS, 0, 1, 0), fresh)
+        self.assertEqual(sorted(fresh[2]), sorted(b'm%d' % i for i in range(1, 3074)))
 
     CRAFTED_CURSORS = (0, 1, 1 << 48, (1 << 48) | 1, 2 << 48, (2 << 48) | 1, 3 << 48)
 
