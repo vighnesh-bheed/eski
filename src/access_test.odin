@@ -310,6 +310,7 @@ access_persistence_and_top_rules_are_central :: proc(t: ^testing.T) {
 	shutdown := lookup_command(transmute([]u8)string("shutdown"))
 	rewrite := lookup_command(transmute([]u8)string("bgrewriteaof"))
 	config := lookup_command(transmute([]u8)string("config"))
+	mirror := lookup_command(transmute([]u8)string("changelog"))
 	testing.expect(t, !access_persistence_refuses(save, words("SAVE")))
 	testing.expect(t, !access_persistence_refuses(debug, words("DEBUG", "RELOAD")))
 	testing.expect(t, !access_persistence_refuses(debug, words("DEBUG", "LOADAOF")))
@@ -325,7 +326,10 @@ access_persistence_and_top_rules_are_central :: proc(t: ^testing.T) {
 	testing.expect_value(t, access_command_refusal(config, words("CONFIG", "SET", "maxmemory", "0", "DBFILENAME", "x.rdb")), ERR_LABEL_TOP)
 	testing.expect_value(t, access_command_refusal(config, words("CONFIG", "SET", "maxmemory", "0")), ERR_LABEL_TOP)
 	testing.expect_value(t, access_command_refusal(rewrite, words("BGREWRITEAOF")), ERR_LABEL_TOP)
+	testing.expect_value(t, access_command_refusal(mirror, words("CHANGELOG", "POSITION")), ERR_LABEL_TOP)
+	testing.expect_value(t, access_command_refusal(mirror, words("CHANGELOG", "HELP")), "")
 	access.top = true
+	testing.expect_value(t, access_command_refusal(mirror, words("CHANGELOG", "POSITION")), "")
 	testing.expect_value(t, access_command_refusal(debug, words("DEBUG", "SLEEP", "0")), "")
 	testing.expect_value(t, access_command_refusal(save, words("SAVE")), "")
 	testing.expect_value(t, access_command_refusal(rewrite, words("BGREWRITEAOF")), "")

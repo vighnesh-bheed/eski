@@ -153,6 +153,14 @@ def verify_all_writes(reader, mirror, folder, frames):
     return dict(mirror_records=len(payloads), mirror_bytes_read=len(combined), writes_found_in_order=found, set_commands_in_mirror=sets)
 
 
+def wait_anchored(c, timeout=30):
+    end = time.monotonic() + timeout
+    while parse_info(c.call('INFO', 'persistence')).get('change_log_anchor_position') == '0':
+        if time.monotonic() > end:
+            raise ValueError('the rewrite that follows a start with a change log did not finish')
+        time.sleep(0.01)
+
+
 def mirror_sample(a, enabled, round_number, work):
     folder = Path(work) / f'round-{round_number}-mirror-{int(enabled)}'
     folder.mkdir()
@@ -165,6 +173,8 @@ def mirror_sample(a, enabled, round_number, work):
     server = start(a.server, a.port, folder, 'off', True, a.fsync, None, a.cpu, mirror)
     try:
         with closing(server.conn()) as c:
+            if mirror is not None:
+                wait_anchored(c)
             key = 'mirror-check'
             if c.call('SET', key, VALUE) != 'OK' or c.call('GET', key) != VALUE.encode():
                 raise ValueError('plain append check did not round-trip')

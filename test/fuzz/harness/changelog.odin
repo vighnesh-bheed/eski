@@ -3,6 +3,8 @@ package fuzz_harness
 import "core:encoding/endian"
 import "core:slice"
 import log "../../../src/changelog"
+import "../../../src/rdb"
+import "../../../tools/change_log/ship"
 
 LOG_SEGMENTS :: 3
 LOG_STEPS :: 64
@@ -159,10 +161,31 @@ check_log :: proc(disk: log.Disk, buffer, again, scope: ^[dynamic]u8) {
 	}
 }
 
+check_anchor :: proc(data: []u8, repair: bool) {
+	bytes := slice.clone(data)
+	defer delete(bytes)
+	if repair && len(bytes) > 4 {
+		reseal(bytes, 0, len(bytes) - 4)
+	}
+	record: [dynamic]u8
+	defer delete(record)
+	if anchor, status := log.anchor_decode(bytes); status == .Ok {
+		expect(anchor.position > 0 && anchor.info.epoch != {}, "an anchor has a cursor no reader can use")
+		expect(log.anchor_encode(anchor, &record) == .Ok && slice.equal(record[:], bytes), "an anchor does not encode to itself")
+	}
+	reader: rdb.Reader
+	rdb.reader_init_mem(&reader, data, false)
+	defer rdb.reader_destroy(&reader)
+	_, status := ship.read_anchor(&reader, &record)
+	expect(status != .IO, "a snapshot in memory fails to be read")
+}
+
 fuzz_change_log :: proc(data: []u8) -> bool {
 	if len(data) == 0 {
 		return true
 	}
+	repair := data[0] & 1 == 0
+	check_anchor(data[1:], repair)
 	decoded: log.Scope
 	names: [dynamic]string
 	defer delete(names)
@@ -172,7 +195,6 @@ fuzz_change_log :: proc(data: []u8) -> bool {
 	rest := data[1:]
 	take_file(&rest, &disk.files[0])
 	disk.files[0].name = {kind = .Epoch}
-	repair := data[0] & 1 == 0
 	if repair {
 		sum := 24 if len(disk.files[0].bytes) <= 28 else 28
 		reseal(disk.files[0].bytes[:], 0, sum)

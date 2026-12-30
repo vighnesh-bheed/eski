@@ -137,6 +137,31 @@ def unseal(data):
     return data[:-8] + bytes(8)
 
 
+def unpacked(data, size):
+    out = bytearray()
+    at = 0
+    while at < len(data):
+        control = data[at]
+        at += 1
+        if control < 32:
+            out += data[at:at + control + 1]
+            at += control + 1
+            continue
+        count = control >> 5
+        if count == 7:
+            count += data[at]
+            at += 1
+        start = len(out) - ((control & 31) << 8 | data[at]) - 1
+        at += 1
+        if start < 0:
+            raise ValueError('a compressed string points before its start')
+        for i in range(count + 2):
+            out.append(out[start + i])
+    if len(out) != size:
+        raise ValueError('a compressed string has another length')
+    return bytes(out)
+
+
 def plain_string(raw):
     head = raw[0]
     kind = head >> 6
@@ -154,7 +179,11 @@ def plain_string(raw):
         return str(int.from_bytes(raw[1:3], 'little', signed=True)).encode()
     if head == 0xC2:
         return str(int.from_bytes(raw[1:5], 'little', signed=True)).encode()
-    raise ValueError('compressed string in a labelled record')
+    p = rdbcmp.Parser(raw)
+    p.raw(1)
+    packed = p.length()[0]
+    size = p.length()[0]
+    return unpacked(p.raw(packed), size)
 
 
 def records(data):

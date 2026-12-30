@@ -5,7 +5,7 @@ HEX = set(b'0123456789abcdefABCDEF')
 KNOWN = {b'get', b'set', b'ping', b'echo', b'select', b'auth', b'hello', b'quit', b'reset', b'client', b'label', b'context',
          b'multi', b'exec', b'discard', b'watch', b'unwatch', b'subscribe', b'psubscribe', b'ssubscribe', b'save', b'bgsave',
          b'bgrewriteaof', b'dump', b'restore', b'migrate', b'debug', b'monitor', b'swapdb', b'latency', b'memory', b'slowlog', b'config', b'shutdown', b'eval', b'publish',
-         b'script', b'function', b'lastsave'}
+         b'script', b'function', b'lastsave', b'changelog'}
 PERSISTENCE = {b'migrate'}
 OLD_PERSISTENCE = {b'save', b'bgsave', b'bgrewriteaof', b'dump', b'restore', b'migrate'}
 SNAPSHOT_TOP = {b'save', b'bgsave', b'shutdown', b'bgrewriteaof'}
@@ -334,7 +334,7 @@ class Arrival:
             return True
         if n == b'label':
             return any(self.arg_is(args, 1, w) for w in (b'whoami', b'help', b'session'))
-        if n == b'context':
+        if n in (b'context', b'changelog'):
             return self.arg_is(args, 1, b'help')
         if n == b'client':
             return any(self.arg_is(args, 1, w) for w in (b'setname', b'setinfo', b'id'))
@@ -424,7 +424,7 @@ class Arrival:
         config = n == b'config' and ((self.arg_is(args, 1, b'set') and self.mutant != 'config_set_open') or
                                      (self.arg_is(args, 1, b'rewrite') and self.mutant != 'config_rewrite_open') or
                                      (self.arg_is(args, 1, b'get') and self.mutant == 'config_get_top'))
-        return old or n in SNAPSHOT_TOP or config
+        return old or n in SNAPSHOT_TOP or config or (n == b'changelog' and not self.arg_is(args, 1, b'help'))
 
     def arrive(self, c, args, run=True):
         login = c['login']
@@ -1967,6 +1967,7 @@ def corpus(helpers, seed, sessions=64, steps=160, watch_sessions=32, episodes=30
                      [x(b'DEBUG'), x(b'RELOAD'), x(b'NOSAVE')], [x(b'DEBUG'), x(b'SLEEP'), x(b'0')], [x(b'DUMP'), x(b'k')],
                      [x(b'RESTORE'), x(b'k'), x(b'0'), x(b'v')], [x(b'restore'), x(b'k'), x(b'0'), x(b'v'), x(b'REPLACE')],
                      [x(b'LASTSAVE')], [x(b'lastsave')], [x(b'MONITOR')], [x(b'CONFIG'), x(b'RESETSTAT')],
+                     [x(b'CHANGELOG'), x(b'POSITION')], [x(b'changelog'), x(b'position')], [x(b'CHANGELOG'), x(b'help')],
                      [x(b'CONFIG'), x(b'GET'), x(b'save')], [x(b'CONFIG'), x(b'GET'), x(b'dir')], [x(b'CONFIG'), x(b'REWRITE')],
                      [x(b'CONFIG'), x(b'SET'), x(b'maxmemory'), x(b'save')], [x(b'CONFIG'), x(b'SET'), x(b'save')],
                      [x(b'CONFIG'), x(b'SET'), x(b'maxmemory'), x(b'0'), x(b'save'), x(b'v')],

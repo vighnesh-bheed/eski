@@ -3705,7 +3705,7 @@ def run(port, steps):
         elif op == "cat":
             if step[2]:
                 items = sorted(x for x in conns[step[1]].array("ACL CAT " + step[2] + "\r\n")
-                               if x.split("|")[0] not in ("label", "context", "owners") and not x.lower().startswith(("ft.", "json.")))
+                               if x.split("|")[0] not in ("label", "context", "owners", "changelog") and not x.lower().startswith(("ft.", "json.")))
             else:
                 items = [x for x in conns[step[1]].array("ACL CAT\r\n") if x not in ("search", "json")]
             notes.append("cat %s %s" % (step[2], ",".join(items)))
@@ -4630,8 +4630,8 @@ def run(proto):
                              "set", "strappend", "strlen", "toggle", "type")},
           "resp%d COMMAND LIST FILTERBY MODULE ReJSON returned %s" % (proto, sorted(json_commands)))
     module |= search | json_commands
-    own = set(n for n in names_of(j.cmd("COMMAND", "LIST")) if n.split("|")[0] in ("label", "context", "owners"))
-    check(len(own) == 20, "resp%d COMMAND LIST lists %d label, context and owners commands" % (proto, len(own)))
+    own = set(n for n in names_of(j.cmd("COMMAND", "LIST")) if n.split("|")[0] in ("label", "context", "owners", "changelog"))
+    check(len(own) == 23, "resp%d COMMAND LIST lists %d label, context, owners and changelog commands" % (proto, len(own)))
     extra = len([n for n in module | own if "|" not in n])
     module = module | own
     jl = [n for n in names_of(j.cmd("COMMAND", "LIST")) if n not in module]

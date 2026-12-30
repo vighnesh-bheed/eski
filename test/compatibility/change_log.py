@@ -5,6 +5,8 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 
 sys.dont_write_bytecode = True
@@ -28,6 +30,7 @@ END = 3
 OFFLINE = 4
 CONTINUITY = 5
 UNSUPPORTED = 6
+ENDED = 7
 CARRIED = ('labels', 'owners', 'both')
 CASES = ('case_sort_over_expired_field', 'case_refill_over_lower_copy', 'case_set_over_expired', 'case_set_nx',
          'case_store_with_expired_source', 'case_vadd_over_expired_presence', 'case_declassify_onto_expired')
@@ -39,6 +42,14 @@ SECRET = 'FORGOTTENDATA77'
 HELD = 'can still hold data that OWNERS FORGET removed, up to forget sequence %d;'
 DROPPED = 'The change log no longer holds records from before OWNERS FORGET, up to forget sequence %d'
 PENDING = 'eski-change-pending'
+ANCHOR = b'eski-change-anchor'
+BASE_FIELDS = [b'redis-ver', b'redis-bits', b'ctime', b'used-mem', b'aof-base']
+MANIFEST = 'appendonly.aof.manifest'
+NEEDS_TOP = 'ERR this command needs a label that dominates the whole label scheme'
+NEEDS_OPERATOR = 'ERR this command needs a login with the owner-operator right'
+LOG_OFF = 'ERR CHANGELOG POSITION needs change-log-dir'
+LOG_STOPPED = 'ERR the change log is stopped; restart the server to begin a new epoch'
+IN_MULTI = 'ERR Command not allowed inside a transaction'
 
 
 def setUpModule():
@@ -51,6 +62,38 @@ def setUpModule():
 
 def reader(folder, *arguments):
     return subprocess.run([str(READER), str(folder), *map(str, arguments)], capture_output=True, timeout=60)
+
+
+def top(mode):
+    return sl.top(mode) if mode else ()
+
+
+def at(mode, name):
+    return sl.at(mode, *ll.SCOPES[mode][name]) if mode else ()
+
+
+def parsed(text):
+    lines = text.decode().splitlines()
+    head = dict(word.split('=') for word in lines[0].split())
+    return head, {name: value.strip('"') for name, value in (line.split(' ', 1) for line in lines[1:])}
+
+
+def mode_settings(mode):
+    if not mode:
+        return {}
+    words = sl.MODES[mode]['args']
+    settings = {name.removeprefix('--'): value for name, value in zip(words[::2], words[1::2])}
+    settings.setdefault('label-levels', 'UNCLASSIFIED')
+    return settings
+
+
+def base_file(directory):
+    folder = sl.log_dir(directory)
+    for line in (folder / MANIFEST).read_text().splitlines():
+        words = line.split()
+        if words[words.index('type') + 1] == 'b':
+            return folder / words[words.index('file') + 1]
+    raise AssertionError('the manifest names no base')
 
 
 class Base(unittest.TestCase):
@@ -68,7 +111,7 @@ class Base(unittest.TestCase):
     def folder(self, name):
         return cf.make_folder(self.root / name)
 
-    def server(self, name, mirror=None, extra=(), mode=''):
+    def server(self, name, mirror=None, extra=(), mode='', rewritten=True):
         d = self.root / name
         d.mkdir(exist_ok=True)
         extra = tuple(extra)
@@ -79,8 +122,34 @@ class Base(unittest.TestCase):
         else:
             s = sl.plain_server(BINARY, d, (), KEYSPACE_THREADS)
             s.run.arguments += list(extra)
+        if mirror is not None and rewritten:
+            start = s.up
+
+            def up():
+                c = start()
+                sl.wait_rewritten(c, mode, 0)
+                return c
+            s.up = up
         self.servers.append(s)
         return s
+
+    def rewrite(self, mode, c):
+        before = sl.rewrites(c, mode)
+        c.call(*top(mode), 'BGREWRITEAOF')
+        sl.wait_rewritten(c, mode, before)
+
+    def killed(self, s):
+        code = km.died(s.run)
+        km.reap_tracers()
+        self.assertEqual(code, -signal.SIGKILL)
+
+    def restore(self, name, base, stream, mode='', extra=()):
+        s = self.server(name, extra=extra, mode=mode)
+        folder = cf.make_folder(sl.log_dir(s.run.directory))
+        cf.put_file(folder / 'appendonly.aof.1.base.rdb', base.read_bytes())
+        cf.put_file(folder / 'appendonly.aof.1.incr.aof', stream)
+        cf.put_file(folder / MANIFEST, b'file appendonly.aof.1.base.rdb seq 1 type b\nfile appendonly.aof.1.incr.aof seq 1 type i\n')
+        return s.up()
 
     def answers(self, code, text, folder, *arguments):
         got = reader(folder, *arguments)
@@ -138,8 +207,7 @@ class PlainServer(Base):
         c = s.up()
         writes = plain_writes(c, 'one')
         first_file = sl.last_incr(s.run.directory).read_bytes()
-        c.call('BGREWRITEAOF')
-        sl.wait_rewritten(c, '', 0)
+        self.rewrite('', c)
         writes += plain_writes(c, 'two')
         second_file = sl.last_incr(s.run.directory).read_bytes()
         log = cf.Log(folder)
@@ -196,13 +264,22 @@ class PlainServer(Base):
             self.answers(CORRUPT, 'Invalid', folder, command, epoch, 0)
             self.answers(CORRUPT, 'Invalid', folder, command, epoch[1:], first)
         self.answers(END, 'End', folder, 'read', epoch, log.next)
-        self.assertEqual(self.export(folder, epoch, first), (b'*2\r\n$6\r\nSELECT\r\n$1\r\n0\r\n' + log.payload(first), log.next))
+        stream = b'*2\r\n$6\r\nSELECT\r\n$1\r\n0\r\n' + log.payload(first)
+        self.assertEqual(self.export(folder, epoch, first), (stream, log.next))
         s.stop()
         self.answers(OFFLINE, 'Offline', folder, 'read', epoch, log.next)
         self.assertEqual(self.export(folder, epoch, log.next, ended='Offline'), (b'', log.next))
         s.up()
-        self.answers(CONTINUITY, 'Wrong_Epoch', folder, 'read', epoch, first)
         self.assertNotEqual(cf.Log(folder).epoch, log.epoch)
+        self.answers(ENDED, 'Ended', folder, 'read', epoch, log.next)
+        self.answers(CONTINUITY, 'Stale', folder, 'read', epoch, first - 1)
+        self.answers(CONTINUITY, 'Ahead', folder, 'read', epoch, log.next + 1)
+        self.answers(CONTINUITY, 'Wrong_Epoch', folder, 'read', OTHER.hex(), first)
+        self.assertEqual(self.export(folder, epoch, log.next, ended='Ended'), (b'', log.next))
+        self.assertEqual(self.export(folder, epoch, first, ended='Ended'), (stream, log.next))
+        s.stop()
+        s.up()
+        self.answers(CONTINUITY, 'Wrong_Epoch', folder, 'read', epoch, first)
 
 
 class ScopedFiles(Base):
@@ -276,7 +353,8 @@ class ScopedFiles(Base):
     def test_wrong_arguments_print_the_usage(self):
         folder = self.sample()
         epoch = EPOCH.hex()
-        for arguments in ((), ('first', epoch), ('read', epoch), ('scope', epoch, 5, 1), ('export', epoch), ('export', epoch, 5, 1, 1), ('other', epoch, 5)):
+        for arguments in ((), ('first', epoch), ('read', epoch), ('scope', epoch, 5, 1), ('export', epoch), ('export', epoch, 5, 1, 1), ('other', epoch, 5),
+                          ('anchor', epoch)):
             got = reader(folder, *arguments)
             self.assertEqual(got.returncode, USAGE)
             self.assertTrue(got.stderr.startswith(b'usage: eski-change-log DIRECTORY first\n'))
@@ -288,7 +366,7 @@ class ScopedServer(Base):
         folder = self.folder('log')
         s = self.server('a', folder, ('--owners-forget-aof-delay', str(delay)) + tuple(extra), mode)
         c = s.up()
-        c.call(*sl.top(mode), 'DEBUG', 'SET-ACTIVE-EXPIRE', 0)
+        c.call(*top(mode), 'DEBUG', 'SET-ACTIVE-EXPIRE', 0)
         return folder, s, c
 
     def tenant(self, mode, s, c):
@@ -301,12 +379,22 @@ class ScopedServer(Base):
             pair.keeper = sl.Pair(s.client('keeper'))
         return ll.World(mode, pair)
 
+    def write(self, mode, s, c, name, tag):
+        if mode:
+            self.world(mode, s, c).ordinary(ll.SCOPES[mode][name], tag)
+        else:
+            plain_writes(c, tag)
+
     def settings(self, folder, epoch, position):
-        lines = self.answers(0, '', folder, 'scope', epoch, position).decode().splitlines()
-        flags = dict(word.split('=') for word in lines[0].split())
-        return flags, {name: value.strip('"') for name, value in (line.split(' ', 1) for line in lines[1:])}
+        return parsed(self.answers(0, '', folder, 'scope', epoch, position))
+
+    def digests(self, c, prefix):
+        return [c.call(*prefix, 'DEBUG', name) for name in ('DIGEST', 'DIGEST-SCOPES')] + [c.call(*prefix, 'CONFIG', 'GET', 'label-*')]
 
     def same_state(self, mode, c, f, what):
+        if not mode:
+            self.assertEqual(*([one.call('DEBUG', 'DIGEST'), sl.info_lines(one, (), ('keyspace',))] for one in (c, f)), what)
+            return
         diff = sl.differences(sl.state(c, mode), sl.state(f, mode))
         self.assertEqual(diff, [], '%s differ at %r' % (what, diff[:8]))
         for one in (c, f):
@@ -314,11 +402,6 @@ class ScopedServer(Base):
         if sl.MODES[mode]['owners']:
             sequences = [lf.info(one, *sl.top(mode))['owners_forget_sequence'] for one in (c, f)]
             self.assertEqual(sequences[0], sequences[1], what)
-
-    def rewrite(self, mode, c):
-        before = sl.rewrites(c, mode)
-        c.call(*sl.top(mode), 'BGREWRITEAOF')
-        sl.wait_rewritten(c, mode, before)
 
 
 class Replay(ScopedServer):
@@ -336,9 +419,7 @@ class Replay(ScopedServer):
         epoch = log.epoch.hex()
         head, settings = self.settings(folder, epoch, 1)
         self.assertEqual((head['version'], head['labelled'], head['owners']), ('2', str(flags & 1), str(flags >> 1)))
-        wanted = dict(zip((name.removeprefix('--') for name in sl.MODES[mode]['args'][::2]), sl.MODES[mode]['args'][1::2]))
-        wanted.setdefault('label-levels', 'UNCLASSIFIED')
-        self.assertEqual(settings, wanted)
+        self.assertEqual(settings, mode_settings(mode))
         stream, following = self.export(folder, epoch, 1)
         self.assertEqual((stream, following), (first_file, log.next))
         follower, f = self.follow('b', stream, mode=mode)
@@ -394,9 +475,6 @@ class QuotaEviction(ScopedServer):
 
 
 class SchemeChange(ScopedServer):
-    def digests(self, c, prefix):
-        return [c.call(*prefix, 'DEBUG', name) for name in ('DIGEST', 'DIGEST-SCOPES')] + [c.call(*prefix, 'CONFIG', 'GET', 'label-*')]
-
     def test_a_scheme_change_ends_its_segment(self):
         folder, s, c = self.primary('labels')
         old = ['U', 'C', 'S']
@@ -545,7 +623,7 @@ class ScopedRestart(ScopedServer):
         world.ordinary(world.s('low'), 'one')
         world.declassify()
         old = cf.Log(folder)
-        stream, _ = self.export(folder, old.epoch.hex(), 1)
+        stream, following = self.export(folder, old.epoch.hex(), 1)
         follower, f = self.follow('b', stream, mode=mode)
         self.same_state(mode, c, f, 'the primary and the replayed server')
         follower.stop()
@@ -556,8 +634,10 @@ class ScopedRestart(ScopedServer):
         c = s.up()
         log = cf.Log(folder)
         self.assertNotEqual(log.epoch, old.epoch)
-        self.assertEqual((log.flags, log.others, log.next, len(log.segments)), (old.flags, [], 1, 1))
-        self.answers(CONTINUITY, 'Wrong_Epoch', folder, 'read', old.epoch.hex(), 1)
+        self.assertEqual((log.flags, len(log.segments), len(log.others)), (old.flags, 1, len(old.segments)))
+        self.assertEqual([row[0] for row in rows(log.frames())], [sl.SEED])
+        self.assertEqual(cf.Log(folder, old.epoch).frames(), old.frames())
+        self.assertEqual(self.export(folder, old.epoch.hex(), 1, ended='Ended'), (stream, following))
         self.world(mode, s, c).ordinary(ll.SCOPES[mode]['high'], 'two')
         more, _ = self.export(folder, log.epoch.hex(), 1, command='continue')
         for name in ('b', 'copy'):
@@ -723,11 +803,6 @@ class Forget(ForgetServer):
 
 
 class ForgetCrash(ForgetServer):
-    def killed(self, s):
-        code = km.died(s.run)
-        km.reap_tracers()
-        self.assertEqual(code, -signal.SIGKILL)
-
     def check_kill_while_a_forget_ends_its_segment(self, mode):
         folder, s, c = self.primary(mode)
         self.fill(mode, c, FORGOTTEN, SECRET)
@@ -778,7 +853,7 @@ class Crash(ScopedServer):
         folder = self.folder('log-%d' % write)
         s = self.server('a-%d' % write, folder, (), mode)
         c = s.up()
-        p = sl.at(mode, *ll.SCOPES[mode]['mid']) if mode else ()
+        p = at(mode, 'mid')
         epoch = cf.Log(folder).epoch
         path = folder / cf.segment_name(epoch, 1)
         km.attach(s.run.process.pid, ['-P', str(path)], 'pwrite64', write)
@@ -789,9 +864,7 @@ class Crash(ScopedServer):
                 acknowledged += 1
         except (EOFError, OSError):
             pass
-        code = km.died(s.run)
-        km.reap_tracers()
-        self.assertEqual(code, -signal.SIGKILL)
+        self.killed(s)
         self.assertEqual(acknowledged, (write - 1) // 2)
         log = cf.Log(folder)
         self.assertEqual(log.next, acknowledged + 1)
@@ -805,9 +878,430 @@ class Crash(ScopedServer):
         c = s.up()
         again = cf.Log(folder)
         self.assertNotEqual(again.epoch, epoch)
-        self.assertEqual((again.others, again.next), ([], 1))
+        self.assertEqual((again.others, again.next), ([path], 1))
+        self.assertEqual(self.export(folder, epoch.hex(), 1, ended='Ended'), (stream, following))
         for i in range(acknowledged):
             self.assertEqual(c.call(*p, 'GET', 'k%d' % i), b'v%d' % i)
+
+
+class Writer(threading.Thread):
+    def __init__(self, c, scopes):
+        super().__init__(daemon=True)
+        self.c = c
+        self.scopes = scopes
+        self.ending = threading.Event()
+        self.rounds = 0
+        self.error = None
+
+    def commands(self, p, tag, i):
+        return [
+            (*p, 'INCR', 'n%d-%s' % (i % 5, tag)), (*p, 'APPEND', 's%d-%s' % (i % 3, tag), 'x'), (*p, 'RPUSH', 'l%d-%s' % (i % 3, tag), i, i + 1),
+            (*p, 'LPOP', 'l%d-%s' % (i % 3, tag)), (*p, 'HINCRBY', 'h-' + tag, 'f%d' % (i % 7), 1), (*p, 'ZINCRBY', 'z-' + tag, 1, 'm%d' % (i % 7)),
+            ('SELECT', 1), (*p, 'INCR', 'n-' + tag), ('SELECT', 0),
+            (*p, 'EVAL', "redis.call('INCR', KEYS[1]) return redis.call('RPUSH', KEYS[2], ARGV[1])", 2, 'sn-' + tag, 'sl-' + tag, i),
+            (*p, 'MULTI'), ('INCR', 'tn-' + tag), ('RPUSH', 'tl-' + tag, i), ('EXEC',),
+        ]
+
+    def run(self):
+        try:
+            while not self.ending.is_set():
+                sent = [command for i, p in enumerate(self.scopes) for command in self.commands(p, 'scope%d' % i, self.rounds)]
+                self.c.send_many(sent)
+                for command in sent:
+                    value = self.c.reply()
+                    if isinstance(value, ServerError):
+                        raise AssertionError('%r answered %s' % (command, value))
+                self.rounds += 1
+        except Exception as error:
+            self.error = error
+
+    def wait(self):
+        rounds = self.rounds
+        sl.wait_for(lambda: self.rounds > rounds + 1 or self.error, 30, 'the writer to go on')
+
+    def finish(self):
+        self.ending.set()
+        self.join(60)
+        if self.error:
+            raise self.error
+
+
+class AnchorServer(ScopedServer):
+    def kept(self, mode, s, c, name):
+        got = lf.info(c, *top(mode))
+        copy = self.root / name
+        shutil.copyfile(base_file(s.run.directory), copy)
+        return copy, int(got['change_log_anchor_position'])
+
+    def anchor(self, base):
+        return parsed(self.answers(0, '', base, 'anchor'))
+
+    def check_anchor(self, log, base, position, scope, settings):
+        record = cf.scope_record(**scope) if scope else None
+        self.assertEqual(lf.aux_fields(base.read_bytes())[ANCHOR], cf.anchor_record(log.epoch, position, record))
+        flags = log.flags or 0
+        head = {'version': '2' if scope else '1', 'labelled': str(flags & cf.LABELLED), 'owners': str(flags >> 1),
+                'forget': str(scope['forget'] if scope else 0), 'epoch': log.epoch.hex(), 'position': str(position)}
+        self.assertEqual(self.anchor(base), (head, settings))
+
+
+class Anchor(AnchorServer):
+    def grow(self, mode, c):
+        before = sl.rewrites(c, mode)
+        c.call(*top(mode), 'CONFIG', 'SET', 'auto-aof-rewrite-min-size', 1, 'auto-aof-rewrite-percentage', 10)
+        sl.wait_for(lambda: sl.rewrites(c, mode) > before, 40, 'the log to grow into a rewrite')
+        c.call(*top(mode), 'CONFIG', 'SET', 'auto-aof-rewrite-percentage', 0)
+        sl.wait_rewritten(c, mode, before)
+
+    def check_mode(self, mode):
+        folder, s, c = self.primary(mode)
+        bases = [self.kept(mode, s, c, 'base-0')]
+        self.write(mode, s, c, 'mid', 'one')
+        writer = Writer(s.client(), [at(mode, name) for name in ('mid', 'high')] if mode else [()])
+        writer.start()
+        try:
+            for i, rewrite in enumerate((self.rewrite, self.rewrite, self.grow)):
+                writer.wait()
+                rewrite(mode, c)
+                bases.append(self.kept(mode, s, c, 'base-%d' % (i + 1)))
+            writer.wait()
+        finally:
+            writer.finish()
+        log = cf.Log(folder)
+        positions = [position for _, position in bases]
+        self.assertEqual(positions[0], 1)
+        self.assertEqual(positions + [log.next], sorted(set(positions + [log.next])))
+        got = lf.info(c, *top(mode))
+        self.assertEqual([got['change_log_' + name] for name in ('status', 'epoch', 'next_position')], ['ok', log.epoch.hex(), str(log.next)])
+        for i, (base, position) in enumerate(bases):
+            self.check_anchor(log, base, position, log.scope_at(position), mode_settings(mode))
+            stream, following = self.export(folder, log.epoch.hex(), position)
+            self.assertEqual(following, log.next)
+            self.same_state(mode, c, self.restore('b%d' % i, base, stream, mode), 'the primary and base %d with its changes' % i)
+
+    def check_rename(self, mode):
+        folder, s, c = self.primary(mode)
+        owner = ll.SCOPES[mode]['mid'][1]
+        old, new = ['U', 'C', 'S'], ['U', 'CUI', 'S']
+        renamed = {'label-levels': ','.join(new)}
+        c.call(*sl.at(mode, 'C', owner), 'RPUSH', 'list', 1)
+        c.call(*sl.top(mode), 'CONFIG', 'SET', 'label-levels', renamed['label-levels'])
+        base, position = self.kept(mode, s, c, 'base')
+        c.call(*sl.at(mode, 'CUI', owner), 'RPUSH', 'list', 2)
+        log = cf.Log(folder)
+        self.assertEqual([log.scope_at(p)['levels'] for p in (position, position + 1)], [old, new])
+        self.assertIn([b'CONFIG', b'SET', b'label-levels', renamed['label-levels'].encode()], rows([f for f in log.frames() if f[0] == position]))
+        self.check_anchor(log, base, position, log.scope_at(position + 1), mode_settings(mode) | renamed)
+        stream, _ = self.export(folder, log.epoch.hex(), position)
+        f = self.restore('b', base, stream, mode, ('--label-levels', renamed['label-levels']))
+        self.assertEqual(self.digests(f, sl.top(mode)), self.digests(c, sl.top(mode)))
+        self.assertEqual(f.call(*sl.at(mode, 'CUI', owner), 'LRANGE', 'list', 0, -1), [b'1', b'2'])
+
+
+class AnchorForget(ForgetServer, AnchorServer):
+    def check_shutdown(self, mode):
+        folder, s, c = self.primary(mode)
+        self.fill(mode, c, FORGOTTEN, SECRET)
+        self.fill(mode, c, 'stays-user-5', 'kept')
+        self.forget(mode, c)
+        want = sl.state(c, mode)
+        self.assertEqual(s.stop(), 0)
+        log = cf.Log(folder)
+        base = base_file(s.run.directory)
+        position = int(self.anchor(base)[0]['position'])
+        self.assertEqual({row[0] for row in rows([f for f in log.frames() if f[0] >= position])}, {sl.SEED})
+        self.assertEqual(log.scope_at(position)['forget'], 1)
+        self.check_anchor(log, base, position, log.scope_at(position), mode_settings(mode))
+        stream, _ = self.export(folder, log.epoch.hex(), position, ended='Offline')
+        f = self.restore('b', base, stream, mode)
+        self.assertEqual(sl.differences(want, sl.state(f, mode)), [])
+        self.assertEqual(lf.info(f, *sl.top(mode))['owners_forget_sequence'], '1')
+        for needle in (FORGOTTEN, SECRET):
+            self.assertEqual(sl.holding(self.root / 'b', needle), [])
+
+
+class AnchorFiles(AnchorServer):
+    def snapshot(self, *values, after=b''):
+        path = self.root / 'snapshot.rdb'
+        fields = b''.join(b'\xfa' + lf.string(ANCHOR) + value for value in values)
+        path.write_bytes(lf.seal(lf.aux_head() + fields + after))
+        return path
+
+    def packed(self, data):
+        body = b''.join(bytes([len(data[i:i + 32]) - 1]) + data[i:i + 32] for i in range(0, len(data), 32))
+        return b'\xc3' + lf.length(len(body)) + lf.length(len(data)) + body
+
+    def test_the_tool_reads_anchors_of_an_independent_writer(self):
+        words = ' forget=%d epoch=' + EPOCH.hex() + ' position=9\n'
+        scope = cf.scope_record(3, 4, ['U', 'TOP SECRET'], ['A', 'B-2'], ['WEB'])
+        cases = [(cf.anchor_record(EPOCH, 9), 'version=1 labelled=0 owners=0' + words % 0),
+                 (cf.anchor_record(EPOCH, 9, scope), 'version=2 labelled=1 owners=1' + words % 4 +
+                  'label-levels "U,TOP SECRET"\nlabel-compartments "A,B-2"\nlabel-trust-levels "WEB"\nowners yes\n')]
+        for record, text in cases:
+            for value in (lf.string(record), self.packed(record)):
+                base = self.snapshot(value, after=lf.select(0) + lf.string_key('k', 'v'))
+                self.assertEqual(self.answers(0, '', base, 'anchor'), text.encode())
+                self.assertEqual(lf.aux_fields(base.read_bytes())[ANCHOR], record)
+
+    def test_damaged_missing_and_unknown_anchors_are_refused(self):
+        record = cf.anchor_record(EPOCH, 9, cf.scope_record(1, 0, ['U', 'S']))
+        good = lf.string(record)
+        self.answers(CORRUPT, 'No_Anchor', self.snapshot(), 'anchor')
+        self.answers(CORRUPT, 'No_Anchor', self.snapshot(after=lf.select(0) + b'\xfa' + lf.string(ANCHOR) + good), 'anchor')
+        self.answers(CORRUPT, 'Corrupt', self.snapshot(good, good), 'anchor')
+        self.answers(CORRUPT, 'Corrupt', self.snapshot(lf.string(b'')), 'anchor')
+        for at_byte in (3, 4, 20, 28, 33, len(record) - 1):
+            damaged = bytearray(record)
+            damaged[at_byte] ^= 1
+            self.answers(CORRUPT, 'Corrupt', self.snapshot(lf.string(bytes(damaged))), 'anchor')
+        for changed in ({0: 2}, {1: 3}):
+            later = bytearray(record[:-4])
+            for at_byte, value in changed.items():
+                later[at_byte] = value
+            self.answers(UNSUPPORTED, 'Unsupported', self.snapshot(lf.string(cf.summed(bytes(later)))), 'anchor')
+        for changed in ({1: 0}, {1: 1}, {2: 2}, {2: 3}):
+            other = bytearray(record[:-4])
+            for at_byte, value in changed.items():
+                other[at_byte] = value
+            self.answers(CORRUPT, 'Corrupt', self.snapshot(lf.string(cf.summed(bytes(other)))), 'anchor')
+        self.answers(CORRUPT, 'Corrupt', self.snapshot(lf.string(cf.anchor_record(EPOCH, 0))), 'anchor')
+        self.answers(CORRUPT, 'Corrupt', self.snapshot(lf.string(cf.anchor_record(bytes(16), 9))), 'anchor')
+        path = self.snapshot(good)
+        data = path.read_bytes()
+        for size in (0, 5, 9, 20, len(data) - 9 - len(record) // 2):
+            path.write_bytes(data[:size])
+            self.answers(CORRUPT, 'Corrupt', path, 'anchor')
+        path.write_bytes(b'*1\r\n$4\r\nPING\r\n' + data)
+        self.answers(CORRUPT, 'Corrupt', path, 'anchor')
+        path.unlink()
+        self.answers(CORRUPT, 'Missing', path, 'anchor')
+
+
+class NoAnchor(Base):
+    def fields(self, s):
+        return list(lf.aux_fields(base_file(s.run.directory).read_bytes()))
+
+    def test_only_a_base_beside_a_running_log_has_an_anchor(self):
+        s = self.server('plain')
+        c = s.up()
+        c.call('SET', 'k', 1)
+        self.rewrite('', c)
+        self.assertEqual(self.fields(s), BASE_FIELDS)
+        self.answers(CORRUPT, 'No_Anchor', base_file(s.run.directory), 'anchor')
+        self.assertEqual([name for name in lf.info(c) if name.startswith('change_log_')], [])
+        folder = self.folder('log')
+        s = self.server('mirrored', folder, ('--change-log-segment-bytes', '65'))
+        c = s.up()
+        c.call('SET', 'k', 1)
+        self.rewrite('', c)
+        self.assertEqual(self.fields(s), BASE_FIELDS + [ANCHOR])
+        self.assertEqual(lf.info(c)['change_log_anchor_position'], '2')
+        c.call('SAVE')
+        self.assertEqual(list(lf.aux_fields((s.run.directory / 'dump.rdb').read_bytes())), BASE_FIELDS)
+        (folder / PENDING).mkdir()
+        c.call('SET', 'k', 2)
+        self.assertIn('Change log stopped', s.run.log())
+        self.rewrite('', c)
+        self.assertEqual(self.fields(s), BASE_FIELDS)
+        got = lf.info(c)
+        self.assertEqual([got['change_log_' + name] for name in ('status', 'next_position', 'anchor_position')], ['stopped', '2', '0'])
+
+    def test_a_base_of_commands_has_no_anchor(self):
+        folder = self.folder('log')
+        s = self.server('a', folder, ('--aof-use-rdb-preamble', 'no'), rewritten=False)
+        c = s.up()
+        c.call('SET', 'k', 1)
+        self.rewrite('', c)
+        self.answers(CORRUPT, 'Corrupt', base_file(s.run.directory), 'anchor')
+        got = lf.info(c)
+        self.assertEqual([got['change_log_' + name] for name in ('status', 'next_position', 'anchor_position')], ['ok', '2', '0'])
+
+
+class AnchorKill(AnchorServer):
+    POINTS = ('next-file', 'base-rename', 'manifest-rename', 'old-base')
+
+    def check_kill(self, mode, point):
+        folder, s, c = self.primary(mode)
+        self.write(mode, s, c, 'mid', 'one')
+        self.rewrite(mode, c)
+        self.write(mode, s, c, 'high', 'two')
+        sl.wait_history_gone(s.run.directory)
+        directory = sl.log_dir(s.run.directory)
+        numbers = [int(path.name.split('.')[2]) for path in (base_file(s.run.directory), sl.last_incr(s.run.directory))]
+        base_name = 'appendonly.aof.%d.base.rdb'
+        name, calls, when = {
+            'next-file': ('appendonly.aof.%d.incr.aof' % (numbers[1] + 1), km.OPEN, 1),
+            'base-rename': (None, km.RENAME, 2),
+            'manifest-rename': ('temp-' + MANIFEST, km.RENAME, 2),
+            'old-base': (base_name % numbers[0], 'unlink,unlinkat', 1),
+        }[point]
+        before = cf.Log(folder)
+        km.attach(s.run.process.pid, ['-P', directory.name + '/' + name, '-P', str(directory / name)] if name else [], calls, when)
+        try:
+            c.call(*top(mode), 'BGREWRITEAOF')
+        except (EOFError, OSError):
+            pass
+        self.killed(s)
+        found = sorted(int(path.name.split('.')[2]) for path in directory.glob('*.base.rdb'))
+        self.assertEqual(found, numbers[:1] if point in ('next-file', 'base-rename') else [numbers[0], numbers[0] + 1])
+        bases = []
+        for number in found:
+            bases.append(self.root / ('base-%d' % number))
+            shutil.copyfile(directory / (base_name % number), bases[-1])
+        c = s.up()
+        old = cf.Log(folder, before.epoch)
+        self.assertNotEqual(cf.Log(folder).epoch, before.epoch)
+        self.assertEqual([f for f in old.frames() if f[0] < before.next], before.frames())
+        for base in bases:
+            head, settings = self.anchor(base)
+            self.assertEqual((head['epoch'], settings), (before.epoch.hex(), mode_settings(mode)))
+            stream, following = self.export(folder, before.epoch.hex(), int(head['position']), ended='Ended')
+            self.assertEqual(following, old.next)
+            self.same_state(mode, c, self.restore('from-' + base.name, base, stream, mode), 'the restarted server and ' + base.name)
+
+
+class Retained(ScopedServer):
+    def check_kill(self, mode):
+        folder, s, c = self.primary(mode)
+        p = at(mode, 'mid')
+        epoch = cf.Log(folder).epoch.hex()
+        sent = 5000
+        c.send_many([p + ('INCR', 'n')] * sent)
+        acknowledged = 0
+        try:
+            while acknowledged < sent:
+                if acknowledged == 100:
+                    s.kill()
+                self.assertEqual(c.reply(), acknowledged + 1)
+                acknowledged += 1
+        except (EOFError, OSError):
+            pass
+        c = s.up()
+        value = int(c.call(*p, 'GET', 'n'))
+        stream, _ = self.export(folder, epoch, 1, ended='Ended')
+        held = sum(row[-2:] == [b'INCR', b'n'] for row in sl.records(stream))
+        self.assertEqual(sorted((acknowledged, held, value, sent)), [acknowledged, held, value, sent])
+        self.assertEqual(s.stop(), 0)
+        s.up()
+        self.answers(CONTINUITY, 'Wrong_Epoch', folder, 'read', epoch, 1)
+        self.assertEqual([path.name for path in folder.iterdir() if epoch in path.name], [])
+
+    def test_retention_removes_the_retired_epoch_first(self):
+        folder = self.folder('log')
+        retain = 1600
+        s = self.server('a', folder, ('--change-log-segment-bytes', '400', '--change-log-retain-bytes', str(retain)))
+        c = s.up()
+        for i in range(40):
+            c.call('SET', 'k%d' % i, 'v' * 40)
+        old = cf.Log(folder)
+        self.assertEqual(s.stop(), 0)
+        c = s.up()
+        kept = [segment.first for segment in old.segments]
+        self.assertGreater(kept[0], 1)
+        seen = []
+        for i in range(60):
+            c.call('SET', 'k%d' % i, 'w' * 40)
+            log = cf.Log(folder)
+            self.assertLessEqual(sum(path.stat().st_size for path in log.others + [folder / cf.segment_name(log.epoch, x.first) for x in log.segments]), retain)
+            left = [int(path.name.split('-')[-1].split('.')[0], 16) for path in log.others]
+            self.assertEqual(left, kept[len(kept) - len(left):])
+            if not left:
+                break
+            self.assertEqual(log.segments[0].first, 1)
+            if left[0] != kept[0]:
+                self.answers(CONTINUITY, 'Stale', folder, 'read', old.epoch.hex(), kept[0])
+                self.assertEqual(self.export(folder, old.epoch.hex(), left[0], ended='Ended')[1], old.next)
+            seen.append(len(left))
+        self.assertEqual((left, seen), ([], sorted(seen, reverse=True)))
+        self.assertGreater(len(set(seen)), 2)
+        self.answers(CONTINUITY, 'Wrong_Epoch', folder, 'read', old.epoch.hex(), old.next)
+
+
+class RetainedForget(ForgetServer):
+    def check_mode(self, mode):
+        folder, s, c = self.primary(mode)
+        self.fill(mode, c, FORGOTTEN, SECRET)
+        old = cf.Log(folder)
+        self.assertEqual(s.stop(), 0)
+        c = s.up()
+        self.assertTrue(sl.holding(folder, SECRET))
+        self.assertEqual(self.export(folder, old.epoch.hex(), 1, ended='Ended')[1], old.next)
+        self.forget(mode, c)
+        self.rewrite(mode, c)
+        self.wait_dropped(mode, c, 1)
+        self.assert_gone(s, folder)
+        self.answers(CONTINUITY, 'Wrong_Epoch', folder, 'export', old.epoch.hex(), 1)
+        self.assertEqual(cf.Log(folder).others, [])
+
+
+class StartupRewrite(Base):
+    def test_a_start_beside_a_log_writes_one_base(self):
+        commands = ('--aof-use-rdb-preamble', 'no')
+        for name, mirror, extra, count in (('mirrored', 'mirrored-log', (), 1), ('unmirrored', None, (), 0), ('commands', 'commands-log', commands, 0)):
+            with self.subTest(server=name):
+                s = self.server(name, mirror and self.folder(mirror), extra, rewritten=False)
+                for start in range(2):
+                    c = s.up()
+                    c.call('SET', 'k', start)
+                    if count:
+                        sl.wait_rewritten(c, '', 0)
+                    time.sleep(0.5)
+                    got = lf.info(c)
+                    self.assertEqual([got['aof_' + key] for key in ('rewrites', 'rewrite_scheduled', 'rewrite_in_progress')], [str(count), '0', '0'])
+                    self.assertEqual(s.stop(), 0)
+
+
+class Position(ScopedServer):
+    def fields(self, c, prefix):
+        return [name for name in lf.info(c, *prefix) if name.startswith('change_log_')]
+
+    def check_mode(self, mode):
+        folder, s, c = self.primary(mode, ('--change-log-segment-bytes', '65'))
+        p, t = at(mode, 'mid'), top(mode)
+        epoch = cf.Log(folder).epoch.hex().encode()
+        self.assertEqual(c.call(*t, 'CHANGELOG', 'POSITION'), [b'epoch', epoch, b'next', 1])
+        writes = [p + ('SET', 'k%d' % i, i) for i in range(10)]
+        c.send_many(writes[:5] + [t + ('CHANGELOG', 'POSITION')] + writes[5:] + [t + ('changelog', 'position')])
+        got = [c.reply() for _ in range(12)]
+        frames = cf.Log(folder).frames()
+        for reply, count in ((got[5], 5), (got[11], 10)):
+            before = rows([f for f in frames if f[0] < reply[3]])
+            self.assertEqual([row for row in before if b'SET' in row], [[str(word).encode() for word in write] for write in writes[:count]])
+            self.assertEqual(reply[:3], [b'epoch', epoch, b'next'])
+        third = s.client()
+        third.call('HELLO', 3)
+        self.assertEqual(third.call(*t, 'CHANGELOG', 'POSITION'), {b'epoch': epoch, b'next': got[11][3]})
+        self.assertEqual(self.fields(c, t), ['change_log_' + name for name in ('status', 'epoch', 'next_position', 'anchor_position')])
+        self.assertTrue(c.call('CHANGELOG', 'HELP')[0].startswith('CHANGELOG <subcommand>'))
+        self.assertIn('unknown subcommand', error_of(c, *t, 'CHANGELOG', 'OTHER').lower())
+        c.call(*t, 'MULTI')
+        self.assertEqual(error_of(c, *t, 'CHANGELOG', 'POSITION'), IN_MULTI)
+        c.call('DISCARD')
+        self.assertIn('not allowed from script', error_of(c, *t, 'EVAL', "return redis.call('CHANGELOG', 'POSITION')", 0))
+        (folder / PENDING).mkdir()
+        c.call(*p, 'SET', 'stops', 1)
+        self.assertEqual(error_of(c, *t, 'CHANGELOG', 'POSITION'), LOG_STOPPED)
+        (folder / PENDING).rmdir()
+        self.assertEqual(s.stop(), 0)
+        c = s.up()
+        self.assertEqual(c.call(*t, 'CHANGELOG', 'POSITION'), [b'epoch', cf.Log(folder).epoch.hex().encode(), b'next', 1])
+
+    def test_a_server_without_a_log_has_no_position(self):
+        c = self.server('a').up()
+        self.assertEqual(error_of(c, 'CHANGELOG', 'POSITION'), LOG_OFF)
+
+    def refused(self, mode, c, prefix, text):
+        self.assertEqual(error_of(c, *prefix, 'CHANGELOG', 'POSITION'), text)
+        self.assertEqual(self.fields(c, prefix), [])
+        self.assertTrue(c.call(*prefix, 'CHANGELOG', 'HELP')[0].startswith('CHANGELOG <subcommand>'))
+
+    def check_refusals(self, mode):
+        _, s, c = self.primary(mode)
+        if sl.MODES[mode]['labelled']:
+            self.refused(mode, c, at(mode, 'low'), NEEDS_TOP)
+            self.refused(mode, c, at(mode, 'high'), NEEDS_TOP)
+        if sl.MODES[mode]['owners']:
+            self.refused(mode, self.tenant(mode, s, c), sl.at(mode, sl.MODES[mode]['top'], 'u1'), NEEDS_OPERATOR)
 
 
 def mode_test(method, *arguments):
@@ -824,9 +1318,11 @@ for _mode in CARRIED:
     setattr(ScopedRestart, 'test_a_restart_starts_a_%s_epoch_that_continues_the_state' % _mode, mode_test('check_mode', _mode))
     setattr(ScopedStream, 'test_pipelined_%s_writes_keep_their_order_and_heads' % _mode, mode_test('check_order', _mode))
     setattr(ScopedStream, 'test_small_%s_segments_each_hold_a_scope_and_a_record' % _mode, mode_test('check_small_segments', _mode))
+    setattr(Position, 'test_a_%s_position_needs_the_top' % _mode, mode_test('check_refusals', _mode))
     if sl.MODES[_mode]['labelled']:
         setattr(QuotaEviction, 'test_label_quota_evictions_replay_%s' % _mode,
                 mode_test('check_mode', _mode, ('C', ''), 'LABEL', 'QUOTA', 'C'))
+        setattr(Anchor, 'test_a_base_after_a_rename_holds_the_new_names_%s' % _mode, mode_test('check_rename', _mode))
     if sl.MODES[_mode]['owners']:
         setattr(QuotaEviction, 'test_owner_quota_evictions_replay_%s' % _mode,
                 mode_test('check_mode', _mode, ll.SCOPES[_mode]['mid'], 'OWNERS', 'QUOTA', ll.SCOPES[_mode]['mid'][1]))
@@ -836,11 +1332,20 @@ for _mode in CARRIED:
         setattr(Forget, 'test_a_clean_shutdown_empties_the_%s_log_of_a_forgotten_user' % _mode, mode_test('check_shutdown', _mode))
         setattr(Forget, 'test_a_shutdown_without_a_save_warns_about_the_%s_log' % _mode, mode_test('check_shutdown_without_a_save', _mode))
         setattr(Forget, 'test_a_stopped_%s_log_warns_at_each_forget' % _mode, mode_test('check_stopped_log', _mode))
+        setattr(AnchorForget, 'test_the_base_of_a_%s_shutdown_has_no_forgotten_data' % _mode, mode_test('check_shutdown', _mode))
+        setattr(RetainedForget, 'test_a_forget_reaches_the_retired_%s_epoch' % _mode, mode_test('check_mode', _mode))
 setattr(ForgetCrash, 'test_a_kill_while_a_forget_ends_its_segment', mode_test('check_kill_while_a_forget_ends_its_segment', 'both'))
 for _unlink in (1, 2, 3):
     setattr(ForgetCrash, 'test_a_kill_before_segment_%d_is_dropped' % _unlink, mode_test('check_kill_while_segments_are_dropped', 'both', _unlink))
 for _mode in ('',) + CARRIED:
-    setattr(Crash, 'test_a_kill_at_each_write_of_a_%s_log' % (_mode or 'plain'), mode_test('check_mode', _mode))
+    _name = _mode or 'plain'
+    setattr(Crash, 'test_a_kill_at_each_write_of_a_%s_log' % _name, mode_test('check_mode', _mode))
+    setattr(Anchor, 'test_every_%s_base_and_its_changes_give_the_running_state' % _name, mode_test('check_mode', _mode))
+    setattr(Retained, 'test_a_killed_%s_epoch_holds_every_answered_write' % _name, mode_test('check_kill', _mode))
+    setattr(Position, 'test_the_position_follows_every_earlier_%s_write' % _name, mode_test('check_mode', _mode))
+for _mode in ('', 'both'):
+    for _point in AnchorKill.POINTS:
+        setattr(AnchorKill, 'test_a_kill_at_the_%s_leaves_usable_%s_bases' % (_point, _mode or 'plain'), mode_test('check_kill', _mode, _point))
 
 
 def main():

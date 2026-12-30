@@ -4920,6 +4920,7 @@ aof_rewrite_sync :: proc() -> bool {
 	aof.rewrite_preamble = aof.preamble
 	aof.rewrite_state = aof.state
 	aof.forget_at_start = access_forget_seq
+	change_log_anchor_take()
 	if labels_on || access_save_forced {
 		access_prepare_save()
 	}
@@ -4949,6 +4950,7 @@ aof_rewrite_sync :: proc() -> bool {
 	aof_retry_at = 0
 	aof_retry_reported = false
 	aof_private_modes()
+	change_log_base_installed()
 	access_aof_rewritten(aof.forget_at_start)
 	aof_forget_confirm()
 	plog(LOG_NOTICE, "Synchronous AOF rewrite finished successfully")
@@ -5006,6 +5008,7 @@ aof_rewrite_background :: proc() -> bool {
 	aof.rewrite_preamble = aof.preamble
 	aof.rewrite_state = aof.state
 	aof.forget_at_start = access_forget_seq
+	change_log_anchor_take()
 	if labels_on {
 		access_prepare_save()
 	}
@@ -5493,6 +5496,7 @@ aof_rewrite_succeeded :: proc(pid: linux.Pid) {
 	aof.last_rewrite_err = false
 	aof_retry_at = 0
 	aof_retry_reported = false
+	change_log_base_installed()
 	access_aof_rewritten(aof.forget_at_start)
 	aof_forget_confirm()
 	plog(LOG_NOTICE, "Background AOF rewrite finished successfully")

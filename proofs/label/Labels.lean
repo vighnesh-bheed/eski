@@ -420,6 +420,8 @@ import Labels.OwnerForget
 #print axioms Labels.snapshot_commands_top
 #print axioms Labels.debug_top
 #print axioms Labels.open_commands
+#print axioms Labels.changelog_top
+#print axioms Labels.changelog_help_open
 #print axioms Labels.config_write_top
 #print axioms Labels.config_read_open
 #print axioms Labels.gate_persistence_wins

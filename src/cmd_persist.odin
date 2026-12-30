@@ -4,6 +4,7 @@ import "base:intrinsics"
 import "base:runtime"
 import "core:crypto/blake2b"
 import "core:sys/linux"
+import "changelog"
 import ht "hashtype"
 import lb "label"
 import lt "listtype"
@@ -443,6 +444,9 @@ persist_write_table :: proc(w: ^rdb.Writer, db: ^Db, lru: bool, lfu: bool, proce
 persist_write_rdb :: proc(w: ^rdb.Writer, aof_base: bool = false) -> bool {
 	persist_seed_written = false
 	rdb.put_header(w, persist_unix_now(), i64(mem_used()), aof_base)
+	if aof_base {
+		change_log_anchor_write(w)
+	}
 	mode, labelled := access_save_mode()
 	if labelled && !access_write_header(w, mode) {
 		return false
@@ -1127,7 +1131,7 @@ persist_handle_aux :: proc(key: []u8, val: []u8) {
 		if v, good := persist_aux_int(val); good && v != 0 {
 			plog(LOG_NOTICE, "RDB is base AOF")
 		}
-	case "redis-bits", "aof-preamble", "repl-stream-db", "repl-id", "repl-offset", "lua":
+	case "redis-bits", "aof-preamble", "repl-stream-db", "repl-id", "repl-offset", "lua", changelog.ANCHOR_FIELD:
 	case:
 		plog(LOG_DEBUG, "Unrecognized RDB AUX field: '", name, "'")
 	}
@@ -2076,6 +2080,9 @@ persist_info :: proc(b: ^[dynamic]u8) {
 	}
 	if owners_on && access.top {
 		access_info_forget(b)
+	}
+	if persist_info_open() {
+		change_log_info(b)
 	}
 	if pst.loading {
 		persist_info_loading(b)

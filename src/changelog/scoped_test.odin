@@ -250,7 +250,7 @@ expect_records :: proc(t: ^testing.T, disk: Disk, epoch: Epoch, from, through: u
 	_, status = read(disk, {epoch, through + 1}, &again)
 	testing.expect_value(t, status, tail)
 	_, status = read(disk, {epoch, through + 2}, &again)
-	testing.expect_value(t, status, Status.Ahead if tail == .End else tail)
+	testing.expect_value(t, status, Status.Ahead if tail == .End || tail == .Ended else tail)
 }
 
 @(test)
@@ -698,4 +698,249 @@ holes_and_torn_middles_are_corrupt :: proc(t: ^testing.T) {
 	_, status = read(f.disk, {SAMPLE, 2}, &buffer)
 	testing.expect_value(t, status, Status.Corrupt)
 	testing.expect_value(t, recover(&log, f.disk, WIDE), Status.Corrupt)
+}
+
+@(private = "file")
+numbered :: proc(number: u8) -> Epoch {
+	return {0 = number, 15 = 9}
+}
+
+@(private = "file")
+write_records :: proc(t: ^testing.T, log: ^Log, from, through: int) {
+	for i in from ..= through {
+		testing.expect_value(t, append_record(log, i32(i), text(i)), Status.Ok)
+	}
+}
+
+@(private = "file")
+restart :: proc(t: ^testing.T, disk: Disk, log: ^Log, number: u8, limits: Limits, scope: []u8 = nil) {
+	close(log)
+	previous: Log
+	defer close(&previous)
+	testing.expect_value(t, recover(&previous, disk, limits), Status.Ok)
+	epoch := numbered(number)
+	begun := begin(log, disk, epoch, limits, &previous) if scope == nil else begin_scoped(log, disk, epoch, limits, scope, &previous)
+	testing.expect_value(t, begun, Status.Ok)
+	kept, listed := first(disk)
+	testing.expect_value(t, listed, Status.Ok)
+	testing.expect_value(t, kept, Cursor{epoch, 1})
+}
+
+@(private = "file")
+expect_read :: proc(t: ^testing.T, disk: Disk, cursor: Cursor, want: Status, loc := #caller_location) {
+	buffer: [dynamic]u8
+	defer delete(buffer)
+	_, status := read(disk, cursor, &buffer)
+	testing.expect_value(t, status, want, loc)
+}
+
+@(test)
+a_retired_epoch_stays_readable_until_the_next_start :: proc(t: ^testing.T) {
+	f: Fixture
+	if !fixture_open(t, &f) {
+		return
+	}
+	defer fixture_close(&f)
+	log: Log
+	defer close(&log)
+	limits := Limits{160, 1 << 20}
+	testing.expect_value(t, begin(&log, f.disk, numbered(1), limits), Status.Ok)
+	write_records(t, &log, 1, 5)
+	testing.expect_value(t, len(log.segments), 2)
+	follower: Reader
+	defer reader_close(&follower)
+	buffer: [dynamic]u8
+	defer delete(buffer)
+	testing.expect_value(t, reader_open(&follower, f.disk, {numbered(1), 5}), Status.Ok)
+	for want in ([]Status{.Ok, .End}) {
+		_, status := reader_next(&follower, &buffer)
+		testing.expect_value(t, status, want)
+	}
+	name := File_Name{.Segment, log.segments[1].cursor}
+	torn := make([dynamic]u8, context.temp_allocator)
+	append(&torn, ..contents(t, f.disk, name))
+	append(&torn, "CLF1")
+	overwrite(t, f.disk, name, torn[:])
+	restart(t, f.disk, &log, 2, limits)
+	_, status := reader_next(&follower, &buffer)
+	testing.expect_value(t, status, Status.Ended)
+	write_records(t, &log, 1, 4)
+	expect_records(t, f.disk, numbered(1), 1, 5, nil, .Ended)
+	expect_records(t, f.disk, numbered(2), 1, 4, nil)
+	restart(t, f.disk, &log, 3, limits)
+	_, status = reader_next(&follower, &buffer)
+	testing.expect_value(t, status, Status.Wrong_Epoch)
+	expect_records(t, f.disk, numbered(2), 1, 4, nil, .Ended)
+	restart(t, f.disk, &log, 4, limits)
+	expect_read(t, f.disk, {numbered(2), 1}, .Wrong_Epoch)
+	expect_read(t, f.disk, {numbered(3), 1}, .Ended)
+	expect_read(t, f.disk, {numbered(3), 2}, .Ahead)
+}
+
+@(test)
+retention_takes_the_retired_epoch_first :: proc(t: ^testing.T) {
+	f: Fixture
+	if !fixture_open(t, &f) {
+		return
+	}
+	defer fixture_close(&f)
+	log: Log
+	defer close(&log)
+	limits := Limits{72, 300}
+	testing.expect_value(t, begin(&log, f.disk, numbered(1), limits), Status.Ok)
+	write_records(t, &log, 1, 3)
+	restart(t, f.disk, &log, 2, limits)
+	write_records(t, &log, 1, 1)
+	expect_records(t, f.disk, numbered(1), 1, 3, nil, .Ended)
+	write_records(t, &log, 2, 2)
+	expect_read(t, f.disk, {numbered(1), 1}, .Stale)
+	expect_records(t, f.disk, numbered(1), 2, 3, nil, .Ended)
+	write_records(t, &log, 3, 4)
+	expect_read(t, f.disk, {numbered(1), 3}, .Wrong_Epoch)
+	expect_records(t, f.disk, numbered(2), 1, 4, nil)
+	write_records(t, &log, 5, 5)
+	expect_read(t, f.disk, {numbered(2), 1}, .Stale)
+	expect_records(t, f.disk, numbered(2), 2, 5, nil)
+}
+
+@(test)
+a_retired_epoch_holds_nothing_from_before_a_forget :: proc(t: ^testing.T) {
+	f: Fixture
+	if !fixture_open(t, &f) {
+		return
+	}
+	defer fixture_close(&f)
+	log: Log
+	defer close(&log)
+	scopes: [4][]u8
+	for &scope, i in scopes {
+		scope = scope_bytes(SCOPE_OWNERS, u64(i), {"U"}, {}, {})
+	}
+	testing.expect_value(t, begin_scoped(&log, f.disk, numbered(1), WIDE, scopes[0]), Status.Ok)
+	for i in 1 ..= 3 {
+		write_records(t, &log, i, i)
+		testing.expect_value(t, set_scope(&log, scopes[min(i, 2)]), Status.Ok)
+	}
+	restart(t, f.disk, &log, 2, WIDE, scopes[1])
+	expect_read(t, f.disk, {numbered(1), 1}, .Stale)
+	expect_records(t, f.disk, numbered(1), 2, 3, {nil, scopes[1], scopes[2]}, .Ended)
+	write_records(t, &log, 1, 1)
+	testing.expect_value(t, set_scope(&log, scopes[2]), Status.Ok)
+	write_records(t, &log, 2, 2)
+	testing.expect_value(t, len(log.segments), 4)
+	testing.expect_value(t, drop_forgotten(&log, 1), Status.Ok)
+	testing.expect_value(t, len(log.segments), 4)
+	for left in ([]int{3, 2, 1}) {
+		testing.expect_value(t, log.segments[0].forget, u64(1))
+		testing.expect_value(t, drop_forgotten(&log, 2, 1), Status.Ok)
+		testing.expect_value(t, len(log.segments), left)
+	}
+	testing.expect_value(t, log.segments[0].forget, u64(2))
+	expect_read(t, f.disk, {numbered(1), 3}, .Wrong_Epoch)
+	expect_records(t, f.disk, numbered(2), 2, 2, {nil, scopes[2]})
+	restart(t, f.disk, &log, 3, WIDE, scopes[3])
+	expect_read(t, f.disk, {numbered(2), 2}, .Wrong_Epoch)
+	restart(t, f.disk, &log, 4, WIDE, scope_bytes(SCOPE_LABELLED, 0, {"U", "S"}, {}, {}))
+	expect_read(t, f.disk, {numbered(3), 1}, .Wrong_Epoch)
+	restart(t, f.disk, &log, 5, WIDE)
+	expect_read(t, f.disk, {numbered(4), 1}, .Wrong_Epoch)
+}
+
+@(private = "file")
+anchor_bytes :: proc(version, flags: u8, position: u64, scope: []u8) -> []u8 {
+	out := make([dynamic]u8, context.temp_allocator)
+	epoch := SAMPLE
+	append(&out, 1, version, flags, 0)
+	append(&out, ..epoch[:])
+	put(&out, position, 8)
+	put(&out, u64(len(scope)), 4)
+	append(&out, ..scope)
+	seal_from(&out, 0)
+	return out[:]
+}
+
+@(test)
+anchors_have_one_form :: proc(t: ^testing.T) {
+	scope := scope_bytes(SCOPE_LABELLED, 0, {"U", "S"}, {"A"}, {})
+	plain := Epoch_Info{SAMPLE, .Plain, 0}
+	labelled := Epoch_Info{SAMPLE, .Scoped, SCOPE_LABELLED}
+	out: [dynamic]u8
+	defer delete(out)
+	for anchor in ([]Anchor{{plain, 1, nil}, {labelled, 1 << 40, scope}}) {
+		want := anchor_bytes(u8(anchor.info.version), anchor.info.flags, anchor.position, anchor.scope)
+		testing.expect_value(t, anchor_encode(anchor, &out), Status.Ok)
+		testing.expect(t, slice.equal(out[:], want))
+		got, status := anchor_decode(want)
+		testing.expect_value(t, status, Status.Ok)
+		testing.expect_value(t, got.info, anchor.info)
+		testing.expect_value(t, got.position, anchor.position)
+		testing.expect(t, slice.equal(got.scope, anchor.scope))
+	}
+	refused := []Anchor {
+		{{{}, .Plain, 0}, 1, nil},
+		{plain, 0, nil},
+		{plain, max(u64), nil},
+		{{SAMPLE, .Plain, SCOPE_LABELLED}, 1, nil},
+		{plain, 1, scope},
+		{labelled, 1, nil},
+		{{SAMPLE, .Scoped, SCOPE_OWNERS}, 1, scope},
+	}
+	for anchor in refused {
+		testing.expect_value(t, anchor_encode(anchor, &out), Status.Invalid)
+	}
+}
+
+@(test)
+anchors_refuse_hostile_input :: proc(t: ^testing.T) {
+	Change :: struct {
+		at: int,
+		value: []u8,
+		status: Status,
+	}
+	scope := scope_bytes(SCOPE_LABELLED, 0, {"U", "S"}, {}, {})
+	record := anchor_bytes(2, SCOPE_LABELLED, 9, scope)
+	testing.expect_value(t, len(scope), 24)
+	changes := []Change {
+		{0, {0}, .Unsupported},
+		{0, {2}, .Unsupported},
+		{1, {0}, .Corrupt},
+		{1, {1}, .Corrupt},
+		{1, {3}, .Unsupported},
+		{2, {0}, .Corrupt},
+		{2, {SCOPE_OWNERS}, .Corrupt},
+		{2, {4}, .Corrupt},
+		{3, {1}, .Corrupt},
+		{4, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, .Corrupt},
+		{20, {0}, .Corrupt},
+		{20, {255, 255, 255, 255, 255, 255, 255, 255}, .Corrupt},
+		{28, {0}, .Corrupt},
+		{28, {23}, .Corrupt},
+		{28, {25}, .Corrupt},
+		{31, {255}, .Corrupt},
+		{32, {2}, .Unsupported},
+		{33, {SCOPE_OWNERS}, .Corrupt},
+		{55, {'s'}, .Corrupt},
+	}
+	for change in changes {
+		data := make([dynamic]u8, context.temp_allocator)
+		append(&data, ..record[:len(record) - 4])
+		copy(data[change.at:], change.value)
+		seal_from(&data, 0)
+		_, status := anchor_decode(data[:])
+		testing.expectf(t, status == change.status, "an anchor with %v at byte %d answers %v", change.value, change.at, status)
+	}
+	for at in 0 ..< len(record) {
+		data := slice.clone(record, context.temp_allocator)
+		data[at] ~= 1
+		_, status := anchor_decode(data)
+		testing.expect_value(t, status, Status.Unsupported if at == 0 else Status.Corrupt)
+		_, status = anchor_decode(record[:at])
+		testing.expect_value(t, status, Status.Corrupt)
+	}
+	longer := make([]u8, ANCHOR_FIXED_SIZE + SCOPE_MAX + 5, context.temp_allocator)
+	copy(longer, record)
+	for size in ([]int{len(record) + 1, len(longer)}) {
+		_, status := anchor_decode(longer[:size])
+		testing.expect_value(t, status, Status.Corrupt)
+	}
 }

@@ -28,6 +28,14 @@ def log_segment(first, frames, scope=None):
     return start + b"".join(log_frame(first + i, db, payload) for i, (db, payload) in enumerate(frames))
 
 
+def log_anchor(version, flags, position, scope=b""):
+    return struct.pack("<4B16sQI", 1, version, flags, 0, EPOCH, position, len(scope)) + scope + bytes(4)
+
+
+def snapshot_fields(*fields):
+    return b"REDIS0012" + b"".join(b"\xfa" + bytes([len(name)]) + name + bytes([len(value)]) + value for name, value in fields)
+
+
 def log_files(*files, mode=0):
     return bytes([mode]) + b"".join(struct.pack("<H", len(f)) + f for f in files)
 
@@ -133,6 +141,9 @@ SEEDS = {
         log_files(b"ESKICE03" + EPOCH, log_segment(1, [])),
         log_files(log_epoch(), log_segment(1, [(0, b"one")]), mode=1),
         b"\x01" + log_scope(1, 0, [b"U", b"C", b"S"], [b"A-1", b"B_2"], [b"WEB", b"VETTED"]),
+        b"\x00" + log_anchor(1, 0, 9),
+        b"\x00" + log_anchor(2, 3, 1 << 40, log_scope(3, 2, [b"U", b"S"])),
+        b"\x01" + snapshot_fields((b"redis-ver", b"7.4.11"), (b"aof-base", b"1"), (b"eski-change-anchor", log_anchor(1, 0, 1))) + b"\xff",
     ],
 }
 
@@ -150,5 +161,6 @@ DICTIONARIES = {
                 b">=", b"<=", b"**", b"&&", b"||", b"!", b"(", b")", b"[", b"]", b"null", b"true", b"false", b"\n"],
     "snapshot": [b"\xc0", b"\xc1", b"\xc2", b"\xc3", b"\x80", b"\x81", b"\xfd", b"\xfe", b"\xff", b"\x00\x00\x00\x00"],
     "changelog": [b"ESKICE01", b"ESKICE02", b"ESKICE03", b"ESKICS01", b"ESKICS02", b"ESKICS03", b"CLF1", EPOCH, b"\x01\x00\x00\x00",
-                  b"\x14\x00\x00\x00", b"\xff\xff\xff\xff", b"\x01\x01\x00\x00", b"\x01U", b"\x01S", b"\x03WEB"],
+                  b"\x14\x00\x00\x00", b"\xff\xff\xff\xff", b"\x01\x01\x00\x00", b"\x01U", b"\x01S", b"\x03WEB",
+                  b"REDIS0012", b"\xfa\x12eski-change-anchor", b"\xc3"],
 }
