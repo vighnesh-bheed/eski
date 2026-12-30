@@ -6,6 +6,8 @@ import "core:os"
 import "core:strings"
 import "core:sys/linux"
 import "../../src/changelog"
+import "../../src/rdb"
+import "ship"
 
 parse_position :: proc(arg: string) -> (u64, bool) {
 	position: u64
@@ -22,9 +24,9 @@ parse_position :: proc(arg: string) -> (u64, bool) {
 	return position, position != 0
 }
 
-print_cursor :: proc(cursor: changelog.Cursor) {
-	id := cursor.epoch
-	fmt.printfln("%s %d", string(hex.encode(id[:], context.temp_allocator)), cursor.position)
+epoch_text :: proc(epoch: changelog.Epoch) -> string {
+	id := epoch
+	return string(hex.encode(id[:], context.temp_allocator))
 }
 
 fail :: proc(status: changelog.Status) -> ! {
@@ -39,6 +41,8 @@ fail :: proc(status: changelog.Status) -> ! {
 		code = 5
 	case .Unsupported:
 		code = 6
+	case .Ended:
+		code = 7
 	}
 	linux.exit_group(i32(code))
 }
@@ -49,6 +53,7 @@ usage :: proc() -> ! {
 	fmt.eprintln("       eski-change-log DIRECTORY scope EPOCH POSITION")
 	fmt.eprintln("       eski-change-log DIRECTORY export EPOCH POSITION [COUNT]")
 	fmt.eprintln("       eski-change-log DIRECTORY continue EPOCH POSITION [COUNT]")
+	fmt.eprintln("       eski-change-log SNAPSHOT anchor")
 	linux.exit_group(2)
 }
 
@@ -91,23 +96,17 @@ read_record :: proc(directory: ^changelog.Directory, cursor: changelog.Cursor) {
 	fmt.eprintfln("db=%d next=%d", record.db, record.cursor.position + 1)
 }
 
-print_scope :: proc(directory: ^changelog.Directory, cursor: changelog.Cursor) {
-	record: [dynamic]u8
-	defer delete(record)
-	info, status := changelog.directory_read_scope(directory, cursor, &record)
-	if status != .Ok {
-		fail(status)
-	}
+print_settings :: proc(info: changelog.Epoch_Info, record: []u8, place := "") {
 	scope: changelog.Scope
 	names: [dynamic]string
 	defer delete(names)
 	if info.version == .Scoped {
-		if status = changelog.scope_decode(record[:], &scope, &names); status != .Ok {
+		if status := changelog.scope_decode(record, &scope, &names); status != .Ok {
 			fail(status)
 		}
 	}
 	owners := scope.flags & changelog.SCOPE_OWNERS != 0
-	fmt.printfln("version=%d labelled=%d owners=%d forget=%d", int(info.version), int(scope.flags & changelog.SCOPE_LABELLED), int(owners), scope.forget)
+	fmt.printfln("version=%d labelled=%d owners=%d forget=%d%s", int(info.version), int(scope.flags & changelog.SCOPE_LABELLED), int(owners), scope.forget, place)
 	settings := [changelog.Scope_List]string {
 		.Levels       = "label-levels",
 		.Compartments = "label-compartments",
@@ -122,6 +121,39 @@ print_scope :: proc(directory: ^changelog.Directory, cursor: changelog.Cursor) {
 	if owners {
 		fmt.println("owners yes")
 	}
+}
+
+print_scope :: proc(directory: ^changelog.Directory, cursor: changelog.Cursor) {
+	record: [dynamic]u8
+	defer delete(record)
+	info, status := changelog.directory_read_scope(directory, cursor, &record)
+	if status != .Ok {
+		fail(status)
+	}
+	print_settings(info, record[:])
+}
+
+print_anchor :: proc(path: string) {
+	cpath := strings.clone_to_cstring(path, context.temp_allocator)
+	fd, err := linux.open(cpath, {.NONBLOCK, .CLOEXEC})
+	if err != .NONE {
+		fail(.Missing if err == .ENOENT else .IO)
+	}
+	defer linux.close(fd)
+	reader: rdb.Reader
+	rdb.reader_init_file(&reader, fd, false)
+	defer rdb.reader_destroy(&reader)
+	record: [dynamic]u8
+	defer delete(record)
+	anchor, status := ship.read_anchor(&reader, &record)
+	if status == .Missing {
+		fmt.eprintln("No_Anchor")
+		linux.exit_group(1)
+	}
+	if status != .Ok {
+		fail(status)
+	}
+	print_settings(anchor.info, anchor.scope, fmt.tprintf(" epoch=%s position=%d", epoch_text(anchor.info.epoch), anchor.position))
 }
 
 export_records :: proc(directory: ^changelog.Directory, cursor: changelog.Cursor, limit: u64, fresh: bool) {
@@ -139,7 +171,7 @@ export_records :: proc(directory: ^changelog.Directory, cursor: changelog.Cursor
 		record, status := changelog.directory_reader_next(directory, &reader, &buffer)
 		#partial switch status {
 		case .Ok:
-		case .End, .Offline, .Incomplete:
+		case .End, .Offline, .Incomplete, .Ended:
 			fmt.eprintfln("next=%d %v", reader.cursor.position, status)
 			return
 		case:
@@ -158,7 +190,7 @@ main :: proc() {
 	args := os.args
 	command := args[2] if len(args) > 2 else ""
 	switch command {
-	case "first":
+	case "first", "anchor":
 		if len(args) != 3 {
 			usage()
 		}
@@ -173,6 +205,10 @@ main :: proc() {
 	case:
 		usage()
 	}
+	if command == "anchor" {
+		print_anchor(args[1])
+		return
+	}
 	directory: changelog.Directory
 	if status := changelog.directory_open(&directory, args[1]); status != .Ok {
 		fail(status)
@@ -183,7 +219,7 @@ main :: proc() {
 		if status != .Ok {
 			fail(status)
 		}
-		print_cursor(cursor)
+		fmt.printfln("%s %d", epoch_text(cursor.epoch), cursor.position)
 		return
 	}
 	cursor := parse_cursor(args[3], args[4])

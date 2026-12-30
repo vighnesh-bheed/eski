@@ -20,15 +20,20 @@ disk_put :: proc(writer: ^log.Log, position: int) -> log.Status {
 	return log.append_record(writer, i32(position), transmute([]u8)disk_payload(position))
 }
 
-read_prefix :: proc(disk: log.Disk, epoch: log.Epoch, retained, lower, upper: int) {
+read_prefix :: proc(disk: log.Disk, epoch: log.Epoch, retained, lower, upper: int, tail := log.Status.End) {
 	cursor, status := log.first(disk)
-	require(status == .Ok && cursor.epoch == epoch && cursor.position == u64(retained), "recovery reports expected epoch and retention floor")
+	if tail == .End {
+		require(status == .Ok && cursor.epoch == epoch && cursor.position == u64(retained), "recovery reports expected epoch and retention floor")
+	} else {
+		require(status == .Ok && cursor.epoch != epoch, "a retired epoch is not the one a new reader starts in")
+		cursor = {epoch, u64(retained)}
+	}
 	scratch: [dynamic]u8
 	defer delete(scratch)
 	seen := retained - 1
 	for {
 		record, next_status := log.read(disk, cursor, &scratch)
-		if next_status == .End {
+		if next_status == tail {
 			break
 		}
 		require(next_status == .Ok, "recovered records are entirely valid")
@@ -39,6 +44,14 @@ read_prefix :: proc(disk: log.Disk, epoch: log.Epoch, retained, lower, upper: in
 	}
 	trace("oracle prefix ends=%d true-sync=%d submitted=%d", seen, lower, upper)
 	require(seen >= lower && seen <= upper, "recovered prefix contains the true synced boundary")
+}
+
+restart_log :: proc(writer: ^log.Log, seam: log.Disk, epoch: log.Epoch, limits: log.Limits) {
+	log.close(writer)
+	previous: log.Log
+	defer log.close(&previous)
+	require(log.recover(&previous, seam, limits) == .Ok, "a restart recovers the last epoch")
+	require(log.begin(writer, seam, epoch, limits, &previous) == .Ok, "a restart begins an epoch beside the last one")
 }
 
 fault_case :: proc(seed: u64, fault: Fault, scenario: u8, tear: int = 0) {
@@ -82,6 +95,24 @@ fault_case :: proc(seed: u64, fault: Fault, scenario: u8, tear: int = 0) {
 	read_prefix(seam, epoch, 1, lower, lower)
 	require(disk_put(&writer, lower + 1) == .Ok, "recovered writer reuses only its incomplete next position")
 	read_prefix(seam, epoch, 1, lower + 1, lower + 1)
+	if fault == .Lie_Sync {
+		disk.fault = .Lie_Sync
+		require(disk_put(&writer, lower + 2) == .Ok, "the device lies about one more record")
+	}
+	disk_crash(&disk, tear)
+	second := make_epoch(seed, scenario + 16)
+	restart_log(&writer, seam, second, limits)
+	require(disk_put(&writer, 1) == .Ok, "the second epoch starts at its own first position")
+	disk_crash(&disk)
+	read_prefix(seam, epoch, 1, lower + 1, lower + 1, .Ended)
+	read_prefix(seam, second, 1, 1, 1)
+	restart_log(&writer, seam, make_epoch(seed, scenario + 32), limits)
+	disk_crash(&disk)
+	read_prefix(seam, second, 1, 1, 1, .Ended)
+	scratch: [dynamic]u8
+	defer delete(scratch)
+	_, gone := log.read(seam, {epoch, 1}, &scratch)
+	require(gone == .Wrong_Epoch, "the restart after that removes the first epoch")
 }
 
 run_disk :: proc(seed: u64) {

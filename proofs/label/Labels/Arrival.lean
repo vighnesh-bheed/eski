@@ -66,7 +66,7 @@ def knownCommands : List String :=
   ["get", "set", "ping", "echo", "select", "auth", "hello", "quit", "reset", "client", "label", "context", "multi", "exec",
    "discard", "watch", "unwatch", "subscribe", "psubscribe", "ssubscribe", "save", "bgsave", "bgrewriteaof", "dump", "restore",
    "migrate", "debug", "monitor", "swapdb", "latency", "memory", "slowlog", "config", "shutdown", "eval", "publish",
-   "script", "function", "lastsave"]
+   "script", "function", "lastsave", "changelog"]
 
 def isCmd (args : List Arg) (w : String) : Bool := nameOf args == word w
 
@@ -82,7 +82,8 @@ def housekeeping (args : List Arg) : Bool :=
     ["auth", "hello", "ping", "quit", "reset", "echo", "select"].any (isCmd args) ||
     (isCmd args "label" && (argIs args 1 "whoami" || argIs args 1 "help" || argIs args 1 "session")) ||
     (isCmd args "context" && argIs args 1 "help") ||
-    (isCmd args "client" && (argIs args 1 "setname" || argIs args 1 "setinfo" || argIs args 1 "id"))
+    (isCmd args "client" && (argIs args 1 "setname" || argIs args 1 "setinfo" || argIs args 1 "id")) ||
+    (isCmd args "changelog" && argIs args 1 "help")
 
 def needsSession (args : List Arg) : Bool :=
   ["subscribe", "psubscribe", "ssubscribe"].any (isCmd args) ||
@@ -97,7 +98,8 @@ def topOnly (args : List Arg) : Bool :=
     (isCmd args "config" && (argIs args 1 "set" || argIs args 1 "rewrite" || argIs args 1 "resetstat")) ||
     ["save", "bgsave", "shutdown", "bgrewriteaof"].any (isCmd args) ||
     (isCmd args "function" && (argIs args 1 "load" || argIs args 1 "delete" || argIs args 1 "flush" || argIs args 1 "restore")) ||
-    (isCmd args "script" && argIs args 1 "flush")
+    (isCmd args "script" && argIs args 1 "flush") ||
+    (isCmd args "changelog" && !argIs args 1 "help")
 
 def persistenceRefused (args : List Arg) : Bool := isCmd args "migrate"
 
@@ -2507,7 +2509,7 @@ theorem persistenceRefused_known {args : List Arg} (h : persistenceRefused args 
 theorem topOnly_known {args : List Arg} (h : topOnly args = true) : known args = true := by
   unfold topOnly at h
   simp only [List.any_cons, List.any_nil, Bool.or_false, Bool.or_eq_true, Bool.and_eq_true] at h
-  rcases h with ((((((((h | h | h | h) | ⟨h, -⟩) | ⟨h, -⟩) | ⟨h, -⟩) | ⟨h, -⟩) | (h | h | h | h)) | ⟨h, -⟩) | ⟨h, -⟩) <;>
+  rcases h with (((((((((h | h | h | h) | ⟨h, -⟩) | ⟨h, -⟩) | ⟨h, -⟩) | ⟨h, -⟩) | (h | h | h | h)) | ⟨h, -⟩) | ⟨h, -⟩) | ⟨h, -⟩) <;>
     exact known_of (by simp [knownCommands]) h
 
 theorem migrate_refused {args : List Arg} (h : isCmd args "migrate" = true) :
@@ -2518,7 +2520,7 @@ theorem migrate_refused {args : List Arg} (h : isCmd args "migrate" = true) :
     isCmd_ne h (v := "memory") (by decide), isCmd_ne h (v := "slowlog") (by decide), isCmd_ne h (v := "config") (by decide),
     isCmd_ne h (v := "save") (by decide), isCmd_ne h (v := "bgsave") (by decide), isCmd_ne h (v := "shutdown") (by decide),
     isCmd_ne h (v := "bgrewriteaof") (by decide), isCmd_ne h (v := "function") (by decide),
-    isCmd_ne h (v := "script") (by decide)]
+    isCmd_ne h (v := "script") (by decide), isCmd_ne h (v := "changelog") (by decide)]
 
 theorem aof_commands_top {args : List Arg}
     (h : isCmd args "bgrewriteaof" = true ∨ (isCmd args "debug" = true ∧ argIs args 1 "loadaof" = true)) :
@@ -2550,7 +2552,22 @@ theorem open_commands {args : List Arg}
       isCmd_ne h (v := "latency") (by decide), isCmd_ne h (v := "client") (by decide), isCmd_ne h (v := "memory") (by decide),
       isCmd_ne h (v := "slowlog") (by decide), isCmd_ne h (v := "config") (by decide), isCmd_ne h (v := "save") (by decide),
       isCmd_ne h (v := "bgsave") (by decide), isCmd_ne h (v := "shutdown") (by decide),
-      isCmd_ne h (v := "function") (by decide), isCmd_ne h (v := "script") (by decide)]
+      isCmd_ne h (v := "function") (by decide), isCmd_ne h (v := "script") (by decide),
+      isCmd_ne h (v := "changelog") (by decide)]
+
+theorem changelog_top {args : List Arg} (h : isCmd args "changelog" = true) (hh : argIs args 1 "help" = false) :
+    topOnly args = true ∧ persistenceRefused args = false :=
+  ⟨by simp [topOnly, h, hh], by simp [persistenceRefused, isCmd_ne h (v := "migrate") (by decide)]⟩
+
+theorem changelog_help_open {args : List Arg} (h : isCmd args "changelog" = true) (hh : argIs args 1 "help" = true) :
+    housekeeping args = true ∧ topOnly args = false := by
+  refine ⟨by simp [housekeeping, h, hh], ?_⟩
+  simp [topOnly, hh, isCmd_ne h (v := "bgrewriteaof") (by decide), isCmd_ne h (v := "debug") (by decide),
+    isCmd_ne h (v := "monitor") (by decide), isCmd_ne h (v := "swapdb") (by decide), isCmd_ne h (v := "latency") (by decide),
+    isCmd_ne h (v := "client") (by decide), isCmd_ne h (v := "memory") (by decide), isCmd_ne h (v := "slowlog") (by decide),
+    isCmd_ne h (v := "config") (by decide), isCmd_ne h (v := "save") (by decide), isCmd_ne h (v := "bgsave") (by decide),
+    isCmd_ne h (v := "shutdown") (by decide), isCmd_ne h (v := "function") (by decide),
+    isCmd_ne h (v := "script") (by decide)]
 
 theorem config_write_top {args : List Arg} (h : isCmd args "config" = true)
     (hs : argIs args 1 "set" = true ∨ argIs args 1 "rewrite" = true ∨ argIs args 1 "resetstat" = true) :
@@ -2566,7 +2583,8 @@ theorem config_read_open {args : List Arg} (h : isCmd args "config" = true) (hs 
     isCmd_ne h (v := "swapdb") (by decide), isCmd_ne h (v := "latency") (by decide), isCmd_ne h (v := "client") (by decide),
     isCmd_ne h (v := "memory") (by decide), isCmd_ne h (v := "slowlog") (by decide), isCmd_ne h (v := "save") (by decide),
     isCmd_ne h (v := "bgsave") (by decide), isCmd_ne h (v := "shutdown") (by decide),
-    isCmd_ne h (v := "function") (by decide), isCmd_ne h (v := "script") (by decide)]
+    isCmd_ne h (v := "function") (by decide), isCmd_ne h (v := "script") (by decide),
+    isCmd_ne h (v := "changelog") (by decide)]
 
 theorem gate_persistence_wins {E : AEnv} {c : AConn} {inner : List Arg} {l : TLabel} {p : Bool}
     (hl : ceilingAdmits (ceilingFor E c.login) l = true) (hv : labelValidT E.cfg l = true)

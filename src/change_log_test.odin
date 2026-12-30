@@ -1,12 +1,15 @@
 package main
 
 import "base:runtime"
+import "core:fmt"
+import "core:mem"
 import "core:os"
 import "core:strings"
 import "core:sys/linux"
 import "core:testing"
 import "changelog"
 import lb "label"
+import "rdb"
 
 @(private = "file")
 Log_Fixture :: struct {
@@ -20,6 +23,8 @@ Log_Fixture :: struct {
 	enabled: bool,
 	forget_seq: u64,
 	forget_in_aof: u64,
+	preamble: bool,
+	rewrite_scheduled: bool,
 }
 
 @(private = "file")
@@ -45,6 +50,8 @@ log_open :: proc(t: ^testing.T, f: ^Log_Fixture, levels: []string, owners := fal
 	f.forget_seq, f.forget_in_aof = access_forget_seq, access_forget_in_aof
 	access_forget_seq = 4 if owners else 0
 	access_forget_in_aof = access_forget_seq
+	f.preamble, f.rewrite_scheduled = aof.preamble, aof.rewrite_scheduled
+	aof.preamble, aof.rewrite_scheduled = true, false
 	aof.buf = {}
 	aof.state = .Enabled
 	aof.selected_db = -1
@@ -71,6 +78,7 @@ log_close :: proc(f: ^Log_Fixture) {
 	delete(aof.buf)
 	aof.buf, aof.selected_db = f.buf, f.selected_db
 	aof.state = .Enabled if f.enabled else .Disabled
+	aof.preamble, aof.rewrite_scheduled = f.preamble, f.rewrite_scheduled
 	change_log_dir, change_log_limits = f.dir, f.limits
 	access_forget_seq, access_forget_in_aof = f.forget_seq, f.forget_in_aof
 	labels_on = false
@@ -350,6 +358,119 @@ a_stopped_log_keeps_the_forgets_it_did_not_apply :: proc(t: ^testing.T) {
 	expect_end(t, &f, 1, .Wrong_Epoch)
 }
 
+@(private = "file")
+base_anchor :: proc(t: ^testing.T, record: ^[dynamic]u8) -> (anchor: changelog.Anchor, found: bool) {
+	w: rdb.Writer
+	rdb.writer_init_mem(&w, true, false)
+	defer rdb.writer_destroy(&w)
+	change_log_anchor_write(&w)
+	r: rdb.Reader
+	rdb.reader_init_mem(&r, rdb.writer_bytes(&w), false)
+	defer rdb.reader_destroy(&r)
+	if len(rdb.writer_bytes(&w)) == 0 {
+		return
+	}
+	testing.expect_value(t, rdb.get_type(&r), rdb.OPCODE_AUX)
+	name, named := rdb.get_string(&r, 0)
+	testing.expect(t, named && string(name) == changelog.ANCHOR_FIELD)
+	value, valued := rdb.get_string(&r, 1)
+	testing.expect(t, valued)
+	clear(record)
+	append(record, ..value)
+	status: changelog.Status
+	anchor, status = changelog.anchor_decode(record[:])
+	testing.expect_value(t, status, changelog.Status.Ok)
+	return anchor, true
+}
+
+@(private = "file")
+expect_info :: proc(t: ^testing.T, status: string, next, anchor: int) {
+	b := make([dynamic]u8, context.temp_allocator)
+	change_log_info(&b)
+	lines := strings.split_lines(string(b[:]), context.temp_allocator)
+	if !testing.expect_value(t, len(lines), 5) {
+		return
+	}
+	testing.expect_value(t, lines[0], strings.concatenate({"change_log_status:", status}, context.temp_allocator))
+	testing.expect_value(t, len(lines[1]), len("change_log_epoch:") + 32)
+	testing.expect_value(t, lines[2], fmt.tprintf("change_log_next_position:%d", next))
+	testing.expect_value(t, lines[3], fmt.tprintf("change_log_anchor_position:%d", anchor))
+}
+
+@(test)
+a_base_names_the_first_position_it_does_not_hold :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	f: Log_Fixture
+	if !log_open(t, &f, {lb.DEFAULT_LEVEL}) {
+		return
+	}
+	defer log_close(&f)
+	testing.expect(t, aof.rewrite_scheduled)
+	record: [dynamic]u8
+	defer delete(record)
+	expect_info(t, "ok", 1, 0)
+	for position in 1 ..= 3 {
+		change_log_anchor_take()
+		change_log_base_installed()
+		anchor, found := base_anchor(t, &record)
+		testing.expect(t, found)
+		testing.expect_value(t, anchor.info, changelog.Epoch_Info{f.epoch, .Plain, 0})
+		testing.expect_value(t, anchor.position, u64(position))
+		write_batch("a write", 0)
+		expect_info(t, "ok", position + 1, position)
+	}
+	change_log_anchor_take()
+	expect_info(t, "ok", 4, 3)
+	change_log_stop("the test stops it")
+	expect_info(t, "stopped", 4, 3)
+	change_log_anchor_take()
+	change_log_base_installed()
+	_, found := base_anchor(t, &record)
+	testing.expect(t, !found)
+	expect_info(t, "stopped", 4, 0)
+	aof.preamble, aof.rewrite_scheduled = false, false
+	change_log_aof_switched()
+	change_log_startup()
+	testing.expect(t, change_log_active && !aof.rewrite_scheduled)
+	change_log_anchor_take()
+	change_log_base_installed()
+	_, found = base_anchor(t, &record)
+	testing.expect(t, !found)
+	expect_info(t, "ok", 1, 0)
+	expect_record(t, &f, 3, 0, "a write")
+	expect_end(t, &f, 4, .Ended)
+}
+
+@(test)
+a_base_names_the_scheme_of_the_data_it_holds :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	f: Log_Fixture
+	if !log_open(t, &f, {"U", "S"}, true) {
+		return
+	}
+	defer log_close(&f)
+	write_batch("one", 0)
+	add_compartment(t, "A")
+	change_log_anchor_take()
+	change_log_scope_changed()
+	forget()
+	write_batch("two", 0)
+	record: [dynamic]u8
+	defer delete(record)
+	anchor, found := base_anchor(t, &record)
+	testing.expect(t, found)
+	testing.expect_value(t, anchor.info, changelog.Epoch_Info{f.epoch, .Scoped, changelog.SCOPE_LABELLED | changelog.SCOPE_OWNERS})
+	testing.expect_value(t, anchor.position, u64(2))
+	scope: changelog.Scope
+	names: [dynamic]string
+	defer delete(names)
+	testing.expect_value(t, changelog.scope_decode(anchor.scope, &scope, &names), changelog.Status.Ok)
+	testing.expect_value(t, scope.forget, u64(4))
+	testing.expect_value(t, strings.join(scope.names[.Compartments], ",", context.temp_allocator), "A")
+	expect_forget(t, &f, 2, 4)
+	expect_forget(t, &f, 3, 5)
+}
+
 @(test)
 a_mode_is_never_turned_on_beside_a_change_log :: proc(t: ^testing.T) {
 	context.allocator = runtime.heap_allocator()
@@ -371,6 +492,43 @@ a_mode_is_never_turned_on_beside_a_change_log :: proc(t: ^testing.T) {
 	testing.expect(t, !labels_on && !owners_on && change_log_active)
 	write_batch("one", 0)
 	expect_record(t, &f, 1, -1, "one")
+}
+
+@(test)
+a_server_without_a_change_log_does_nothing_for_one :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	testing.expect(t, !change_log_active)
+	dir, forget_seq := change_log_dir, access_forget_seq
+	saved_state, preamble, scheduled := aof.state, aof.preamble, aof.rewrite_scheduled
+	defer {
+		change_log_dir, access_forget_seq = dir, forget_seq
+		aof.state, aof.preamble, aof.rewrite_scheduled = saved_state, preamble, scheduled
+	}
+	change_log_dir = ""
+	aof.state, aof.preamble, aof.rewrite_scheduled = .Enabled, true, false
+	base: rdb.Writer
+	rdb.writer_init_mem(&base, false, true)
+	defer rdb.writer_destroy(&base)
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	{
+		context.allocator = mem.tracking_allocator(&track)
+		context.temp_allocator = context.allocator
+		change_log_config_startup()
+		change_log_startup()
+		change_log_scope_changed()
+		access_forget_seq += 1
+		change_log_forget_noted()
+		change_log_anchor_take()
+		change_log_anchor_write(&base)
+		change_log_base_installed()
+		change_log_cron()
+		change_log_shutdown()
+	}
+	testing.expect_value(t, track.total_allocation_count, i64(0))
+	testing.expect_value(t, len(rdb.writer_bytes(&base)), 0)
+	testing.expect(t, !change_log_active && !aof.rewrite_scheduled)
 }
 
 @(test)

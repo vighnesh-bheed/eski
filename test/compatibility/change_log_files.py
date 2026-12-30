@@ -67,6 +67,12 @@ def segment_name(epoch, first):
     return '%s%s-%016x%s' % (PREFIX, epoch.hex(), first, SUFFIX)
 
 
+def anchor_record(epoch, position, scope=None):
+    version, flags = (1, 0) if scope is None else (2, scope[1])
+    scope = scope or b''
+    return summed(struct.pack('<4B16sQI', 1, version, flags, 0, epoch, position, len(scope)) + scope)
+
+
 def make_folder(path):
     path = Path(path)
     path.mkdir()
@@ -177,9 +183,10 @@ class Segment:
 
 
 class Log:
-    def __init__(self, folder):
+    def __init__(self, folder, epoch=None):
         self.folder = Path(folder)
-        self.epoch, self.flags = parse_epoch((self.folder / 'eski-change-epoch').read_bytes())
+        current, self.flags = parse_epoch((self.folder / 'eski-change-epoch').read_bytes())
+        self.epoch = epoch or current
         self.segments = []
         self.others = []
         for path in sorted(self.folder.iterdir()):

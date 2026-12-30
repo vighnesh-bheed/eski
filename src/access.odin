@@ -662,7 +662,7 @@ access_housekeeping :: proc(slot: ^Cmd_Slot, argv: [][]u8) -> bool {
 		return access_word(argv, 1, "help")
 	case h == cmd_client:
 		return access_word(argv, 1, "setname") || access_word(argv, 1, "setinfo") || access_word(argv, 1, "id")
-	case h == cmd_owners:
+	case h == cmd_owners, h == cmd_changelog:
 		return access_word(argv, 1, "help")
 	}
 	return false
@@ -693,6 +693,8 @@ access_top_only :: proc(cmd: ^Command, argv: [][]u8) -> bool {
 		return true
 	case h == cmd_owners:
 		return owners_on && !access_word(argv, 1, "help")
+	case h == cmd_changelog:
+		return !access_word(argv, 1, "help")
 	case h == cmd_function:
 		return access_word(argv, 1, "load") || access_word(argv, 1, "delete") || access_word(argv, 1, "flush") || access_word(argv, 1, "restore")
 	case h == cmd_script:

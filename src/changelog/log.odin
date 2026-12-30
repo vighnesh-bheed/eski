@@ -63,7 +63,7 @@ list_segments :: proc(disk: Disk, epoch: Epoch, ids: ^[dynamic]Cursor) -> Status
 	}
 	resize(ids, kept)
 	if kept == 0 {
-		return .Corrupt
+		return .Missing
 	}
 	slice.sort_by(ids[:], proc(a, b: Cursor) -> bool { return a.position < b.position })
 	return .Ok
@@ -153,7 +153,9 @@ recover :: proc(log: ^Log, disk: Disk, limits: Limits) -> (status: Status) {
 	info := describe(disk) or_return
 	ids: [dynamic]Cursor
 	defer delete(ids)
-	list_segments(disk, info.epoch, &ids) or_return
+	if status = list_segments(disk, info.epoch, &ids); status != .Ok {
+		return .Corrupt if status == .Missing else status
+	}
 	next := ids[0].position
 	forget: u64
 	buffer: [dynamic]u8
@@ -184,20 +186,37 @@ recover :: proc(log: ^Log, disk: Disk, limits: Limits) -> (status: Status) {
 	return .Ok
 }
 
-begin :: proc(log: ^Log, disk: Disk, epoch: Epoch, limits: Limits) -> Status {
-	return begin_epoch(log, disk, {epoch = epoch, version = .Plain}, limits, nil)
+begin :: proc(log: ^Log, disk: Disk, epoch: Epoch, limits: Limits, previous: ^Log = nil) -> Status {
+	return begin_epoch(log, disk, {epoch = epoch, version = .Plain}, limits, nil, previous)
 }
 
-begin_scoped :: proc(log: ^Log, disk: Disk, epoch: Epoch, limits: Limits, scope: []u8) -> Status {
+begin_scoped :: proc(log: ^Log, disk: Disk, epoch: Epoch, limits: Limits, scope: []u8, previous: ^Log = nil) -> Status {
 	decoded: Scope
 	if scope_decode(scope, &decoded, nil) != .Ok {
 		return .Invalid
 	}
-	return begin_epoch(log, disk, {epoch, .Scoped, decoded.flags}, limits, scope)
+	return begin_epoch(log, disk, {epoch, .Scoped, decoded.flags}, limits, scope, previous)
 }
 
 @(private)
-begin_epoch :: proc(log: ^Log, disk: Disk, info: Epoch_Info, limits: Limits, scope: []u8) -> (status: Status) {
+retire :: proc(log, previous: ^Log) {
+	if previous.info.version != log.info.version || previous.info.flags != log.info.flags {
+		return
+	}
+	forget := scope_forget(log.scope[:])
+	for segment in previous.segments {
+		if segment.forget < forget {
+			continue
+		}
+		retired := segment
+		retired.forget = forget
+		append(&log.segments, retired)
+		log.bytes += retired.size
+	}
+}
+
+@(private)
+begin_epoch :: proc(log: ^Log, disk: Disk, info: Epoch_Info, limits: Limits, scope: []u8, previous: ^Log) -> (status: Status) {
 	if info.epoch == {} || !valid_limits(limits) || len(log.segments) != 0 {
 		return .Invalid
 	}
@@ -221,13 +240,22 @@ begin_epoch :: proc(log: ^Log, disk: Disk, info: Epoch_Info, limits: Limits, sco
 		close(log)
 	}
 	store_scope(log, scope) or_return
+	if previous != nil {
+		retire(log, previous)
+	}
+	oldest := log.segments[0].cursor if len(log.segments) > 0 else log.next
 	roll(log) or_return
 	header: [SCOPED_EPOCH_SIZE]u8
 	replace_file(disk, {kind = .Epoch}, encode_epoch(info, &header)) or_return
+	removed := false
 	for id in ids {
+		if id.epoch == oldest.epoch && id.position >= oldest.position {
+			continue
+		}
 		disk.remove(disk.state, {.Segment, id}) or_return
+		removed = true
 	}
-	if len(ids) > 0 {
+	if removed {
 		status = disk.sync_dir(disk.state)
 	}
 	return
@@ -388,7 +416,7 @@ first :: proc(disk: Disk) -> (Cursor, Status) {
 	ids: [dynamic]Cursor
 	defer delete(ids)
 	if status = list_segments(disk, info.epoch, &ids); status != .Ok {
-		return {}, status
+		return {}, .Corrupt if status == .Missing else status
 	}
 	return ids[0], .Ok
 }

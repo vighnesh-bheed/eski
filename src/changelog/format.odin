@@ -40,6 +40,7 @@ Status :: enum {
 	Too_Large,
 	IO,
 	Unsupported,
+	Ended,
 }
 
 MAX_PAYLOAD :: 1 << 30

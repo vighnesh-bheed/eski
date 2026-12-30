@@ -13,7 +13,7 @@
   "src/hnsw/scratch.odin": "7cb92f3818cd25f378636abe1f4d5568730c8f0106e3a6e9a160e474da93602c",
   "src/hnsw/heap.odin": "c6e30aeceb58b6e4d6beb54c6c8595f7e26114ef5905bd3e144470f53e87259d",
   "src/vfilter/evaluate.odin": "7b98d9309022dde6000e7b1f6bc9015cd4d570a358ae0e59d3ec45ae55541b85",
-  "src/access.odin": "49e439f5bd5b74b33adb92ac8d2a92e5740563da8fab4c7576b1fe8ea21abefc",
+  "src/access.odin": "9c9c01f3217668b96a56874fb9fe8813c76a2198ce18120d4ab5099d8b9d3b1a",
   "src/cmd_label.odin": "8c54e620c34bd8d30bfdc4c1bdba13f4e07f73c5f2f4c4526e91397bc08a8707",
   "src/multi.odin": "fd09732f2b707c9a85f82ff542c394b100d8ca2a081f5f4cbf0c892ff772c56d",
   "src/keyspace_labels.odin": "3e0e98fb24d67b6f0596fe464ea408dd6e2f95f5ff00900db88106b6c34038cb",
@@ -24,7 +24,7 @@
   "src/cmd_copy.odin": "9c632b0465e5b362577c71d9efdb2e7bd5fef304bba67bc4b92b045f6185c173",
   "src/cmd_string.odin": "5f3331baa186aef24cbc108a0b63efd8bac0ea6416414cc18c05f3cb69df93be",
   "src/dispatch.odin": "b4bdbecbd9f0b4a2c7cc75d8c47824e0d9ab8becfac206d08295e31d2c9f643b",
-  "src/keyspec.odin": "5334b058ef02589880f0b899b338995f337d74670d210da0ec84a385fb52100b",
+  "src/keyspec.odin": "7578b8d56b2e0fe65ac6bf97c388ddb76056dedd1bf5494c29af91b4b389284e",
   "src/owner/owner.odin": "f6b24a41333fc6103f3f37a08d0d283675a31f0b11cb44894c7c64d6600f063b",
   "src/keyspace_owners.odin": "c3afa465a606aa45bf896099919aa711031057bed194d858cd90b0f70eb39552",
   "src/keyspace_owners_scan.odin": "e635086ac7007e8d44590d44499a97a85e7646dd030ddece225508f4d5ee915d",
@@ -32,6 +32,6 @@
   "src/keyspace_owners_quota.odin": "f593e9913b8faf6330e086eff86f678d8d7054152328f675573a7b5cecfb6f80",
   "src/owner_commands.odin": "8937c50b037a7ec7c65730792f7451b9d795d0c25d847c7f82cd142d880a6e96",
   "src/cmd_server.odin": "a308dcd0d100c3a524128f0f7f50f284cd4be6a8fa4be49b5c1ceca680a4967d",
-  "src/cmd_persist.odin": "78d3b20dbe7cdc147c93aab2a402c0ab5555c2c376386920380386a72fd5dfd0",
+  "src/cmd_persist.odin": "148199da407b2c21dafa0a6c8be3788bb0dfc6d8f94a87d11da1956ec0518311",
   "src/persist_access.odin": "a36fb61ee2daa0b3f95088e2b30f4b71d36369c45447422e2b4f381b2d3ee69c"
 }
