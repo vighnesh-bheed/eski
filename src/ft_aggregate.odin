@@ -1,21 +1,23 @@
 package main
 
+import "base:runtime"
 import "core:fmt"
 import fi "ftindex"
 import fq "ftquery"
 
 FT_Aggregate_Prepared :: struct {
-	view:     Search_Query_View,
-	index:    ^Search_Index,
-	pipeline: FT_Pipeline,
-	parsed:   ^fq.Parsed,
-	data:     ^fi.Index,
-	known:    map[string]bool,
-	knn:      ^fq.Vector_Query,
-	options:  fi.Execute_Options,
-	direct:   FT_Direct,
-	single:   bool,
-	planned:  bool,
+	allocator: runtime.Allocator,
+	view:      Search_Query_View,
+	index:     ^Search_Index,
+	pipeline:  FT_Pipeline,
+	parsed:    ^fq.Parsed,
+	data:      ^fi.Index,
+	known:     map[string]bool,
+	knn:       ^fq.Vector_Query,
+	options:   fi.Execute_Options,
+	direct:    FT_Direct,
+	single:    bool,
+	planned:   bool,
 }
 
 ft_aggregate_unscored :: proc(pipeline: ^FT_Pipeline, knn: bool) -> bool {
@@ -23,7 +25,13 @@ ft_aggregate_unscored :: proc(pipeline: ^FT_Pipeline, knn: bool) -> bool {
 }
 
 cmd_ft_aggregate :: proc(c: ^Conn, argv: [][]u8) {
-	ft_aggregate_command(c, argv, nil)
+	if compute_threads == 0 || !search_threaded(FT_Aggregate_Prepared, c, argv, ft_aggregate_prepare, ft_aggregate_facts, ft_aggregate_finish, ft_aggregate_close) {
+		ft_aggregate_command(c, argv, nil)
+	}
+}
+
+ft_aggregate_facts :: proc(p: ^FT_Aggregate_Prepared) -> Search_Job_Facts {
+	return {view = &p.view, scorer = p.options.scorer_kind, parsed = p.parsed, field = -1, timeout_ms = p.pipeline.search.timeout_ms}
 }
 
 ft_aggregate_command :: proc(c: ^Conn, argv: [][]u8, walker: ^Search_Walker, plan: ^Search_Walk_Plan = nil) {
@@ -39,7 +47,7 @@ ft_aggregate_close :: proc(p: ^FT_Aggregate_Prepared) {
 	search_query_view_close(&p.view)
 }
 
-ft_aggregate_prepare :: proc(c: ^Conn, argv: [][]u8, p: ^FT_Aggregate_Prepared, plan: ^Search_Walk_Plan = nil) -> bool {
+ft_aggregate_prepare :: proc(c: ^Conn, argv: [][]u8, p: ^FT_Aggregate_Prepared, plan: ^Search_Walk_Plan) -> bool {
 	reader := search_scope()
 	p.index = search_query_index(c, string(argv[1]), reader)
 	if p.index == nil {
@@ -67,7 +75,7 @@ ft_aggregate_prepare :: proc(c: ^Conn, argv: [][]u8, p: ^FT_Aggregate_Prepared, 
 	}
 	p.data = view.view.indexes[0]
 	error: fq.Error
-	p.parsed, error = fi.parse(p.data, string(argv[2]), pipeline.search.query_options)
+	p.parsed, error = fi.parse(p.data, string(argv[2]), pipeline.search.query_options, p.allocator if p.allocator.procedure != nil else context.allocator)
 	parsed := p.parsed
 	if error.code == .None && len(view.snapshots) == 0 {
 		error = search_validate_empty_vectors(parsed, p.data)

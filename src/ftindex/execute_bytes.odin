@@ -59,29 +59,23 @@ execute_listed :: proc(ix: ^Index, node: ^ftq.Node) -> int {
 }
 
 @(private = "file")
-execute_vector_bytes :: proc(ix: ^Index, q: ^ftq.Query, node: ^ftq.Node) -> u128 {
-	v := node.vector
-	if v == nil || v.field < 0 || v.field >= len(ix.slots) {
+execute_vector_bytes :: proc(ix: ^Index, field: int, k: u64, ranged: bool) -> u128 {
+	if field < 0 || field >= len(ix.slots) {
 		return 0
 	}
-	vectors := u128(vector_count(ix, v.field))
-	bytes := 2 * u128(field_vector_bytes(ix, v.field)) + 4096
-	if v.kind == .Range {
+	vectors := u128(vector_count(ix, field))
+	bytes := 2 * u128(field_vector_bytes(ix, field)) + 4096
+	if ranged {
 		return bytes + EXECUTE_WITHIN_BYTES * vectors
 	}
-	bytes += EXECUTE_NEAREST_BYTES * min(u128(v.k), vectors)
-	if len(node.children) > 0 && ftq.node_get(q, node.children[0]).kind != .Wildcard {
-		bytes += EXECUTE_FILTER_BYTES * u128(doctable.count(&ix.docs))
-	}
-	return bytes
+	return bytes + EXECUTE_NEAREST_BYTES * min(u128(k), vectors)
 }
 
-execute_bytes :: proc(ix: ^Index, parsed: ^ftq.Parsed, options: ^Execute_Options) -> u128 {
-	documents := u128(doctable.count(&ix.docs))
+@(private = "file")
+execute_clauses :: proc(ix: ^Index, q: ^ftq.Query, options: ^Execute_Options) -> (bytes: u128, vectors: bool) {
 	expansions := u128(execute_expansions(ix, options))
 	cursors, lists: u128
-	vectors := false
-	for &node in parsed.query.nodes {
+	for &node in q.nodes {
 		cursors += EXECUTE_CURSOR_BYTES
 		#partial switch node.kind {
 		case .Prefix, .Suffix, .Infix, .Wildcard_Pattern, .Fuzzy:
@@ -90,9 +84,20 @@ execute_bytes :: proc(ix: ^Index, parsed: ^ftq.Parsed, options: ^Execute_Options
 			lists += u128(execute_listed(ix, &node)) * EXECUTE_LISTED_BYTES
 		case .Vector:
 			vectors = true
-			lists += execute_vector_bytes(ix, &parsed.query, &node)
+			if v := node.vector; v != nil {
+				lists += execute_vector_bytes(ix, v.field, v.k, v.kind == .Range)
+				if v.kind == .Knn && len(node.children) > 0 && ftq.node_get(q, node.children[0]).kind != .Wildcard {
+					lists += EXECUTE_FILTER_BYTES * u128(doctable.count(&ix.docs))
+				}
+			}
 		}
 	}
+	return cursors + cursors / 8 + lists, vectors
+}
+
+execute_bytes :: proc(ix: ^Index, parsed: ^ftq.Parsed, options: ^Execute_Options) -> u128 {
+	documents := u128(doctable.count(&ix.docs))
+	clauses, vectors := execute_clauses(ix, &parsed.query, options)
 	nearest := false
 	if parsed.query.root != ftq.NO_NODE {
 		root := ftq.node_get(&parsed.query, parsed.query.root)
@@ -100,7 +105,7 @@ execute_bytes :: proc(ix: ^Index, parsed: ^ftq.Parsed, options: ^Execute_Options
 	}
 	b := Builder{ix = ix, opts = options, limit = options.limit.? or_else -1}
 	plain := options.unscored && !options.explain_scores && !options.track_matches
-	bytes := 2 * EXECUTE_BLOCK_BYTES + cursors + cursors / 8 + lists
+	bytes := 2 * EXECUTE_BLOCK_BYTES + clauses
 	switch {
 	case nearest:
 	case plain && options.ordered && !vectors && order_numbers(&b) != nil:
@@ -112,6 +117,21 @@ execute_bytes :: proc(ix: ^Index, parsed: ^ftq.Parsed, options: ^Execute_Options
 		bytes += EXECUTE_RANKED_BYTES * min(u128(b.limit), documents)
 	}
 	if options.explain_scores || options.track_matches {
+		bytes += EXECUTE_TRACE_BYTES * documents
+	}
+	return bytes
+}
+
+vector_branch_bytes :: proc(ix: ^Index, vector: ^Hybrid_Vector, options: ^Execute_Options) -> u128 {
+	nearest := u64(vector.k if vector.k > 0 else HYBRID_K_DEFAULT)
+	bytes := 2 * EXECUTE_BLOCK_BYTES + execute_vector_bytes(ix, vector.field, nearest, vector.range)
+	if vector.filter == nil || vector.filter.query.root == ftq.NO_NODE {
+		return bytes
+	}
+	documents := u128(doctable.count(&ix.docs))
+	clauses, _ := execute_clauses(ix, &vector.filter.query, options)
+	bytes += clauses + EXECUTE_FILTER_BYTES * documents
+	if options.track_matches {
 		bytes += EXECUTE_TRACE_BYTES * documents
 	}
 	return bytes

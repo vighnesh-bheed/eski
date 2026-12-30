@@ -18,6 +18,7 @@ Search_Memo :: struct {
 	problem:     fi.Error,
 	query_error: fq.Error,
 	result:      fi.Result,
+	vectors:     [dynamic]fi.Vector_Hit,
 }
 
 Search_Task :: struct {
@@ -35,6 +36,15 @@ Search_Task :: struct {
 	expired:    bool,
 	taken:      bool,
 	missed:     bool,
+}
+
+Search_Job_Facts :: struct {
+	view:       ^Search_Query_View,
+	scorer:     fi.Scorer_Kind,
+	parsed:     ^fq.Parsed,
+	filter:     ^fq.Parsed,
+	field:      int,
+	timeout_ms: Maybe(i64),
 }
 
 Search_Job_Event :: enum u8 {
@@ -189,6 +199,49 @@ search_quiesce :: proc(ix: ^fi.Index) {
 	}
 }
 
+search_threaded :: proc(
+	$P: typeid,
+	c: ^Conn,
+	argv: [][]u8,
+	prepare: proc(c: ^Conn, argv: [][]u8, p: ^P, plan: ^Search_Walk_Plan) -> bool,
+	facts: proc(p: ^P) -> Search_Job_Facts,
+	finish: proc(c: ^Conn, p: ^P, walker: ^Search_Walker),
+	close: proc(p: ^P),
+) -> bool {
+	if published := search_commit_take(c); published != nil {
+		again: P
+		defer close(&again)
+		plan: Search_Walk_Plan
+		walker := Search_Walker{task = published, plan = &plan}
+		if prepare(c, argv, &again, &plan) {
+			finish(c, &again, &walker)
+		}
+		return true
+	}
+	task := search_job_open(c, argv)
+	if task == nil {
+		return false
+	}
+	p: P
+	ready := false
+	{
+		context.temp_allocator = cp.arena_allocator(&task.arena)
+		p.allocator = context.temp_allocator
+		ready = prepare(c, task.argv, &p, &task.plan)
+	}
+	if ready {
+		known := facts(&p)
+		route := search_route_of(c, known.view, known.scorer, search_route_graph(known.view.view.indexes[0], known.parsed, known.filter, known.field))
+		if search_job_admit(c, task, known.view, known.timeout_ms, route) {
+			return true
+		}
+		finish(c, &p, nil)
+	}
+	close(&p)
+	search_job_abandon(task)
+	return true
+}
+
 search_job_open :: proc(c: ^Conn, argv: [][]u8) -> ^Search_Task {
 	if labels_on || c.compute != nil || c.kind != .Redis {
 		return nil
@@ -228,6 +281,13 @@ search_job_abandon :: proc(task: ^Search_Task) {
 	mem_free(raw_data(region))
 }
 
+@(private = "file")
+search_job_vector :: proc "contextless" (walk: ^Search_Walk_Request) -> fi.Hybrid_Vector {
+	vector := walk.vector
+	vector.filter = walk.parsed
+	return vector
+}
+
 search_job_admit :: proc(c: ^Conn, task: ^Search_Task, view: ^Search_Query_View, timeout_ms: Maybe(i64), route: Search_Route) -> bool {
 	if route != .Eligible {
 		return false
@@ -242,8 +302,15 @@ search_job_admit :: proc(c: ^Conn, task: ^Search_Task, view: ^Search_Query_View,
 	task.plan.index.dialects = task.dialects
 	bytes := u128(len(task.region)) + u128(task.arena.held) + SEARCH_JOB_SLACK
 	for &walk in task.plan.walks {
-		if !walk.optional {
-			bytes += fi.execute_bytes(walk.parts[walk.ordinal].data, walk.parsed, &walk.options)
+		if walk.optional {
+			continue
+		}
+		data := walk.parts[walk.ordinal].data
+		if walk.kind == .Vector {
+			vector := search_job_vector(&walk)
+			bytes += fi.vector_branch_bytes(data, &vector, &walk.options)
+		} else {
+			bytes += fi.execute_bytes(data, walk.parsed, &walk.options)
 		}
 	}
 	reserved, pooled := compute_route(bytes)
@@ -284,8 +351,16 @@ search_worker :: proc "contextless" (job: ^cp.Job) {
 		task.deadline = start + min(task.timeout, (max(u64) - start) / 1_000_000) * 1_000_000
 	}
 	for &walk, at in task.plan.walks {
-		if !walk.optional && !task.arena.spent && !cp.cancelled(job) {
-			search_job_walk(task, &walk, &task.memos[at])
+		if task.arena.spent || cp.cancelled(job) {
+			break
+		}
+		if walk.optional {
+			continue
+		}
+		memo := &task.memos[at]
+		search_job_walk(task, &walk, memo)
+		if memo.problem != .None {
+			break
 		}
 	}
 	when ODIN_TEST {
@@ -295,9 +370,16 @@ search_worker :: proc "contextless" (job: ^cp.Job) {
 
 @(private = "file")
 search_job_walk :: proc(task: ^Search_Task, walk: ^Search_Walk_Request, memo: ^Search_Memo) {
+	data := walk.parts[walk.ordinal].data
 	options := walk.options
 	options.view = &task.view
-	memo.result, memo.problem, memo.query_error = fi.execute(walk.parts[walk.ordinal].data, walk.parsed, options)
+	if walk.kind == .Vector {
+		vector := search_job_vector(walk)
+		memo.vectors = make([dynamic]fi.Vector_Hit, context.allocator)
+		memo.problem, memo.query_error = fi.vector_branch(data, &vector, &options, &memo.vectors)
+	} else {
+		memo.result, memo.problem, memo.query_error = fi.execute(data, walk.parsed, options)
+	}
 	if memo.problem == .None && task.deadline != 0 && mono_posix_ns() >= task.deadline {
 		memo.problem = .Timeout
 	}
@@ -349,6 +431,13 @@ search_job_credit :: proc "contextless" (task: ^Search_Task) -> u64 {
 	return task.own + compute_worker_ticks(task)
 }
 
+search_job_ns :: proc "contextless" (walker: ^Search_Walker) -> u64 {
+	if walker == nil || walker.task == nil {
+		return 0
+	}
+	return u64(u128(search_job_credit(walker.task)) * 1000 / u128(mono_ticks_per_us))
+}
+
 search_commit :: proc(c: ^Conn, base: ^Compute_Task) {
 	task := cast(^Search_Task)base
 	search_settle(task)
@@ -389,6 +478,9 @@ search_memo_find :: proc(walker: ^Search_Walker, walk: ^Search_Walk_Request) -> 
 	planned := &task.plan.walks[walker.next]
 	memo := &task.memos[walker.next]
 	walker.next += 1
+	if planned.optional {
+		return nil
+	}
 	if !memo.ready || !search_walk_inputs_same(&task.plan, walker.plan) || !search_walk_same(planned, walk) || !search_walk_same_parsed(planned.parsed, walk.parsed) {
 		task.missed = true
 		search_job_note(.Missed)
@@ -407,16 +499,34 @@ search_memo_take :: proc(memo: ^Search_Memo, data: ^fi.Index, parsed: ^fq.Parsed
 	when SEARCH_JOB_AUDIT {
 		again: Search_Memo
 		again.result, again.problem, again.query_error = fi.execute(data, parsed, options)
-		if memo.problem != .Timeout && again.problem != .Timeout && !search_memo_same(memo, &again) {
-			store_fatal("search job audit: a worker and the coordinator disagree about a walk")
-		}
+		search_memo_audit(memo, &again)
 		fi.result_destroy(&again.result)
 	}
 	return memo.result, memo.problem, memo.query_error
 }
 
+search_memo_take_vector :: proc(memo: ^Search_Memo, data: ^fi.Index, vector: ^fi.Hybrid_Vector, options: ^fi.Execute_Options, out: ^[dynamic]fi.Vector_Hit) -> (fi.Error, fq.Error) {
+	when SEARCH_JOB_AUDIT {
+		again: Search_Memo
+		again.vectors = make([dynamic]fi.Vector_Hit, context.temp_allocator)
+		again.problem, again.query_error = fi.vector_branch(data, vector, options, &again.vectors)
+		search_memo_audit(memo, &again)
+	}
+	if _, err := append(out, ..memo.vectors[:]); err != nil {
+		return .Out_Of_Memory, {}
+	}
+	return memo.problem, memo.query_error
+}
+
+@(private = "file")
+search_memo_audit :: proc(memo, again: ^Search_Memo) {
+	if memo.problem != .Timeout && again.problem != .Timeout && !search_memo_same(memo, again) {
+		store_fatal("search job audit: a worker and the coordinator disagree about a walk")
+	}
+}
+
 search_memo_same :: proc(a, b: ^Search_Memo) -> bool {
-	if a.problem != b.problem || a.query_error != b.query_error {
+	if a.problem != b.problem || a.query_error != b.query_error || !search_memo_same_vectors(a.vectors[:], b.vectors[:]) {
 		return false
 	}
 	x, y := &a.result, &b.result
@@ -434,13 +544,8 @@ search_memo_same :: proc(a, b: ^Search_Memo) -> bool {
 	}
 	for yield, i in x.yields {
 		other := y.yields[i]
-		if yield.alias != other.alias || yield.field != other.field || len(yield.hits) != len(other.hits) {
+		if yield.alias != other.alias || yield.field != other.field || !search_memo_same_vectors(yield.hits, other.hits) {
 			return false
-		}
-		for hit, at in yield.hits {
-			if hit.doc != other.hits[at].doc || transmute(u64)hit.distance != transmute(u64)other.hits[at].distance {
-				return false
-			}
 		}
 	}
 	for id, words in x.matches {
@@ -457,6 +562,19 @@ search_memo_same :: proc(a, b: ^Search_Memo) -> bool {
 	for id, explanation in x.explanations {
 		other, found := y.explanations[id]
 		if !found || !search_memo_same_explanation(explanation, other) {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+search_memo_same_vectors :: proc "contextless" (a, b: []fi.Vector_Hit) -> bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for hit, i in a {
+		if hit.doc != b[i].doc || transmute(u64)hit.distance != transmute(u64)b[i].distance {
 			return false
 		}
 	}

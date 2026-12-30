@@ -69,7 +69,9 @@ search_walk_query :: #force_inline proc(walker: ^Search_Walker, kind: Search_Wal
 
 search_walk_vector :: #force_inline proc(walker: ^Search_Walker, view: ^Search_Query_View, data: ^fi.Index, vector: ^fi.Hybrid_Vector, options: ^fi.Execute_Options, out: ^[dynamic]fi.Vector_Hit) -> (fi.Error, fq.Error) {
 	if walker != nil {
-		search_walker_visit(walker, .Vector, view, data, vector.filter, options^, vector)
+		if memo := search_walker_visit(walker, .Vector, view, data, vector.filter, options^, vector); memo != nil {
+			return search_memo_take_vector(memo, data, vector, options, out)
+		}
 	}
 	return fi.vector_branch(data, vector, options, out)
 }
