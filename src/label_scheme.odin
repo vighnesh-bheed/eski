@@ -339,8 +339,9 @@ label_trusts_rewrite :: proc(rs: ^Rewrite_State, cf: ^Config) {
 label_scheme_apply :: proc() -> string {
 	labelled := lb.config_labelled(&label_scheme)
 	guarded := labelled || owners_wanted
-	if guarded && change_log_dir != "" {
-		return CHANGE_LOG_PROTECTION
+	wanted := Access_Mode{labelled, owners_wanted} if guarded else Access_Mode{}
+	if label_scheme_runtime && !aof.loading && change_log_dir != "" && wanted != access_server_mode() {
+		return CHANGE_LOG_MODE
 	}
 	if label_scheme_runtime && guarded && mc_port != 0 {
 		return LABEL_SCHEME_MEMCACHED if labelled else OWNERS_MEMCACHED
@@ -354,7 +355,6 @@ label_scheme_apply :: proc() -> string {
 	if label_scheme_runtime && owners_wanted && owners_reserved() {
 		return OWNERS_LEVEL_RESERVED if owners_on else OWNERS_RESERVED_LEVEL
 	}
-	wanted := Access_Mode{labelled, owners_wanted} if guarded else Access_Mode{}
 	if aof.loading && wanted != access_server_mode() {
 		return LABEL_SCHEME_LOGGED
 	}
@@ -387,6 +387,7 @@ label_scheme_apply :: proc() -> string {
 	if owners_on && !was_owners {
 		owners_enabled()
 	}
+	change_log_scope_changed()
 	return ""
 }
 

@@ -438,7 +438,7 @@ driver_items() {
 	script_item "search-quota" "test/compatibility/search_quota.py" --server "$driver_binary"
 	script_item "kill-matrix" "test/compatibility/kill_matrix.py" --server "$driver_binary"
 	script_item "change-log-coordinator" "test/compatibility/change_log.py" --server "$driver_binary" --keyspace-threads 0
-	script_item "change-log-workers" "test/compatibility/change_log.py" --server "$driver_binary" --keyspace-threads 2
+	script_item "change-log-workers" "test/compatibility/change_log.py" --server "$driver_binary" --keyspace-threads 2 PlainServer
 	script_item "expiry-log-bytes" "test/compatibility/expiry_log_bytes.py" --server "$driver_binary"
 	script_item "expiry-log-bytes-sealed" "test/compatibility/expiry_log_bytes.py" --server "$driver_binary" --sealed
 	script_item "encryption" "test/compatibility/encryption.py" --server "$driver_binary" --keyspace-threads 0
