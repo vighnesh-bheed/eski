@@ -263,6 +263,22 @@ damage :: proc(t: ^testing.T, f: ^Fixture, kind: Kind, position: u64, gone := fa
 	testing.expect(t, os.write_entire_file(name, data) == nil)
 }
 
+@(private = "file")
+expect_feed :: proc(t: ^testing.T, f: ^Feed, next: u64, want: changelog.Status, loc := #caller_location) {
+	status: changelog.Status
+	for status == .Ok {
+		position := f.cursor.position
+		record: changelog.Record
+		if record, status = feed_next(f); status == .Ok {
+			testing.expect_value(t, record.cursor, changelog.Cursor{f.cursor.epoch, position}, loc)
+			testing.expect_value(t, record.db, i32(position % 3), loc)
+			testing.expect_value(t, string(record.payload), change(position), loc)
+		}
+	}
+	testing.expect_value(t, status, want, loc)
+	testing.expect_value(t, f.cursor.position, next, loc)
+}
+
 @(test)
 objects_equal_the_segments_they_came_from :: proc(t: ^testing.T) {
 	f: Fixture
@@ -640,4 +656,109 @@ a_target_is_private_and_has_one_shipper :: proc(t: ^testing.T) {
 	target := strings.clone_to_cstring(place(&f, "target"), context.temp_allocator)
 	testing.expect_value(t, linux.chmod(target, {.IRUSR, .IWUSR, .IXUSR, .IXGRP}), linux.Errno.NONE)
 	testing.expect_value(t, changelog.directory_open(&other, place(&f, "target")), changelog.Status.Invalid)
+}
+
+@(test)
+a_feed_follows_a_growing_copy :: proc(t: ^testing.T) {
+	f: Fixture
+	if !fixture_open(t, &f) {
+		return
+	}
+	defer fixture_close(&f)
+	write(t, &f, 6)
+	put_base(t, &f, 1, 1)
+	expect_ok(t, start(t, &f))
+	defer stop(&f)
+	drain(t, &f)
+	feed := Feed{target = &f.shipper.target}
+	defer feed_close(&feed)
+	feed_seek(&feed, {epoch_of(1), 3})
+	expect_feed(t, &feed, 7, .End)
+	for count in ([4]int{1, 1, 2, 9}) {
+		write(t, &f, count)
+		drain(t, &f)
+		expect_feed(t, &feed, f.log.next.position, .End)
+	}
+	for position in ([3]u64{1, 8, 100}) {
+		feed_seek(&feed, {epoch_of(1), position})
+		expect_feed(t, &feed, max(position, f.log.next.position), .End)
+	}
+	feed_seek(&feed, {epoch_of(2), 1})
+	expect_feed(t, &feed, 1, .Wrong_Epoch)
+	write(t, &f, 2)
+	restart(t, &f, 2)
+	put_base(t, &f, 2, 1)
+	write(t, &f, 5)
+	drain(t, &f)
+	expect_feed(t, &feed, 6, .End)
+	feed_seek(&feed, {epoch_of(1), 4})
+	expect_feed(t, &feed, 22, .Ended)
+}
+
+@(test)
+a_feed_names_a_damaged_object_and_goes_on_after_its_repair :: proc(t: ^testing.T) {
+	f: Fixture
+	if !fixture_open(t, &f) {
+		return
+	}
+	defer fixture_close(&f)
+	write(t, &f, 10)
+	put_base(t, &f, 1, 1)
+	expect_ok(t, start(t, &f))
+	drain(t, &f)
+	stop(&f)
+	target: changelog.Directory
+	expect_ok(t, changelog.directory_open(&target, place(&f, "target")))
+	defer changelog.directory_close(&target)
+	feed := Feed{target = &target}
+	defer feed_close(&feed)
+	feed_seek(&feed, {epoch_of(1), 1})
+	damaged := Object{.Log, {epoch_of(1), 5}}
+	damage(t, &f, .Log, 5)
+	expect_feed(t, &feed, 5, .Corrupt)
+	testing.expect_value(t, feed.fault, damaged)
+	testing.expect(t, os.write_entire_file(file_of(&f, damaged), "short") == nil)
+	expect_feed(t, &feed, 5, .Corrupt)
+	damage(t, &f, .Log, 5, gone = true)
+	expect_feed(t, &feed, 5, .Missing)
+	testing.expect_value(t, feed.fault, damaged)
+	expect_ok(t, start(t, &f))
+	defer stop(&f)
+	expect_feed(t, &feed, 11, .End)
+}
+
+@(test)
+a_feed_needs_only_what_it_has_not_read :: proc(t: ^testing.T) {
+	f: Fixture
+	if !fixture_open(t, &f) {
+		return
+	}
+	defer fixture_close(&f)
+	write(t, &f, 10)
+	put_base(t, &f, 1, 1)
+	expect_ok(t, start(t, &f))
+	defer stop(&f)
+	drain(t, &f)
+	feeds: [3]Feed
+	defer for &feed in feeds {
+		feed_close(&feed)
+	}
+	from := [3]u64{2, 2, 5}
+	for &feed, i in feeds {
+		feed.target = &f.shipper.target
+		feed_seek(&feed, {epoch_of(1), from[i]})
+	}
+	record, status := feed_next(&feeds[0])
+	expect_ok(t, status)
+	testing.expect_value(t, record.cursor.position, 2)
+	put_base(t, &f, 2, 7)
+	f.shipper.options.snapshot_after_bytes = 100
+	f.shipper.options.retain_bytes = 1
+	drain(t, &f)
+	write(t, &f, 1)
+	drain(t, &f)
+	expect_target(t, &f, "[1 open 5-8 @7 9-10 11-11]")
+	expect_feed(t, &feeds[0], 12, .End)
+	expect_feed(t, &feeds[1], 2, .Stale)
+	expect_feed(t, &feeds[2], 12, .End)
 }

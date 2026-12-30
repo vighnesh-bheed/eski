@@ -52,6 +52,15 @@ fail :: proc(status: changelog.Status, what := "") -> ! {
 	linux.exit_group(i32(code))
 }
 
+secret_refuse :: proc(path, reason: string, err: linux.Errno) -> ! {
+	fmt.eprintf("%s %s", path, reason)
+	if err != .NONE {
+		fmt.eprint(err)
+	}
+	fmt.eprintln()
+	linux.exit_group(1)
+}
+
 usage :: proc() -> ! {
 	fmt.eprintln("usage: eski-change-log DIRECTORY first")
 	fmt.eprintln("       eski-change-log DIRECTORY read EPOCH POSITION")
@@ -64,6 +73,7 @@ usage :: proc() -> ! {
 	fmt.eprintln("       eski-change-log TARGET restore OUT [--epoch EPOCH --position POSITION] [--snapshot-only]")
 	fmt.eprintln("       eski-change-log TARGET status")
 	fmt.eprintln("       eski-change-log TARGET verify")
+	fmt.eprintln("       eski-change-log TARGET replay HOST PORT [--user NAME] [--password-file FILE] [--poll-ms N]")
 	linux.exit_group(2)
 }
 
@@ -199,6 +209,10 @@ main :: proc() {
 		if len(args) < 4 {
 			usage()
 		}
+	case "replay":
+		if len(args) < 5 {
+			usage()
+		}
 	case:
 		usage()
 	}
@@ -211,6 +225,9 @@ main :: proc() {
 		return
 	case "restore":
 		run_restore(args[1], args[3], args[4:])
+		return
+	case "replay":
+		run_replay(args[1], args[3], args[4], args[5:])
 		return
 	case "status":
 		run_status(args[1])
