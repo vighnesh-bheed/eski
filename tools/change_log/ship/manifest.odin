@@ -38,7 +38,6 @@ State :: enum {
 	Lost,
 }
 
-@(private)
 STATE_NAMES := [State]string {
 	.Open  = "open",
 	.Ended = "ended",
@@ -339,6 +338,11 @@ entry_find :: proc(section: ^Section, kind: Kind, first: u64) -> ^Entry {
 		}
 	}
 	return nil
+}
+
+manifest_lists :: proc(m: ^Manifest, epoch: changelog.Epoch, entry: Entry) -> bool {
+	section := manifest_section(m, epoch)
+	return section != nil && entry_find(section, entry.kind, entry.first) != nil
 }
 
 @(private)

@@ -45,6 +45,7 @@ PENDING = 'eski-change-pending'
 ANCHOR = b'eski-change-anchor'
 BASE_FIELDS = [b'redis-ver', b'redis-bits', b'ctime', b'used-mem', b'aof-base']
 MANIFEST = 'appendonly.aof.manifest'
+BASE_NAME = 'appendonly.aof.%d.base.rdb'
 NEEDS_TOP = 'ERR this command needs a label that dominates the whole label scheme'
 NEEDS_OPERATOR = 'ERR this command needs a login with the owner-operator right'
 LOG_OFF = 'ERR CHANGELOG POSITION needs change-log-dir'
@@ -384,6 +385,19 @@ class ScopedServer(Base):
             self.world(mode, s, c).ordinary(ll.SCOPES[mode][name], tag)
         else:
             plain_writes(c, tag)
+
+    def count_until_killed(self, s, c, p, after=100, sent=5000):
+        c.send_many([p + ('INCR', 'n')] * sent)
+        acknowledged = 0
+        try:
+            while acknowledged < sent:
+                if acknowledged == after:
+                    s.kill()
+                self.assertEqual(c.reply(), acknowledged + 1)
+                acknowledged += 1
+        except (EOFError, OSError):
+            pass
+        return acknowledged, sent
 
     def settings(self, folder, epoch, position):
         return parsed(self.answers(0, '', folder, 'scope', epoch, position))
@@ -927,6 +941,8 @@ class Writer(threading.Thread):
 
 
 class AnchorServer(ScopedServer):
+    POINTS = ('next-file', 'base-rename', 'manifest-rename', 'old-base')
+
     def kept(self, mode, s, c, name):
         got = lf.info(c, *top(mode))
         copy = self.root / name
@@ -943,6 +959,26 @@ class AnchorServer(ScopedServer):
         head = {'version': '2' if scope else '1', 'labelled': str(flags & cf.LABELLED), 'owners': str(flags >> 1),
                 'forget': str(scope['forget'] if scope else 0), 'epoch': log.epoch.hex(), 'position': str(position)}
         self.assertEqual(self.anchor(base), (head, settings))
+
+    def kill_rewrite(self, mode, s, c, point):
+        sl.wait_history_gone(s.run.directory)
+        directory = sl.log_dir(s.run.directory)
+        numbers = [int(path.name.split('.')[2]) for path in (base_file(s.run.directory), sl.last_incr(s.run.directory))]
+        name, calls, when = {
+            'next-file': ('appendonly.aof.%d.incr.aof' % (numbers[1] + 1), km.OPEN, 1),
+            'base-rename': (None, km.RENAME, 2),
+            'manifest-rename': ('temp-' + MANIFEST, km.RENAME, 2),
+            'old-base': (BASE_NAME % numbers[0], 'unlink,unlinkat', 1),
+        }[point]
+        km.attach(s.run.process.pid, ['-P', directory.name + '/' + name, '-P', str(directory / name)] if name else [], calls, when)
+        try:
+            c.call(*top(mode), 'BGREWRITEAOF')
+        except (EOFError, OSError):
+            pass
+        self.killed(s)
+        found = sorted(int(path.name.split('.')[2]) for path in directory.glob('*.base.rdb'))
+        self.assertEqual(found, numbers[:1] if point in ('next-file', 'base-rename') else [numbers[0], numbers[0] + 1])
+        return [directory / (BASE_NAME % number) for number in found]
 
 
 class Anchor(AnchorServer):
@@ -1118,36 +1154,16 @@ class NoAnchor(Base):
 
 
 class AnchorKill(AnchorServer):
-    POINTS = ('next-file', 'base-rename', 'manifest-rename', 'old-base')
-
     def check_kill(self, mode, point):
         folder, s, c = self.primary(mode)
         self.write(mode, s, c, 'mid', 'one')
         self.rewrite(mode, c)
         self.write(mode, s, c, 'high', 'two')
-        sl.wait_history_gone(s.run.directory)
-        directory = sl.log_dir(s.run.directory)
-        numbers = [int(path.name.split('.')[2]) for path in (base_file(s.run.directory), sl.last_incr(s.run.directory))]
-        base_name = 'appendonly.aof.%d.base.rdb'
-        name, calls, when = {
-            'next-file': ('appendonly.aof.%d.incr.aof' % (numbers[1] + 1), km.OPEN, 1),
-            'base-rename': (None, km.RENAME, 2),
-            'manifest-rename': ('temp-' + MANIFEST, km.RENAME, 2),
-            'old-base': (base_name % numbers[0], 'unlink,unlinkat', 1),
-        }[point]
         before = cf.Log(folder)
-        km.attach(s.run.process.pid, ['-P', directory.name + '/' + name, '-P', str(directory / name)] if name else [], calls, when)
-        try:
-            c.call(*top(mode), 'BGREWRITEAOF')
-        except (EOFError, OSError):
-            pass
-        self.killed(s)
-        found = sorted(int(path.name.split('.')[2]) for path in directory.glob('*.base.rdb'))
-        self.assertEqual(found, numbers[:1] if point in ('next-file', 'base-rename') else [numbers[0], numbers[0] + 1])
         bases = []
-        for number in found:
-            bases.append(self.root / ('base-%d' % number))
-            shutil.copyfile(directory / (base_name % number), bases[-1])
+        for path in self.kill_rewrite(mode, s, c, point):
+            bases.append(self.root / path.name)
+            shutil.copyfile(path, bases[-1])
         c = s.up()
         old = cf.Log(folder, before.epoch)
         self.assertNotEqual(cf.Log(folder).epoch, before.epoch)
@@ -1165,17 +1181,7 @@ class Retained(ScopedServer):
         folder, s, c = self.primary(mode)
         p = at(mode, 'mid')
         epoch = cf.Log(folder).epoch.hex()
-        sent = 5000
-        c.send_many([p + ('INCR', 'n')] * sent)
-        acknowledged = 0
-        try:
-            while acknowledged < sent:
-                if acknowledged == 100:
-                    s.kill()
-                self.assertEqual(c.reply(), acknowledged + 1)
-                acknowledged += 1
-        except (EOFError, OSError):
-            pass
+        acknowledged, sent = self.count_until_killed(s, c, p)
         c = s.up()
         value = int(c.call(*p, 'GET', 'n'))
         stream, _ = self.export(folder, epoch, 1, ended='Ended')

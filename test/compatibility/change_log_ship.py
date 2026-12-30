@@ -1,4 +1,5 @@
 import hashlib
+import os
 from pathlib import Path
 import shutil
 import signal
@@ -23,6 +24,17 @@ NAMES = b'label-levels "U,TOP SECRET"\nlabel-compartments "A"\nlabel-trust-level
 setUpModule = cl.setUpModule
 
 
+def check_tool(test, folder):
+    target = cf.Target(folder)
+    states = {section.epoch: section.state for section in target.sections}
+    entries = [entry for _, entry, _ in target.objects()]
+    covered = max((entry.forget for entry in entries if entry.kind == 'snapshot'), default=0)
+    lines = ['epoch=%s state=%s from=%d to=%d' % (epoch.hex(), states[epoch], first, last) for epoch, first, last in target.ranges()]
+    lines.append('files=%d bytes=%d forget=%d' % (len(entries), sum(entry.size for entry in entries), covered))
+    test.assertEqual(test.answers(0, '', folder, 'status').decode().splitlines(), lines)
+    test.assertEqual(test.answers(0, '', folder, 'verify'), b'files=%d damaged=0\n' % len(entries))
+
+
 class Shipper:
     def __init__(self, s, source, target, options=()):
         self.target = target
@@ -31,22 +43,28 @@ class Shipper:
         self.command += map(str, options)
         self.process = None
 
-    def start(self):
+    def start(self, tracer=()):
         with self.path.open('ab') as out:
-            self.process = subprocess.Popen(self.command, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
+            self.process = subprocess.Popen([*tracer, *self.command], stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                                            start_new_session=True)
 
     def said(self):
         return self.path.read_text()
 
-    def stop(self, signal_number=signal.SIGTERM):
-        self.process.send_signal(signal_number)
-        code = self.process.wait(30)
+    def ended(self, timeout):
+        code = self.process.wait(timeout)
         self.process = None
         return code
 
+    def stop(self, signal_number=signal.SIGTERM):
+        self.process.send_signal(signal_number)
+        return self.ended(30)
+
     def kill(self):
         if self.process is not None:
-            self.stop(signal.SIGKILL)
+            if self.process.poll() is None:
+                os.killpg(self.process.pid, signal.SIGKILL)
+            self.ended(30)
 
 
 class ShipServer(cl.AnchorServer):
@@ -67,6 +85,9 @@ class ShipServer(cl.AnchorServer):
 
     def position(self, mode, c):
         return c.call(*cl.top(mode), 'CHANGELOG', 'POSITION')[3]
+
+    def anchored(self, mode, c):
+        return int(lf.info(c, *cl.top(mode))['change_log_anchor_position'])
 
     def wait_shipped(self, shipper, epoch, position, base=None):
         def shipped():
@@ -112,7 +133,7 @@ class ShipServer(cl.AnchorServer):
         self.assertEqual(scope['forget'] if scope else 0, entry.forget, path.name)
         return []
 
-    def check_target(self, folder, source):
+    def check_target(self, folder, source=None):
         target = cf.Target(folder)
         listed = {cf.SHIP_MANIFEST, cf.SHIP_LOCK}
         logs = {section.epoch: [] for section in target.sections}
@@ -120,6 +141,9 @@ class ShipServer(cl.AnchorServer):
             listed.add(path.name)
             logs[section.epoch] += self.check_object(section, entry, path)
         self.assertEqual({path.name for path in folder.iterdir()}, listed)
+        check_tool(self, folder)
+        if source is None:
+            return target
         for epoch, segments in logs.items():
             log = cf.Log(source, epoch)
             positions = {frame[0] for segment in segments for frame in segment.frames}
@@ -148,7 +172,7 @@ class ShipRestore(ShipServer):
             points.append((self.position(mode, c), renamed, self.reading(mode, c, renamed)))
 
         def based():
-            bases.append(int(lf.info(c, *cl.top(mode))['change_log_anchor_position']))
+            bases.append(self.anchored(mode, c))
             self.wait_shipped(shipper, epoch, self.position(mode, c), bases[-1])
 
         write('low', 'one')
@@ -271,6 +295,7 @@ class CraftedTarget(cl.Base):
         cases = {1: (1, b''), 2: (1, b'one'), 3: (3, b''), 4: (3, select + b'three'), 7: (7, b''), 8: (7, select + b'seven'),
                  9: (7, select + b'seveneight'), 10: (7, select + b'seveneightnine')}
         self.assertEqual(cf.Target(folder).ranges(), [(EPOCH, 1, 4), (EPOCH, 7, 10)])
+        check_tool(self, folder)
         for position, (base, stream) in cases.items():
             out = self.root / ('out-%d' % position)
             words = b'version=2 labelled=1 owners=1 forget=0 epoch=%s position=' % EPOCH.hex().encode()
@@ -327,6 +352,7 @@ class CraftedTarget(cl.Base):
                     path.unlink()
                 else:
                     path.write_bytes(damage)
+                self.assertEqual(self.answers(cl.CORRUPT, '%s: %s' % (path.name, text), folder, 'verify'), b'files=6 damaged=1\n')
                 for position in needed:
                     self.refused(cl.CORRUPT, '%s: %s' % (path.name, text), folder, *self.at(position))
                 for position in {1, 2, 3, 4, 7, 8, 9, 10} - set(range(needed[0], needed[-1] + 1)):
@@ -334,6 +360,7 @@ class CraftedTarget(cl.Base):
                     self.answers(0, '', folder, 'restore', out, *self.at(position))
                     shutil.rmtree(out)
             cf.put_file(path, whole + b'an unlisted tail')
+            check_tool(self, folder)
             self.answers(0, '', folder, 'restore', self.root / 'with-tail', *self.at(needed[-1]))
             shutil.rmtree(self.root / 'with-tail')
             cf.put_file(path, whole)
@@ -343,6 +370,18 @@ class CraftedTarget(cl.Base):
         target.sections = [section._replace(entries=[section.entries[1], moved] + section.entries[2:])]
         target.store()
         self.refused(cl.CORRUPT, '%s: Corrupt' % cf.object_name(EPOCH, moved), folder, *self.at(2))
+        self.answers(cl.CORRUPT, '%s: Corrupt' % cf.object_name(EPOCH, moved), folder, 'verify')
+
+    def test_verify_reads_every_record_of_a_log_file(self):
+        frames = ((-1, b'one'), (0, b'two'), (0, b'three'))
+        kind, first, last, forget, whole = self.log(1, *frames)
+        cases = [whole[:-1] + b'x', whole[:-1], whole + b'x', whole + cf.frame(4, 0, b'four'), self.log(1, *frames[:2])[4], self.log(2, *frames)[4],
+                 cf.segment_file(EPOCH, 1, frames), cf.segment_file(OTHER, 1, frames, self.scope())]
+        for i, data in enumerate(cases):
+            folder = self.folder('target-%d' % i)
+            cf.write_target(folder, EPOCH, 3, [self.snapshot(1), (kind, first, last, forget, data)])
+            name = cf.object_name(EPOCH, cf.Target(folder).sections[0].entries[1])
+            self.assertEqual(self.answers(cl.CORRUPT, '%s: Corrupt' % name, folder, 'verify'), b'files=2 damaged=1\n')
 
     def test_a_damaged_manifest_is_refused(self):
         folder, _ = self.sample()
@@ -352,8 +391,12 @@ class CraftedTarget(cl.Base):
                  (whole.replace(b'eski-ship 1', b'eski-ship 2'), 'Unsupported')]
         for data, text in cases:
             path.write_bytes(data)
-            self.refused(cl.UNSUPPORTED if text == 'Unsupported' else cl.CORRUPT, '%s: %s' % (folder, text), folder)
+            code = cl.UNSUPPORTED if text == 'Unsupported' else cl.CORRUPT
+            self.refused(code, '%s: %s' % (folder, text), folder)
+            for command in ('status', 'verify'):
+                self.answers(code, '%s: %s' % (folder, text), folder, command)
         path.write_bytes(cf.manifest_text([]))
+        check_tool(self, folder)
         self.refused(cl.CORRUPT, '%s holds no snapshot yet' % folder, folder)
         path.chmod(0o644)
         self.refused(cl.CORRUPT, '%s: Invalid' % folder, folder)
@@ -376,7 +419,7 @@ class CraftedTarget(cl.Base):
         path.write_bytes(whole)
         section, entry, log = next(row for row in cf.Target(folder).objects() if row[1].kind == 'log')
         log.write_bytes(log.read_bytes()[:-1])
-        self.answers(cl.CORRUPT, '%s is damaged or missing\nCorrupt' % log.name, source, 'ship', folder, *options)
+        self.answers(cl.CORRUPT, 'cannot read %s or write it again\nMissing' % log.name, source, 'ship', folder, *options)
         path.unlink()
         before = sorted(item.name for item in folder.iterdir())
         got = cl.reader(source, 'ship', folder, *options)
@@ -393,7 +436,7 @@ class CraftedTarget(cl.Base):
                  ('ship', folder, '--aof-dir', folder, '--poll-ms', 'x'), ('ship', folder, '--aof-dir', folder, '--poll-ms', 0),
                  ('ship', folder, '--aof-dir', folder, '--retain-bytes', '-1'),
                  ('restore',), ('restore', out, '--epoch', EPOCH.hex()), ('restore', out, '--position', 1), ('restore', out, '--position'),
-                 ('restore', out, '--other', 1)]
+                 ('restore', out, '--other', 1), ('status', 1), ('verify', 1)]
         for arguments in cases:
             got = cl.reader(folder, *arguments)
             self.assertEqual(got.returncode, cl.USAGE, arguments)

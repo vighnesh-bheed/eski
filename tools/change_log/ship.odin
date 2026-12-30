@@ -73,9 +73,9 @@ run_ship :: proc(source, target: string, args: []string) {
 	if err != .NONE {
 		fail(changelog.os_status(err), aof_dir)
 	}
+	status := ship.shipper_start(&s)
 	libc.signal(libc.SIGINT, stop)
 	libc.signal(libc.SIGTERM, stop)
-	status := ship.shipper_start(&s)
 	for status == .Ok && !intrinsics.volatile_load(&stopping) {
 		more: bool
 		more, status = ship.shipper_step(&s)

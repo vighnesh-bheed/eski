@@ -62,6 +62,8 @@ usage :: proc() -> ! {
 	fmt.eprintln("       eski-change-log DIRECTORY ship TARGET --aof-dir DIRECTORY [--aof-name NAME] [--poll-ms N]")
 	fmt.eprintln("                       [--snapshot-after-bytes N] [--retain-bytes N]")
 	fmt.eprintln("       eski-change-log TARGET restore OUT [--epoch EPOCH --position POSITION] [--snapshot-only]")
+	fmt.eprintln("       eski-change-log TARGET status")
+	fmt.eprintln("       eski-change-log TARGET verify")
 	linux.exit_group(2)
 }
 
@@ -181,7 +183,7 @@ main :: proc() {
 	args := os.args
 	command := args[2] if len(args) > 2 else ""
 	switch command {
-	case "first", "anchor":
+	case "first", "anchor", "status", "verify":
 		if len(args) != 3 {
 			usage()
 		}
@@ -209,6 +211,12 @@ main :: proc() {
 		return
 	case "restore":
 		run_restore(args[1], args[3], args[4:])
+		return
+	case "status":
+		run_status(args[1])
+		return
+	case "verify":
+		run_verify(args[1])
 		return
 	}
 	directory: changelog.Directory
