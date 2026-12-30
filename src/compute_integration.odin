@@ -133,6 +133,9 @@ compute_start :: proc() {
 
 compute_before_fork :: proc() {
 	if compute_threads > 0 && !pst.in_child {
+		when SEARCH_GATED {
+			search_gate_open()
+		}
 		cp.stop(&compute_pool)
 		compute_restart = true
 	}

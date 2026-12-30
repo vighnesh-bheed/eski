@@ -10,6 +10,8 @@ import ow "owner"
 import "retrieve"
 
 SEARCH_JOB_AUDIT :: #config(SEARCH_JOB_AUDIT, false)
+ESKI_SEARCH_GATE :: #config(ESKI_SEARCH_GATE, false)
+SEARCH_GATED :: ODIN_TEST || ESKI_SEARCH_GATE
 
 SEARCH_JOB_SLACK :: 64 * 1024
 
@@ -68,23 +70,65 @@ Search_Gate :: struct {
 }
 
 search_gate: ^Search_Gate
-search_job_events: [Search_Job_Event]int
-search_job_work: [cp.CAPACITY]Search_Walk_Work
 
-when ODIN_TEST {
+when SEARCH_GATED {
 	@(private = "file")
 	search_gate_hold :: proc "contextless" (task: ^Search_Task) -> bool {
 		gate := intrinsics.atomic_load_explicit(&search_gate, .Acquire)
-		if gate == nil || intrinsics.atomic_add_explicit(&gate.seen, 1, .Acq_Rel) + 1 != gate.at {
+		if gate == nil || intrinsics.atomic_add_explicit(&gate.seen, 1, .Acq_Rel) + 1 != intrinsics.atomic_load_explicit(&gate.at, .Acquire) {
 			return false
 		}
-		intrinsics.atomic_store_explicit(&gate.entered, 1, .Release)
+		intrinsics.atomic_add_explicit(&gate.entered, 1, .Release)
 		for intrinsics.atomic_load_explicit(&gate.release, .Acquire) == 0 && !cp.cancelled(&task.job) {
 			intrinsics.cpu_relax()
+		}
+		intrinsics.atomic_sub_explicit(&gate.entered, 1, .Release)
+		return true
+	}
+
+	search_gate_open :: proc "contextless" () {
+		if gate := intrinsics.atomic_load_explicit(&search_gate, .Acquire); gate != nil {
+			intrinsics.atomic_store_explicit(&gate.release, 1, .Release)
+		}
+	}
+}
+
+when ESKI_SEARCH_GATE {
+	@(private = "file")
+	search_gate_shut: Search_Gate
+
+	search_gate_debug :: proc(c: ^Conn, args: [][]u8) -> bool {
+		gate := &search_gate_shut
+		switch {
+		case len(args) <= 2 && eq_nocase(args[0], "close"):
+			at, ok := i64(1), true
+			if len(args) == 2 {
+				at, ok = parse_i64(args[1])
+			}
+			if !ok || at < 1 {
+				reply_error(c, ERR_NOT_INT)
+				return true
+			}
+			intrinsics.atomic_store_explicit(&gate.at, 0, .Release)
+			intrinsics.atomic_store_explicit(&gate.release, 0, .Release)
+			intrinsics.atomic_store_explicit(&gate.seen, 0, .Release)
+			intrinsics.atomic_store_explicit(&gate.at, int(at), .Release)
+			intrinsics.atomic_store_explicit(&search_gate, gate, .Release)
+			reply_ok(c)
+		case len(args) == 1 && eq_nocase(args[0], "open"):
+			search_gate_open()
+			reply_ok(c)
+		case len(args) == 1 && eq_nocase(args[0], "held"):
+			reply_int(c, i64(intrinsics.atomic_load_explicit(&gate.entered, .Acquire)))
+		case:
+			return false
 		}
 		return true
 	}
 }
+
+search_job_events: [Search_Job_Event]int
+search_job_work: [cp.CAPACITY]Search_Walk_Work
 
 @(private = "file")
 search_job_note :: #force_inline proc "contextless" (event: Search_Job_Event) {
@@ -410,7 +454,7 @@ search_job_sampled :: proc(ctx: rawptr) -> bool {
 	if task.deadline != 0 {
 		search_work_note(.Deadline_Checks)
 	}
-	when ODIN_TEST {
+	when SEARCH_GATED {
 		if search_gate_hold(task) {
 			return search_job_reached(ctx)
 		}

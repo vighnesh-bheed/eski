@@ -126,6 +126,11 @@ debug_help_scopes := [?]string {
 debug_more :: proc(c: ^Conn, argv: [][]u8) -> bool {
 	sub := argv[1]
 	n := len(argv)
+	when ESKI_SEARCH_GATE {
+		if n >= 3 && eq_nocase(sub, "search-gate") {
+			return search_gate_debug(c, argv[2:])
+		}
+	}
 	switch {
 	case n == 2 && eq_nocase(sub, "help"):
 		extra := len(debug_help_scopes) if labels_on else 0
