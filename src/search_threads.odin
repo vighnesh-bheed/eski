@@ -341,10 +341,10 @@ search_job_options :: proc "contextless" (task: ^Search_Task, walk: ^Search_Walk
 		return options, false
 	}
 	if limit, limited := options.limit.?; limited && walk.screened {
-		if limit > 0 {
+		if limit > 0 && !options.ordered {
 			return options, false
 		}
-		options.limit = nil
+		options.limit, options.ordered, options.order_ties = nil, false, false
 	}
 	return options, true
 }
@@ -545,6 +545,14 @@ search_task_release :: proc(base: ^Compute_Task) {
 	cp.arena_destroy(&task.arena)
 }
 
+search_walker_spend :: proc "contextless" (walker: ^Search_Walker) {
+	if !labels_on || walker == nil || walker.task == nil {
+		return
+	}
+	walker.next = len(walker.task.memos)
+	walker.task.missed = walker.task.missed || walker.next > 0
+}
+
 search_memo_find :: proc(walker: ^Search_Walker, walk: ^Search_Walk_Request) -> ^Search_Memo {
 	task := walker.task
 	if walk.kind == .Highlight || walker.next >= len(task.memos) {
@@ -598,8 +606,10 @@ search_memo_take :: proc(memo: ^Search_Memo, data: ^fi.Index, parsed: ^fq.Parsed
 		opts := options
 		memo.problem = search_memo_screen(&memo.result.hits, data, &opts, memo.problem)
 		memo.result.total = len(memo.result.hits)
-		if _, limited := opts.limit.?; limited {
+		if limit, limited := opts.limit.?; limited && limit == 0 {
 			clear(&memo.result.hits)
+		} else if memo.problem == .None {
+			memo.problem = fi.order_hits(data, parsed, &opts, &memo.result, context.temp_allocator)
 		}
 	}
 	when SEARCH_JOB_AUDIT {

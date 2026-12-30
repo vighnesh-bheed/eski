@@ -32,6 +32,9 @@ COUNTS = (('FT.SEARCH', 'cap', '@title:memory', 'LIMIT', 0, 0),
           ('FT.HYBRID', 'cap', 'SEARCH', '@title:memory', 'VSIM', '@flat', '$q', 'COMBINE', 'LINEAR', 6,
            'ALPHA', 0.7, 'BETA', 0.3, 'WINDOW', 300, 'PARAMS', 2, 'q', PROBE))
 GRAPH = ('knn-graph', 'graph-range', 'hybrid-linear')
+SORTS = tuple(('FT.SEARCH', index, words, 'SORTBY', field, direction, 'WITHSORTKEYS', 'NOCONTENT')
+              for index, words, field in (('cap', '*', 'price'), ('cap', '@kind:{alpha|beta}', 'rank'), ('cap', '@price:[10 30]', 'price'), ('jcap', '*', 'price'))
+              for direction in ('ASC', 'DESC'))
 
 
 def layout(mode):

@@ -258,7 +258,7 @@ def build(odin, defines, out):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description='Search jobs held inside a query, and search replies on a server that repeats every job on the coordinator and compares every kept value with its document; builds both servers.')
+    parser = argparse.ArgumentParser(description='Search jobs held inside a query, and search replies on a server that repeats every job on the coordinator, compares every kept value with its document and sorts the documents of every page a numeric index ordered; builds both servers.')
     parser.add_argument('--odin', default=os.environ.get('ODIN') or shutil.which('odin') or str(Path.home() / 'odin/current/odin'))
     parser.add_argument('--seed', type=int, default=0, help='seed of the corpus; printed again when a case fails')
     parser.add_argument('--ports', default=os.environ.get('ESKI_SEARCH_PORTS', ''), help='inclusive port range such as 7100-7199; default: ESKI_SEARCH_PORTS, otherwise any free port')

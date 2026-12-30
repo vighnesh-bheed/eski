@@ -837,6 +837,11 @@ SEARCH_PIPELINES = (
     ('LOAD', 3, '@s', '@k', '@u', 'SORTBY', 4, '@n', 'DESC', '@s', 'ASC', 'MAX', 500),
     ('APPLY', '@n + @k', 'AS', 'x', 'FILTER', '@x > 5', 'SORTBY', 2, '@x', 'ASC', 'MAX', 500),
 )
+SEARCH_PAGES = (
+    ('*', 'SORTBY', 'n', 'ASC', 'WITHSORTKEYS', 'NOCONTENT', 'LIMIT', 10, 25),
+    ('@g:{seen1|seen2|seen5}', 'SORTBY', 'n', 'DESC', 'WITHSORTKEYS', 'NOCONTENT', 'LIMIT', 0, 9),
+    ('@n:[3 9]', 'SORTBY', 'n', 'ASC', 'RETURN', 2, 'n', 'u', 'LIMIT', 5, 10),
+)
 SEARCH_KEYS = 90
 
 
@@ -881,6 +886,8 @@ def search_figures(rig):
     out = {'info': dict(zip(row[::2], row[1::2])), 'quota': quota_figures(rig)}
     for i, pipeline in enumerate(SEARCH_PIPELINES):
         out['reply %d' % i] = rig.reader.call(*p, 'FT.AGGREGATE', 'tw', '*', *pipeline)
+    for i, page in enumerate(SEARCH_PAGES):
+        out['page %d' % i] = rig.reader.call(*p, 'FT.SEARCH', 'tw', *page)
     return out
 
 
@@ -897,7 +904,7 @@ class SearchTwins(Base):
         for what in ('on the running twins', 'after a restart from the log'):
             seen = search_figures(a)
             self.assertEqual(seen['info']['num_docs'], SEARCH_KEYS * len(QUOTA_VISIBLE[mode]))
-            self.assertTrue(all(reply[0] for name, reply in seen.items() if name.startswith('reply')))
+            self.assertTrue(all(reply[0] for name, reply in seen.items() if name.startswith(('reply', 'page'))))
             self.same(seen, search_figures(b), 'search replies and figures %s (%s)' % (what, mode))
             self.same(quota_answers(a, seen['quota']), quota_answers(b, seen['quota']), 'answers at the quota edge %s (%s)' % (what, mode))
             for rig in rigs[3:]:
