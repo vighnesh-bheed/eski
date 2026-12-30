@@ -335,7 +335,7 @@ ps_entry_visible :: proc(e: ^Ps_Entry) -> int {
 	}
 	n := 0
 	for t in e.subs {
-		if access_counts_subscriber(t) {
+		if access_sees_conn(t) {
 			n += 1
 		}
 	}
