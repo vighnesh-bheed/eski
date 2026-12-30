@@ -13,6 +13,7 @@ Target :: enum {
 	Vector_Filter,
 	Snapshot,
 	Change_Log,
+	Ship,
 }
 
 TARGET_NAMES := [Target]string {
@@ -23,6 +24,7 @@ TARGET_NAMES := [Target]string {
 	.Vector_Filter = "vfilter",
 	.Snapshot      = "snapshot",
 	.Change_Log    = "changelog",
+	.Ship          = "ship",
 }
 
 harness_ready: bool
@@ -82,6 +84,8 @@ run_one :: proc(target: Target, data: []u8) -> bool {
 		return fuzz_snapshot(data)
 	case .Change_Log:
 		return fuzz_change_log(data)
+	case .Ship:
+		return fuzz_ship_manifest(data)
 	}
 	return true
 }

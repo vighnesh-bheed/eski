@@ -29,7 +29,10 @@ epoch_text :: proc(epoch: changelog.Epoch) -> string {
 	return string(hex.encode(id[:], context.temp_allocator))
 }
 
-fail :: proc(status: changelog.Status) -> ! {
+fail :: proc(status: changelog.Status, what := "") -> ! {
+	if what != "" {
+		fmt.eprintf("%s: ", what)
+	}
 	fmt.eprintln(status)
 	code := 1
 	#partial switch status {
@@ -54,6 +57,7 @@ usage :: proc() -> ! {
 	fmt.eprintln("       eski-change-log DIRECTORY export EPOCH POSITION [COUNT]")
 	fmt.eprintln("       eski-change-log DIRECTORY continue EPOCH POSITION [COUNT]")
 	fmt.eprintln("       eski-change-log SNAPSHOT anchor")
+	fmt.eprintln("       eski-change-log TARGET restore OUT [--epoch EPOCH --position POSITION] [--snapshot-only]")
 	linux.exit_group(2)
 }
 
@@ -73,15 +77,8 @@ parse_cursor :: proc(epoch, position: string) -> (cursor: changelog.Cursor) {
 }
 
 write_out :: proc(data: []u8) {
-	for written := 0; written < len(data); {
-		n, err := linux.write(1, data[written:])
-		if err == .EINTR {
-			continue
-		}
-		if err != .NONE || n <= 0 {
-			fail(.IO)
-		}
-		written += n
+	if status := ship.write_all(1, data); status != .Ok {
+		fail(status)
 	}
 }
 
@@ -165,25 +162,15 @@ export_records :: proc(directory: ^changelog.Directory, cursor: changelog.Cursor
 	if fresh {
 		write_out(transmute([]u8)changelog.access_marker(reader.info.flags))
 	}
-	buffer: [dynamic]u8
-	defer delete(buffer)
-	for taken in 0 ..< limit {
-		record, status := changelog.directory_reader_next(directory, &reader, &buffer)
-		#partial switch status {
-		case .Ok:
-		case .End, .Offline, .Incomplete, .Ended:
-			fmt.eprintfln("next=%d %v", reader.cursor.position, status)
-			return
-		case:
-			fail(status)
-		}
-		if taken == 0 && record.db >= 0 {
-			db := fmt.tprintf("%d", record.db)
-			write_out(transmute([]u8)fmt.tprintf("*2\r\n$6\r\nSELECT\r\n$%d\r\n%s\r\n", len(db), db))
-		}
-		write_out(record.payload)
+	status := ship.stream(1, &reader, directory, limit)
+	#partial switch status {
+	case .Ok:
+		fmt.eprintfln("next=%d", reader.cursor.position)
+	case .End, .Offline, .Incomplete, .Ended:
+		fmt.eprintfln("next=%d %v", reader.cursor.position, status)
+	case:
+		fail(status)
 	}
-	fmt.eprintfln("next=%d", reader.cursor.position)
 }
 
 main :: proc() {
@@ -202,11 +189,19 @@ main :: proc() {
 		if len(args) != 5 && len(args) != 6 {
 			usage()
 		}
+	case "restore":
+		if len(args) < 4 {
+			usage()
+		}
 	case:
 		usage()
 	}
-	if command == "anchor" {
+	switch command {
+	case "anchor":
 		print_anchor(args[1])
+		return
+	case "restore":
+		run_restore(args[1], args[3], args[4:])
 		return
 	}
 	directory: changelog.Directory

@@ -66,7 +66,7 @@ package_dirs() {
 	if has_sources src; then
 		echo src
 	fi
-	for root in src test bench; do
+	for root in src test bench tools; do
 		if [ -d "$root" ]; then
 			find "$root" -mindepth 1 -name '.*' -prune -o -type d -print | LC_ALL=C sort
 		fi
@@ -86,6 +86,9 @@ check_package() {
 	local dir="$1"
 	local entry="-no-entry-point"
 	shift
+	if [ "$dir" = tools/simulation ]; then
+		set -- -define:ESKI_SIMULATION=true "$@"
+	fi
 	if grep -qsE '^main[[:space:]]*::[[:space:]]*proc' "$dir"/*.odin; then
 		entry=""
 	fi
@@ -94,7 +97,7 @@ check_package() {
 }
 
 scan_comments() {
-	python3 -I - src test bench <<'PY'
+	python3 -I - src test bench tools <<'PY'
 import os
 import sys
 
@@ -190,7 +193,7 @@ run_check() {
 	if [ "$count" -eq 0 ]; then
 		echo "no packages to check yet"
 	fi
-	echo "scan for comments in src, test and bench"
+	echo "scan for comments in src, test, bench and tools"
 	if ! scan_comments; then
 		failed=1
 	fi
