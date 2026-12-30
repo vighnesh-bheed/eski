@@ -91,7 +91,7 @@ WORKER_FIELDS = {b"keyspace_jobs_pending", b"keyspace_memory_used", b"keyspace_r
                  b"keyspace_jobs_completed", b"keyspace_gets", b"keyspace_sets", b"keyspace_sync_fallbacks",
                  b"keyspace_inline", b"keyspace_barriers", b"keyspace_worker_signals", b"keyspace_worker_nanoseconds",
                  b"compute_jobs_pending", b"compute_memory_reserved", b"compute_jobs_submitted", b"compute_jobs_completed",
-                 b"compute_jobs_cancelled", b"compute_sync_fallbacks", b"compute_worker_nanoseconds"}
+                 b"compute_jobs_cancelled", b"compute_jobs_redone", b"compute_sync_fallbacks", b"compute_worker_nanoseconds"}
 INFO_SERVER_RUN_FIELDS = {b"process_id", b"run_id", b"executable", b"server_time_usec", b"uptime_in_seconds",
                           b"uptime_in_days", b"lru_clock", b"tcp_port", b"os", b"monotonic_clock"}
 KINDS = {

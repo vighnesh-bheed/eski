@@ -43,6 +43,9 @@ Search_Walk_Plan :: struct {
 
 Search_Walker :: struct {
 	walks: [dynamic]Search_Walk_Request,
+	task:  ^Search_Task,
+	plan:  ^Search_Walk_Plan,
+	next:  int,
 }
 
 #assert(intrinsics.type_struct_field_count(fi.Execute_Options) == 22)
@@ -50,23 +53,29 @@ Search_Walker :: struct {
 #assert(intrinsics.type_struct_field_count(fi.Hybrid_Vector) == 8)
 #assert(intrinsics.type_struct_field_count(fi.Execution_View) == 7)
 #assert(intrinsics.type_struct_field_count(Search_Walk_Request) == 12)
+#assert(intrinsics.type_struct_field_count(fq.Parsed) == 3)
+#assert(intrinsics.type_struct_field_count(fq.Query) == 4)
+#assert(intrinsics.type_struct_field_count(fq.Node) == 29)
+#assert(intrinsics.type_struct_field_count(fq.Vector_Query) == 8)
 
 search_walk_query :: #force_inline proc(walker: ^Search_Walker, kind: Search_Walk_Kind, view: ^Search_Query_View, data: ^fi.Index, parsed: ^fq.Parsed, options: fi.Execute_Options) -> (fi.Result, fi.Error, fq.Error) {
 	if walker != nil {
-		search_walker_record(walker, kind, view, data, parsed, options, nil)
+		if memo := search_walker_visit(walker, kind, view, data, parsed, options, nil); memo != nil {
+			return search_memo_take(memo, data, parsed, options)
+		}
 	}
 	return fi.execute(data, parsed, options)
 }
 
 search_walk_vector :: #force_inline proc(walker: ^Search_Walker, view: ^Search_Query_View, data: ^fi.Index, vector: ^fi.Hybrid_Vector, options: ^fi.Execute_Options, out: ^[dynamic]fi.Vector_Hit) -> (fi.Error, fq.Error) {
 	if walker != nil {
-		search_walker_record(walker, .Vector, view, data, vector.filter, options^, vector)
+		search_walker_visit(walker, .Vector, view, data, vector.filter, options^, vector)
 	}
 	return fi.vector_branch(data, vector, options, out)
 }
 
 @(private = "file")
-search_walker_record :: proc(walker: ^Search_Walker, kind: Search_Walk_Kind, view: ^Search_Query_View, data: ^fi.Index, parsed: ^fq.Parsed, options: fi.Execute_Options, vector: ^fi.Hybrid_Vector) {
+search_walker_visit :: proc(walker: ^Search_Walker, kind: Search_Walk_Kind, view: ^Search_Query_View, data: ^fi.Index, parsed: ^fq.Parsed, options: fi.Execute_Options, vector: ^fi.Hybrid_Vector) -> ^Search_Memo {
 	ordinal := -1
 	for other, i in view.view.indexes {
 		if other == data {
@@ -80,7 +89,12 @@ search_walker_record :: proc(walker: ^Search_Walker, kind: Search_Walk_Kind, vie
 			k = knn.k
 		}
 	}
-	append(&walker.walks, search_walk_request(kind, ordinal, view, parsed, options, k, vector))
+	walk := search_walk_request(kind, ordinal, view, parsed, options, k, vector)
+	if walker.task != nil {
+		return search_memo_find(walker, &walk)
+	}
+	append(&walker.walks, walk)
+	return nil
 }
 
 search_walk_request :: proc(kind: Search_Walk_Kind, ordinal: int, view: ^Search_Query_View, parsed: ^fq.Parsed, options: fi.Execute_Options, k: u64, vector: ^fi.Hybrid_Vector = nil) -> (out: Search_Walk_Request) {
@@ -129,12 +143,83 @@ search_walk_same :: proc(a, b: ^Search_Walk_Request) -> bool {
 	return search_walk_same_options(&a.options, &b.options) && search_walk_same_vector(&a.vector, &b.vector)
 }
 
+search_walk_inputs_same :: proc(a, b: ^Search_Walk_Plan) -> bool {
+	return a.index == b.index && a.age == b.age && a.config == b.config && search_walk_same_query(&a.query, &b.query)
+}
+
 search_walk_plans_same :: proc(a, b: ^Search_Walk_Plan) -> bool {
-	if a.index != b.index || a.age != b.age || a.config != b.config || len(a.walks) != len(b.walks) || !search_walk_same_query(&a.query, &b.query) {
+	if len(a.walks) != len(b.walks) || !search_walk_inputs_same(a, b) {
 		return false
 	}
 	for &walk, i in a.walks {
 		if walk.optional != b.walks[i].optional || !search_walk_same(&walk, &b.walks[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+search_walk_same_parsed :: proc(a, b: ^fq.Parsed) -> bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.query.root != b.query.root || a.query.dialect != b.query.dialect || len(a.query.nodes) != len(b.query.nodes) {
+		return false
+	}
+	for &node, i in a.query.nodes {
+		if !search_walk_same_node(&node, &b.query.nodes[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+search_walk_same_node :: proc(a, b: ^fq.Node) -> bool {
+	if a.kind != b.kind || a.mask != b.mask || a.text != b.text || a.expanded != b.expanded || a.verbatim != b.verbatim || a.distance != b.distance {
+		return false
+	}
+	if a.predicate != b.predicate || a.field != b.field || a.min_open != b.min_open || a.max_open != b.max_open || a.unit != b.unit || a.slop != b.slop {
+		return false
+	}
+	if a.in_order != b.in_order || a.phonetic != b.phonetic || a.has_attrs != b.has_attrs || a.pos != b.pos || a.param != b.param || a.param_pos != b.param_pos {
+		return false
+	}
+	if a.checked != b.checked || a.number != b.number || len(a.children) != len(b.children) {
+		return false
+	}
+	if !search_walk_same_number(a.min, b.min) || !search_walk_same_number(a.max, b.max) || !search_walk_same_number(a.weight, b.weight) {
+		return false
+	}
+	if !search_walk_same_number(a.lon, b.lon) || !search_walk_same_number(a.lat, b.lat) || !search_walk_same_number(a.radius, b.radius) {
+		return false
+	}
+	for param, i in a.params {
+		if param != b.params[i] {
+			return false
+		}
+	}
+	for child, i in a.children {
+		if child != b.children[i] {
+			return false
+		}
+	}
+	return search_walk_same_nearest(a.vector, b.vector)
+}
+
+@(private = "file")
+search_walk_same_nearest :: proc(a, b: ^fq.Vector_Query) -> bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.kind != b.kind || a.field != b.field || a.k != b.k || !search_walk_same_number(a.radius, b.radius) || a.blob_param != b.blob_param || a.blob != b.blob || a.score_alias != b.score_alias {
+		return false
+	}
+	if len(a.attributes) != len(b.attributes) {
+		return false
+	}
+	for attribute, i in a.attributes {
+		if attribute != b.attributes[i] {
 			return false
 		}
 	}

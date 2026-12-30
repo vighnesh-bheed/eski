@@ -15,8 +15,14 @@ from support import ROOT
 BINARY = ROOT / 'bin/eski'
 THREADS = 2
 SEED = 0
-UNMOVED = ('compute_jobs_submitted', 'compute_jobs_completed', 'compute_jobs_cancelled', 'compute_sync_fallbacks',
-           'compute_jobs_pending', 'compute_memory_reserved')
+COUNTED = ('compute_jobs_submitted', 'compute_jobs_completed', 'compute_jobs_cancelled', 'compute_jobs_redone',
+           'compute_sync_fallbacks', 'compute_jobs_pending', 'compute_memory_reserved')
+NO_JOB = ('timeout-bad', 'hidden-index', 'missing-index')
+RESP3_ONLY = ('json-expand',)
+
+
+def refused(name, resp):
+    return name in NO_JOB or resp == 2 and name in RESP3_ONLY
 
 
 class Base(unittest.TestCase):
@@ -39,8 +45,8 @@ class Base(unittest.TestCase):
         return outcome
 
 
-class Inline(Base):
-    def check(self, mode):
+class Placement(Base):
+    def check(self, mode, jobs=0):
         s, c, readers = self.loaded(mode)
         before = vs.compute(c, mode)
         found = {}
@@ -48,20 +54,43 @@ class Inline(Base):
             for reader, commands in ss.answered(ss.battery_replies(s, readers, resp)).items():
                 found.setdefault(reader, set()).update(commands)
         after = vs.compute(c, mode)
-        for name in UNMOVED:
-            self.assertEqual(after[name], before[name], '%s mode: a search request moved %s' % (mode, name))
+        moved = {'compute_jobs_submitted': jobs, 'compute_jobs_completed': jobs}
+        for name in COUNTED:
+            self.assertEqual(after[name] - before[name], moved.get(name, 0), '%s mode: the search requests moved %s' % (mode, name))
         self.assertEqual(after['compute_threads_configured'], THREADS)
         for reader, unused in readers:
             self.assertEqual(found.get(reader, set()), set(ss.COMMANDS), '%s mode: reader %s got no successful reply to one of the search commands' % (mode, reader))
 
-    def test_every_search_form_runs_inline_today_with_labels_off(self):
-        self.check('plain')
+    def test_searches_run_on_workers_and_other_forms_inline_with_labels_off(self):
+        searches = sum(args[0] == 'FT.SEARCH' and not refused(name, resp) for resp in ss.RESPS for name, unused, args in ss.battery())
+        self.check('plain', searches if THREADS else 0)
 
-    def test_every_search_form_runs_inline_today_with_a_label_scheme(self):
+    def test_every_search_form_runs_inline_with_a_label_scheme(self):
         self.check('labels')
 
-    def test_every_search_form_runs_inline_today_in_owner_mode(self):
+    def test_every_search_form_runs_inline_in_owner_mode(self):
         self.check('owners')
+
+
+class Order(Base):
+    def test_commands_behind_a_search_wait_for_it_and_monitor_shows_each_once(self):
+        s, c, unused = self.loaded('plain')
+        query = ('FT.SEARCH', 'cap', '@title:memory', 'LIMIT', 0, 0)
+        total = c.call(*query)[0]
+        before = vs.compute(c)
+        monitor = s.client()
+        self.assertEqual(monitor.call('MONITOR'), 'OK')
+        commands = [query]
+        for n in range(8):
+            commands += [('HSET', 'cap:new%d' % n, 'title', 'memory'), query]
+        replies = c.pipeline(commands)
+        self.assertEqual(replies[1::2], [1] * 8)
+        self.assertEqual(replies[::2], [[total + n] for n in range(9)])
+        shown = [argv for unused_peer, argv in vs.monitor_collect(monitor, c)]
+        self.assertEqual(shown, [[str(value).encode() for value in command] for command in commands])
+        after = vs.compute(c)
+        jobs = 9 if THREADS else 0
+        self.assertEqual([after[name] - before[name] for name in COUNTED], [jobs, jobs, 0, 0, 0, 0, 0])
 
 
 class Twins(Base):
@@ -107,7 +136,7 @@ def main(argv=None):
     vs.use_ports(args.ports)
     loader = unittest.defaultTestLoader
     suite = unittest.TestSuite()
-    for case in (Inline, Twins, Pairs):
+    for case in (Placement, Order, Twins, Pairs):
         for name in loader.getTestCaseNames(case):
             if fnmatch.fnmatchcase(name, args.case):
                 suite.addTest(case(name))

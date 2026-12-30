@@ -1,7 +1,9 @@
 package main
 
+import "base:runtime"
 import "core:fmt"
 import "core:strings"
+import cp "compute"
 import dt "doctable"
 import fi "ftindex"
 import fq "ftquery"
@@ -89,23 +91,56 @@ Search_Sort_Value :: struct {
 }
 
 FT_Search_Prepared :: struct {
-	view:     Search_Query_View,
-	index:    ^Search_Index,
-	request:  Search_Request,
-	parsed:   ^fq.Parsed,
-	knn:      ^fq.Vector_Query,
-	sort:     Search_Sort,
-	pick:     Search_Pick,
-	options:  fi.Execute_Options,
-	scored:   fi.Execute_Options,
-	window:   int,
-	capped:   bool,
-	unsorted: bool,
-	picking:  bool,
+	allocator: runtime.Allocator,
+	view:      Search_Query_View,
+	index:     ^Search_Index,
+	request:   Search_Request,
+	parsed:    ^fq.Parsed,
+	knn:       ^fq.Vector_Query,
+	sort:      Search_Sort,
+	pick:      Search_Pick,
+	options:   fi.Execute_Options,
+	scored:    fi.Execute_Options,
+	window:    int,
+	capped:    bool,
+	unsorted:  bool,
+	picking:   bool,
 }
 
 cmd_ft_search :: proc(c: ^Conn, argv: [][]u8) {
-	ft_search_command(c, argv, nil)
+	if compute_threads == 0 || !ft_search_threaded(c, argv) {
+		ft_search_command(c, argv, nil)
+	}
+}
+
+ft_search_threaded :: proc(c: ^Conn, argv: [][]u8) -> bool {
+	if published := search_commit_take(c); published != nil {
+		plan: Search_Walk_Plan
+		walker := Search_Walker{task = published, plan = &plan}
+		ft_search_command(c, argv, &walker, &plan)
+		return true
+	}
+	task := search_job_open(c, argv)
+	if task == nil {
+		return false
+	}
+	p: FT_Search_Prepared
+	ready := false
+	{
+		context.temp_allocator = cp.arena_allocator(&task.arena)
+		p.allocator = context.temp_allocator
+		ready = ft_search_prepare(c, task.argv, &p, &task.plan)
+	}
+	if ready {
+		route := search_route_of(c, &p.view, p.options.scorer_kind, search_route_graph(p.view.view.indexes[0], p.parsed))
+		if search_job_admit(c, task, &p.view, p.request.timeout_ms, route) {
+			return true
+		}
+		ft_search_finish(c, &p, nil)
+	}
+	ft_search_close(&p)
+	search_job_abandon(task)
+	return true
 }
 
 ft_search_command :: proc(c: ^Conn, argv: [][]u8, walker: ^Search_Walker, plan: ^Search_Walk_Plan = nil) {
@@ -234,7 +269,7 @@ ft_search_prepare :: proc(c: ^Conn, argv: [][]u8, p: ^FT_Search_Prepared, plan: 
 	}
 	indexes := view.view.indexes
 	parse_error: fq.Error
-	p.parsed, parse_error = fi.parse(indexes[0], string(argv[2]), request.query_options)
+	p.parsed, parse_error = fi.parse(indexes[0], string(argv[2]), request.query_options, p.allocator if p.allocator.procedure != nil else context.allocator)
 	if parse_error.code != .None {
 		reply_error(c, fq.error_reply(parse_error, a))
 		return false

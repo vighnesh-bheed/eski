@@ -689,17 +689,17 @@ a_completed_cas_waits_for_the_pause_in_the_connection_table :: proc(t: ^testing.
 @(test)
 the_compute_counters_read_zero_below_the_top_and_show_to_the_top :: proc(t: ^testing.T) {
 	kept := rules_keep()
-	kept_submitted, kept_completed, kept_cancelled, kept_ns := compute_submitted, compute_completed, compute_cancelled, compute_worker_ns
+	kept_submitted, kept_completed, kept_cancelled, kept_redone, kept_ns := compute_submitted, compute_completed, compute_cancelled, compute_redone, compute_worker_ns
 	kept_labels, kept_top := labels_on, access.top
 	defer {
 		rules_restore(kept)
-		compute_submitted, compute_completed, compute_cancelled, compute_worker_ns = kept_submitted, kept_completed, kept_cancelled, kept_ns
+		compute_submitted, compute_completed, compute_cancelled, compute_redone, compute_worker_ns = kept_submitted, kept_completed, kept_cancelled, kept_redone, kept_ns
 		labels_on, access.top = kept_labels, kept_top
 	}
-	compute_submitted, compute_completed, compute_cancelled, compute_worker_ns = 41, 40, 1, 99
+	compute_submitted, compute_completed, compute_cancelled, compute_redone, compute_worker_ns = 41, 40, 1, 5, 99
 	compute_fallbacks, compute_pending, compute_reserved = 7, 2, 8192
-	shown := [?]string{"compute_jobs_pending:2\r\n", "compute_memory_reserved:8192\r\n", "compute_jobs_submitted:41\r\n", "compute_jobs_completed:40\r\n", "compute_jobs_cancelled:1\r\n", "compute_sync_fallbacks:7\r\n", "compute_worker_nanoseconds:99\r\n"}
-	hidden := [?]string{"compute_jobs_pending:0\r\n", "compute_memory_reserved:0\r\n", "compute_jobs_submitted:0\r\n", "compute_jobs_completed:0\r\n", "compute_jobs_cancelled:0\r\n", "compute_sync_fallbacks:0\r\n", "compute_worker_nanoseconds:0\r\n"}
+	shown := [?]string{"compute_jobs_pending:2\r\n", "compute_memory_reserved:8192\r\n", "compute_jobs_submitted:41\r\n", "compute_jobs_completed:40\r\n", "compute_jobs_cancelled:1\r\n", "compute_jobs_redone:5\r\n", "compute_sync_fallbacks:7\r\n", "compute_worker_nanoseconds:99\r\n"}
+	hidden := [?]string{"compute_jobs_pending:0\r\n", "compute_memory_reserved:0\r\n", "compute_jobs_submitted:0\r\n", "compute_jobs_completed:0\r\n", "compute_jobs_cancelled:0\r\n", "compute_jobs_redone:0\r\n", "compute_sync_fallbacks:0\r\n", "compute_worker_nanoseconds:0\r\n"}
 	b := make([dynamic]u8, context.temp_allocator)
 	kept_threads := compute_threads
 	defer compute_threads = kept_threads

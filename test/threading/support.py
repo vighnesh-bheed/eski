@@ -12,7 +12,7 @@ os.environ.pop('DEBUGINFOD_URLS', None)
 ROOT = Path(__file__).resolve().parents[2]
 FIELDS = ('compute_threads_configured', 'compute_threads_active', 'compute_jobs_pending',
           'compute_memory_reserved', 'compute_jobs_submitted', 'compute_jobs_completed',
-          'compute_jobs_cancelled', 'compute_sync_fallbacks', 'compute_worker_nanoseconds')
+          'compute_jobs_cancelled', 'compute_jobs_redone', 'compute_sync_fallbacks', 'compute_worker_nanoseconds')
 
 
 WORKER_LONE = frozenset(name.encode() for name in (

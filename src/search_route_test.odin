@@ -25,7 +25,11 @@ route_run :: proc(c: ^Conn, args: []string) -> string {
 		return "-no such command\r\n"
 	}
 	db_cur = c.db
-	return strings.clone(set_test_call(c, cmd.handler, args), context.temp_allocator)
+	reply := strings.clone(set_test_call(c, cmd.handler, args), context.temp_allocator)
+	if c.compute == nil {
+		return reply
+	}
+	return search_test_publish(c) if len(reply) == 0 else "-a job was answered at admission\r\n"
 }
 
 @(private = "file")
@@ -82,11 +86,11 @@ route_close :: proc(r: ^Route_Test) {
 	srv.now_ms = r.now
 	compute_threads = r.threads
 	search_route_work = {}
-	search_route_last = .Unthreaded
+	search_route_last = .Eligible
 }
 
 @(test)
-search_route_names_every_form_inline_today :: proc(t: ^testing.T) {
+search_route_sends_searches_to_a_job_and_keeps_aggregates_and_hybrids_inline :: proc(t: ^testing.T) {
 	context.allocator = runtime.heap_allocator()
 	defer free_all(context.temp_allocator)
 	r: Route_Test
@@ -111,12 +115,13 @@ search_route_names_every_form_inline_today :: proc(t: ^testing.T) {
 		{"FT.HYBRID", "rt", "SEARCH", "alpha", "VSIM", "@flat", "$q", "WITHCURSOR", "COUNT", "2", "PARAMS", "2", "q", blob},
 	}
 	for form in forms {
-		noted, inline := route_notes(), search_route_work[.Unthreaded]
+		noted, eligible := route_notes(), search_route_work[.Eligible]
 		submitted := compute_submitted
+		jobs := 1 if form[0] == "FT.SEARCH" else 0
 		reply := route_run(&r.c, form)
 		testing.expectf(t, len(reply) > 0 && reply[0] != '-', "%v answered %q", form[:3], reply)
-		testing.expectf(t, route_notes() == noted + 1 && search_route_work[.Unthreaded] == inline + 1, "%v was noted as %v", form[:3], search_route_last)
-		testing.expectf(t, r.c.compute == nil && compute_submitted == submitted, "%v left the coordinator", form[:3])
+		testing.expectf(t, route_notes() == noted + 1 + jobs && search_route_work[.Eligible] == eligible + 1 + jobs, "%v was noted as %v", form[:3], search_route_last)
+		testing.expectf(t, r.c.compute == nil && compute_submitted == submitted + i64(jobs), "%v became %d jobs", form[:3], compute_submitted - submitted)
 	}
 	compute_threads = 0
 	route_run(&r.c, forms[0])
@@ -140,9 +145,9 @@ search_route_counts_a_small_view_as_small :: proc(t: ^testing.T) {
 	testing.expect_value(t, search_route_last, Search_Route.Small)
 	route_add(&r.c, SEARCH_THREAD_MIN_DOCUMENTS - 1)
 	route_run(&r.c, query)
-	testing.expect_value(t, search_route_last, Search_Route.Unthreaded)
+	testing.expect_value(t, search_route_last, Search_Route.Eligible)
 	route_run(&r.c, []string{"FT.AGGREGATE", "rt", "*", "LIMIT", "0", "3"})
-	testing.expect_value(t, search_route_last, Search_Route.Unthreaded)
+	testing.expect_value(t, search_route_last, Search_Route.Eligible)
 	route_run(&r.c, []string{"DEL", "rt:0"})
 	route_run(&r.c, query)
 	testing.expect_value(t, search_route_last, Search_Route.Small)
@@ -189,7 +194,7 @@ search_route_keeps_transactions_scripts_tracking_and_socketless_requests_inline 
 	testing.expectf(t, len(profile) > 0 && profile[0] != '-', "FT.PROFILE answered %q", profile)
 	testing.expect_value(t, search_route_last, Search_Route.Socketless)
 	route_run(&r.c, query)
-	testing.expect_value(t, search_route_last, Search_Route.Unthreaded)
+	testing.expect_value(t, search_route_last, Search_Route.Eligible)
 }
 
 @(test)
@@ -232,6 +237,7 @@ search_route_keeps_hamming_labelled_graphs_and_lapsed_views_inline :: proc(t: ^t
 	flat_field, _ := fi.field_index(data, "flat")
 	kept_labels := labels_on
 	defer labels_on = kept_labels
+	argv := [][]u8{transmute([]u8)string("FT.SEARCH"), transmute([]u8)string("rt"), transmute([]u8)string("alpha")}
 	labels_on = false
 	testing.expect(t, !search_route_graph(data, graph))
 	testing.expect(t, !search_route_graph(data, ranged))
@@ -243,19 +249,23 @@ search_route_keeps_hamming_labelled_graphs_and_lapsed_views_inline :: proc(t: ^t
 	testing.expect(t, search_route_graph(data, nil, nil, graph_field))
 	testing.expect(t, !search_route_graph(data, flat))
 	testing.expect(t, !search_route_graph(data, flat, nil, flat_field))
+	testing.expect(t, search_job_open(&r.c, argv) == nil)
 	labels_on = kept_labels
 	view: Search_Query_View
 	testing.expect(t, search_query_view_open(&view, index, ow.SHARED_BOTTOM, nil))
 	testing.expect_value(t, search_route_of(&r.c, &view, .Bm25std, true), Search_Route.Labelled_Graph)
-	testing.expect_value(t, search_route_of(&r.c, &view, .Bm25std, false), Search_Route.Unthreaded)
+	testing.expect_value(t, search_route_of(&r.c, &view, .Bm25std, false), Search_Route.Eligible)
 	labels_on = true
+	testing.expect_value(t, search_route_of(&r.c, &view, .Bm25std, false), Search_Route.Labelled)
 	search_route_note(&r.c, &view, .Bm25std, graph)
 	labels_on = kept_labels
 	testing.expect_value(t, search_route_last, Search_Route.Labelled_Graph)
+	view.state.judged = false
+	testing.expect_value(t, search_route_of(&r.c, &view, .Bm25std, false), Search_Route.Unjudged)
 	search_query_view_close(&view)
 	route_run(&r.c, []string{"PEXPIRE", "rt:3", "5000"})
 	route_run(&r.c, []string{"FT.SEARCH", "rt", "alpha", "LIMIT", "0", "3"})
-	testing.expect_value(t, search_route_last, Search_Route.Unthreaded)
+	testing.expect_value(t, search_route_last, Search_Route.Eligible)
 	srv.now_ms += 6000
 	route_run(&r.c, []string{"FT.SEARCH", "rt", "alpha", "LIMIT", "0", "3"})
 	testing.expect_value(t, search_route_last, Search_Route.Lapsed)

@@ -193,7 +193,7 @@ mem_used_current :: #force_inline proc "contextless" () -> int {
 }
 
 mem_not_counted :: #force_inline proc "contextless" () -> int {
-	return mem_aof_buffer()
+	return mem_aof_buffer() + compute_estimated
 }
 
 mem_note_peak :: #force_inline proc "contextless" () {

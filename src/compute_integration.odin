@@ -13,6 +13,7 @@ Compute_Kind :: enum u8 {
 	Lcs,
 	Vsim,
 	Vadd_Cas,
+	Search,
 }
 
 Compute_Task :: struct {
@@ -53,11 +54,13 @@ compute_threads: i64
 compute_max_memory: i64 = 128 * 1024 * 1024
 compute_tasks: [cp.CAPACITY]^Compute_Task
 compute_reserved: int
+compute_estimated: int
 compute_pending: int
 compute_next_token: u64
 compute_submitted: i64
 compute_completed: i64
 compute_cancelled: i64
+compute_redone: i64
 compute_fallbacks: i64
 compute_worker_ns: i64
 compute_restart: bool
@@ -82,9 +85,8 @@ compute_note_deferred :: proc(c: ^Conn, cmd: ^Command, stats: ^Cmd_Hot, ticks: u
 }
 
 compute_own_ticks :: #force_inline proc "contextless" (t0: u64, settled: u64) -> u64 {
-	total := mono_now() - t0
-	spent := compute_settle_ticks - settled
-	return total - spent if spent < total else 0
+	own := i64(mono_now() - t0) - i64(compute_settle_ticks - settled)
+	return u64(max(own, 0))
 }
 
 compute_worker_ticks :: proc "contextless" (task: ^Compute_Task) -> u64 {
@@ -93,7 +95,7 @@ compute_worker_ticks :: proc "contextless" (task: ^Compute_Task) -> u64 {
 }
 
 compute_feed_deferred :: proc "contextless" (c: ^Conn) -> bool {
-	return c.compute != nil && c.compute.kind == .Vadd_Cas
+	return c.compute != nil && (c.compute.kind == .Vadd_Cas || c.compute.kind == .Search)
 }
 
 compute_worker_enter :: proc() {
@@ -112,6 +114,7 @@ compute_start :: proc() {
 		return
 	}
 	vset_threads_install()
+	search_threads_install()
 	if compute_threads == 0 {
 		return
 	}
@@ -215,6 +218,9 @@ compute_admitted :: proc(c: ^Conn, task: ^Compute_Task) {
 		task.reserved = len(task.region) + task.extra
 	}
 	compute_reserved += task.reserved
+	if task.kind == .Search {
+		compute_estimated += task.reserved
+	}
 	mem_note_peak()
 	compute_submitted += 1
 	c.compute = task
@@ -247,9 +253,16 @@ compute_release :: proc(task: ^Compute_Task) {
 	} else {
 		compute_pending -= 1
 		compute_reserved -= task.reserved
+		if task.kind == .Search {
+			compute_estimated -= task.reserved
+		}
 	}
-	if task.kind != .Lcs {
+	switch task.kind {
+	case .Lcs:
+	case .Vsim, .Vadd_Cas:
 		vset_task_release(task)
+	case .Search:
+		search_task_release(task)
 	}
 	region := task.region
 	mem_free(raw_data(region))
@@ -310,7 +323,7 @@ compute_scoped_stats :: proc(c: ^Conn, task: ^Compute_Task) {
 		}
 	case .Vsim:
 		vset_vsim_publish(c, task)
-	case .Vadd_Cas:
+	case .Vadd_Cas, .Search:
 	}
 	if entered {
 		stat_call_slow(c, task.cmd, task.stats, task.argv, task.own + compute_worker_ticks(task) + (mono_now() - published))
@@ -325,6 +338,22 @@ compute_scoped_stats :: proc(c: ^Conn, task: ^Compute_Task) {
 	stat_cur = saved_stat
 }
 
+compute_rerun :: proc(c: ^Conn, task: ^Compute_Task) {
+	if task.suppressed && c.reply == {} {
+		c.reply += {.Skip}
+	}
+	pending := c.wlen - c.wpos
+	tx_reply_managed = false
+	execute_slot(c, task.argv, lookup_entry(task.argv[0]))
+	if !tx_reply_managed && c.reply & {.Off, .Skip} != {} {
+		c.wlen = c.wpos + pending
+	}
+	c.reply -= {.Skip}
+	if labels_on {
+		access_reset_to_bottom()
+	}
+}
+
 compute_task_conn :: proc(task: ^Compute_Task) -> ^Conn {
 	if int(task.fd) >= 0 && int(task.fd) < len(srv.conns) {
 		return srv.conns[task.fd]
@@ -335,7 +364,7 @@ compute_task_conn :: proc(task: ^Compute_Task) -> ^Conn {
 compute_handle :: proc(task: ^Compute_Task) {
 	c := compute_task_conn(task)
 	valid := c != nil && c.id == task.client_id && c.compute == task && c.compute_token == task.token
-	if !valid || (cp.cancelled(&task.job) && !vset_task_answered(task)) {
+	if !valid || (task.kind != .Search && cp.cancelled(&task.job) && !vset_task_answered(task)) {
 		compute_cancelled += 1
 		if valid {
 			c.compute = nil
@@ -349,10 +378,13 @@ compute_handle :: proc(task: ^Compute_Task) {
 	}
 	c.compute = nil
 	c.atime_ms = max(c.atime_ms, lua_connection_clock())
-	if task.kind == .Vadd_Cas {
-		vset_cas_commit(c, task)
-	} else {
+	switch task.kind {
+	case .Lcs, .Vsim:
 		compute_scoped_stats(c, task)
+	case .Vadd_Cas:
+		vset_cas_commit(c, task)
+	case .Search:
+		search_commit(c, task)
 	}
 	compute_completed += 1
 	compute_release(task)
@@ -412,6 +444,7 @@ compute_info :: proc(b: ^[dynamic]u8) {
 	info_line_int(b, "compute_jobs_submitted", compute_submitted if show else 0)
 	info_line_int(b, "compute_jobs_completed", compute_completed if show else 0)
 	info_line_int(b, "compute_jobs_cancelled", compute_cancelled if show else 0)
+	info_line_int(b, "compute_jobs_redone", compute_redone if show else 0)
 	info_line_int(b, "compute_sync_fallbacks", compute_fallbacks if show else 0)
 	info_line_int(b, "compute_worker_nanoseconds", compute_worker_ns if show else 0)
 }
