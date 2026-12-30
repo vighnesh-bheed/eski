@@ -85,11 +85,12 @@ package_dirs() {
 check_package() {
 	local dir="$1"
 	local entry="-no-entry-point"
+	shift
 	if grep -qsE '^main[[:space:]]*::[[:space:]]*proc' "$dir"/*.odin; then
 		entry=""
 	fi
-	echo "check $dir"
-	"$ODIN" check "$dir" -vet -strict-style -thread-count:2 $entry
+	echo "check $dir${*:+ $*}"
+	"$ODIN" check "$dir" -vet -strict-style -thread-count:2 $entry "$@"
 }
 
 scan_comments() {
@@ -182,6 +183,10 @@ run_check() {
 			failed=1
 		fi
 	done < <(package_dirs)
+	if has_sources src && ! check_package src -define:ESKI_SEARCH_GATE=true -define:SEARCH_JOB_AUDIT=true -define:SEARCH_LIVENESS_AUDIT=true; then
+		echo "check failed: src with its debugging code" >&2
+		failed=1
+	fi
 	if [ "$count" -eq 0 ]; then
 		echo "no packages to check yet"
 	fi

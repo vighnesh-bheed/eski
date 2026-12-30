@@ -19,7 +19,8 @@ OUTSIDE = 10
 VSETS = 4
 ELEMENTS = 24
 VDIM = 8
-BATTERY = {"filter": 30, "scored": 15, "knn": 6, "range": 3}
+BATTERY = {"filter": 30, "scored": 15, "knn": 6, "range": 3, "hybrid": 6}
+PADDING = "7777"
 ALLOWED_ERRORS = ("ERR no such key", "ERR source and destination objects are the same", "ERR new objects must be created at the root", "ERR Path", "ERR path",
                   "WRONGTYPE", "ERR could not perform this operation on a key that doesn't exist")
 WAIT = 30
@@ -81,6 +82,7 @@ class Run:
         if args.threads:
             base += ["--keyspace-threads", str(args.threads), "--compute-threads", str(args.threads)]
         self.server = c.Server(args.server, args.port, folder, base)
+        self.limit = 1000 + args.padding
         self.appendonly = False
         self.users = []
         self.keeper = None
@@ -124,6 +126,8 @@ class Run:
 
     def stop(self):
         try:
+            if self.args.threads and self.mode == "off":
+                self.counts["compute jobs"] += c.compute_jobs(self.keeper)
             self.keeper.send([("SHUTDOWN", "NOSAVE")])
             self.keeper.read()
         except (OSError, ConnectionError):
@@ -147,6 +151,13 @@ class Run:
     def create_live(self, user):
         for storage, name in (("hash", "lh"), ("json", "lj")):
             self.create(user, name, storage)
+
+    def pad(self, user):
+        commands = [argv for i in range(self.args.padding) for argv in (
+            ["HSET", "doc:pad%d" % i, "title", PADDING], ["JSON.SET", "jdoc:pad%d" % i, "$", json.dumps({"title": PADDING})])]
+        for reply in user.client.pipeline(commands):
+            if isinstance(reply, c.Error):
+                raise reply
 
     def call(self, user, argv, may_fail=True):
         reply = user.client.call(*argv)
@@ -308,12 +319,21 @@ class Run:
             text = c.guard_query(c.range_text(field))
             queries.append(("range", [text, "PARAMS", 4, "r", radius, "v", c.vector_blob(self.vectors[i]),
                                        "SORTBY", "dist", "RETURN", 1, "dist"]))
+        for i in range(BATTERY["hybrid"] if self.args.threads or self.args.padding else 0):
+            linear = i % 2 == 0
+            fusion = ["LINEAR", 6, "ALPHA", 0.6, "BETA", 0.4] if linear else ["RRF", 2]
+            queries.append(("hybrid" if linear else "hybrid-keys", [
+                "SEARCH", c.guard_query(c.render(grammar.query(True))), "VSIM", "@vf_%s" % c.METRICS[i % 3].lower(), "$v",
+                "KNN", 2, "K", self.limit, "COMBINE", *fusion, "WINDOW", self.limit, "LIMIT", 0, self.limit,
+                "PARAMS", 2, "v", c.vector_blob(self.vectors[i % 4])]))
         return queries
 
     def answers(self, user, name, battery):
         out = []
         for kind, tail in battery:
-            argv = ["FT.SEARCH", name, tail[0], *tail[1:], "LIMIT", 0, 1000, "DIALECT", 2]
+            argv = ["FT.SEARCH", name, tail[0], *tail[1:], "LIMIT", 0, self.limit, "DIALECT", 2]
+            if kind.startswith("hybrid"):
+                argv = ["FT.HYBRID", name, *tail]
             reply = user.client.call(*argv)
             if isinstance(reply, c.Error):
                 out.append((kind, argv, ("error", str(reply))))
@@ -324,6 +344,10 @@ class Run:
             elif kind == "scored":
                 total, keys, scores = c.search_pairs(reply, True)
                 out.append((kind, argv, (total, dict(zip(keys, scores)))))
+            elif kind.startswith("hybrid"):
+                values = info_map(reply)
+                rows = {row[b"__key"].decode(): float(row[b"__score"]) for row in map(info_map, values[b"results"])}
+                out.append((kind, argv, (values[b"total_results"], rows if kind == "hybrid" else dict.fromkeys(rows))))
             else:
                 total, rows = c.field_rows(reply)
                 out.append((kind, argv, (total, {key: float(fields["dist"]) for key, fields in rows})))
@@ -358,7 +382,7 @@ class Run:
                     not c.close(rows_b[key], cut_b, c.DISTANCE_TOLERANCE) for key in rows_b.keys() - rows_a.keys())
                 if not bad:
                     self.counts["knn ties cut differently"] += 1
-            if not bad and kind != "filter":
+            if not bad and kind not in ("filter", "hybrid-keys"):
                 tolerance = c.SCORE_TOLERANCE if kind == "scored" else c.DISTANCE_TOLERANCE
                 common = rows_a.keys() & rows_b.keys()
                 bad = any(not c.close(rows_a[key], rows_b[key], tolerance) for key in common)
@@ -450,6 +474,7 @@ class Run:
             self.phase = "writes"
             for user in self.users:
                 self.create_live(user)
+                self.pad(user)
             for user in self.users:
                 self.batch(user, steps)
                 self.expire_burst(user, seconds=True)
@@ -503,6 +528,7 @@ class Run:
                 if "lh" not in [n.decode() for n in user.client.ok("FT._LIST")]:
                     self.create_live(user)
                     self.counts["live index recreated after a flush"] += 1
+                self.pad(user)
                 for other in self.users:
                     if other is not user:
                         problems = self.differ(others[other.name], self.answers(other, "lh", self.battery(other)))
@@ -518,6 +544,9 @@ class Run:
         finally:
             if self.server.alive():
                 self.stop()
+        if self.args.threads and self.mode == "off" and not self.counts["compute jobs"]:
+            self.failures.add(mode=self.mode, seed=self.seed, phase=self.phase, kind="jobs",
+                              problems=["no search ran on a compute worker; --padding makes the indexes large enough for them"])
         return self.counts
 
 
@@ -530,17 +559,21 @@ def main():
     parser.add_argument("--large", action="store_true", help="use seeds 1-12 and 800 operations per phase")
     parser.add_argument("--modes", default="off,owners", help="comma-separated modes: off, owners")
     parser.add_argument("--threads", type=int, default=0, help="keyspace and compute threads of the server, 0 through 64")
+    parser.add_argument("--padding", type=int, default=0, help="further documents in every index that no write touches")
     parser.add_argument("--out", type=Path, help="empty output directory")
     args = parser.parse_args()
     if not 0 <= args.threads <= 64:
         parser.error("--threads takes 0 through 64")
+    if args.padding < 0:
+        parser.error("--padding takes 0 or more")
     if args.large:
         args.seeds, args.steps = parse_seeds("1-12"), 800
     modes = [m for m in args.modes.split(",") if m]
     if not modes or set(modes) - {"off", "owners"}:
         parser.error("modes are off and owners")
-    if not 1024 <= args.port <= 65535:
-        parser.error("choose a non-privileged loopback port")
+    if args.port and not 1024 <= args.port <= 65535:
+        parser.error("choose a non-privileged loopback port, or 0 for any free one")
+    args.port = args.port or c.free_port(0)
     out = Path(tempfile.mkdtemp(prefix="eski-consistency-")) if args.out is None else args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     print("index consistency seeds %d-%d modes %s output %s" % (args.seeds[0], args.seeds[-1], ",".join(modes), out),
@@ -560,6 +593,8 @@ def main():
     rc = int(bool(failures.rows))
     summary = {"seeds": [args.seeds[0], args.seeds[-1]], "modes": modes, "steps": args.steps, "threads": args.threads, "counts": dict(totals),
                "failures": failures.rows, "exit_code": rc}
+    if args.padding:
+        summary["padding"] = args.padding
     (out / "consistency.json").write_text(json.dumps(summary, indent=1) + "\n")
     for name in sorted(totals):
         print("%-40s %d" % (name, totals[name]))
@@ -567,7 +602,8 @@ def main():
         print("FAIL %s seed %s %s %s %s: %s" % (row.get("mode"), row.get("seed"), row.get("phase"), row.get("user", ""),
                                                row["kind"], json.dumps(row["problems"])[:1500]))
     if failures.rows:
-        print("replay with: python3 -I test/search/consistency.py --seeds <seed> --modes <mode> --steps %d" % args.steps)
+        print("replay with: python3 -I test/search/consistency.py --seeds <seed> --modes <mode> --steps %d%s" % (
+            args.steps, " --threads %d --padding %d" % (args.threads, args.padding) if args.threads or args.padding else ""))
     print("index consistency %s, %d failures, %.1f s" % ("passed" if rc == 0 else "failed", len(failures.rows),
                                                         time.monotonic() - start))
     return rc

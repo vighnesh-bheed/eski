@@ -369,8 +369,12 @@ driver_items() {
 	script_item "keyspace" "test/threading/keyspace.py" --server "$driver_binary"
 	script_item "datatype-workers" "test/threading/full_keyspace.py" --server "$driver_binary"
 	script_item "worker-features" "test/threading/features.py" --server "$driver_binary"
+	script_item "vector-workers" "test/threading/vsim.py" --server "$driver_binary" --timeout 3600
 	script_item "search-workers" "test/threading/search.py" --server "$driver_binary"
 	script_item "search-scoped-replies" "test/search/scoped_capture.py" --server "$driver_binary"
+	script_item "search-gate" "test/threading/search_gate.py" --odin "$ODIN"
+	script_item "search-oracle-workers" "test/search/oracle.py" --server "$driver_binary" --port 0 --compute-threads 2 --seeds 1 --out "$work/search-oracle$driver_suffix"
+	script_item "search-consistency-workers" "test/search/consistency.py" --server "$driver_binary" --port 0 --threads 2 --padding 80 --seeds 1 --modes off --steps 100 --out "$work/search-consistency$driver_suffix"
 	script_item "memory-frontend" "test/compatibility/memory_threading.py" --server "$driver_binary"
 	script_item "transport" "test/compatibility/transport.py" --server "$driver_binary"
 	script_item "aof-manifest" "test/compatibility/aof_manifest.py" --server "$driver_binary"

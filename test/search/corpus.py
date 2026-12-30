@@ -139,6 +139,14 @@ def free_port(port):
     with socket.socket() as probe:
         probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         probe.bind(("127.0.0.1", port))
+        return probe.getsockname()[1]
+
+
+def compute_jobs(client):
+    for line in client.ok("INFO", "server").decode().splitlines():
+        if line.startswith("compute_jobs_submitted:"):
+            return int(line.split(":", 1)[1])
+    raise Error("INFO server has no compute_jobs_submitted")
 
 
 def wait_ping(port, process=None, limit=30):

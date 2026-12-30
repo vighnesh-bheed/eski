@@ -170,7 +170,8 @@ def run(args, out):
     size = args.size or size
     count = args.queries or count
     folder = out / "server"
-    server = c.Server(args.server, args.port, folder, ["--save", "", "--appendonly", "no"])
+    threads = ["--compute-threads", str(args.compute_threads)] if args.compute_threads else []
+    server = c.Server(args.server, args.port, folder, ["--save", "", "--appendonly", "no", *threads])
     counts = Counter()
     failures = []
     recall = Counter()
@@ -202,6 +203,8 @@ def run(args, out):
                 recall.update(oracle.recall)
             if args.progress:
                 print("seed %d done, %d failures so far" % (seed, len(failures)), flush=True)
+        if threads and not c.compute_jobs(client):
+            failures.append({"kind": "server", "problems": ["no search ran on a compute worker"]})
         client.close()
     finally:
         code = server.stop()
@@ -225,11 +228,15 @@ def main():
     parser.add_argument("--large", action="store_true", help="use the large corpus and query count")
     parser.add_argument("--size", type=int, help="documents per corpus")
     parser.add_argument("--queries", type=int, help="generated cases per corpus and storage type")
+    parser.add_argument("--compute-threads", type=int, default=0, help="compute threads of the server, 0 through 64")
     parser.add_argument("--out", type=Path, help="empty output directory")
     parser.add_argument("--progress", action="store_true")
     args = parser.parse_args()
-    if not 1024 <= args.port <= 65535:
-        parser.error("choose a non-privileged loopback port")
+    if not 0 <= args.compute_threads <= 64:
+        parser.error("--compute-threads takes 0 through 64")
+    if args.port and not 1024 <= args.port <= 65535:
+        parser.error("choose a non-privileged loopback port, or 0 for any free one")
+    args.port = args.port or c.free_port(0)
     out = Path(tempfile.mkdtemp(prefix="eski-oracle-")) if args.out is None else args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     print("search oracle seeds %d-%d output %s" % (args.seeds[0], args.seeds[-1], out), flush=True)
@@ -247,6 +254,8 @@ def main():
                "tolerances": {"score": c.SCORE_TOLERANCE, "distance": c.DISTANCE_TOLERANCE, "geo_metres": c.GEO_BAND},
                "counts": {kind: {"passed": counts[kind, True], "failed": counts[kind, False]} for kind in kinds},
                "failures": failures, "exit_code": rc}
+    if args.compute_threads:
+        summary["compute_threads"] = args.compute_threads
     (out / "oracle.json").write_text(json.dumps(summary, indent=1) + "\n")
     for kind in kinds:
         print("%-12s %5d passed %4d failed" % (kind, counts[kind, True], counts[kind, False]))
@@ -258,7 +267,8 @@ def main():
         if "argv" in failure:
             print("  query %s" % json.dumps(failure["argv"]))
     if failures:
-        print("replay a seed with: python3 -I test/search/oracle.py --seeds <seed> --size %s --queries %s" % (size, count))
+        print("replay a seed with: python3 -I test/search/oracle.py --seeds <seed> --size %s --queries %s%s" % (
+            size, count, " --compute-threads %d" % args.compute_threads if args.compute_threads else ""))
     print("search oracle %s, %d failures, %.1f s" % ("passed" if rc == 0 else "failed", len(failures),
                                                      time.monotonic() - start))
     return rc

@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
 import select
+import shutil
 import signal
 import socket
 import subprocess
@@ -308,6 +309,26 @@ class Server:
 
     def __exit__(self, *unused):
         self.close()
+
+
+def planted_race(case, binary):
+    if b'__tsan_init' not in Path(binary).read_bytes():
+        case.skipTest('the server under test is not a thread sanitizer build')
+    odin = os.environ.get('ODIN') or shutil.which('odin')
+    if not odin:
+        case.fail('no odin compiler is available to build the planted race')
+    control = ROOT / 'verification/scheduling/race_control.odin'
+    with tempfile.TemporaryDirectory(prefix='eski-race-control-') as scratch:
+        out = Path(scratch) / 'race-control'
+        built = subprocess.run([odin, 'build', str(control), '-file', '-out:' + str(out), '-thread-count:2', '-vet', '-strict-style', '-sanitize:thread'],
+                               capture_output=True, text=True, cwd=scratch)
+        case.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+        env = dict(os.environ, TSAN_OPTIONS='halt_on_error=1:exitcode=66')
+        ran = subprocess.run([str(out)], capture_output=True, text=True, env=env, timeout=60, cwd=scratch)
+        report = ran.stdout + ran.stderr
+        case.assertEqual(ran.returncode, 66, report)
+        case.assertIn('WARNING: ThreadSanitizer: data race', report)
+        case.assertIn('main::shared', report)
 
 
 def lcs_length(left, right):

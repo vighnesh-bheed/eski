@@ -2,19 +2,16 @@ import argparse
 import fnmatch
 import os
 from pathlib import Path
-import shutil
 import signal
 import socket
-import subprocess
 import sys
-import tempfile
 import time
 import unittest
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import vsim_support as vs
-from support import Client, ROOT, ServerError, wait_for
+from support import Client, ROOT, ServerError, planted_race, wait_for
 
 BINARY = ROOT / 'bin/eski'
 THREADS = 2
@@ -28,11 +25,6 @@ def norm(value):
     if isinstance(value, list):
         return [norm(v) for v in value]
     return value
-
-
-def peer(client):
-    host, port = client.socket.getsockname()
-    return '%s:%d' % (host, port)
 
 
 class Base(unittest.TestCase):
@@ -401,7 +393,7 @@ class SameSet(Base):
         sent = {}
         scope = {}
         for c, prefix, commands in roles:
-            name = peer(c)
+            name = vs.peer(c)
             replies[name] = [norm(c.reply()) for unused in commands]
             sent[name] = commands
             scope[name] = prefix
@@ -1668,24 +1660,7 @@ class Statistics(Base):
 
 class Control(Base):
     def test_the_thread_sanitizer_still_detects_a_planted_race(self):
-        head = BINARY.read_bytes()
-        if b'__tsan_init' not in head:
-            self.skipTest('the server under test is not a thread sanitizer build')
-        odin = os.environ.get('ODIN') or shutil.which('odin')
-        if not odin:
-            self.fail('no odin compiler is available to build the planted race')
-        control = ROOT / 'verification/scheduling/race_control.odin'
-        with tempfile.TemporaryDirectory(prefix='eski-race-control-') as scratch:
-            out = Path(scratch) / 'race-control'
-            built = subprocess.run([odin, 'build', str(control), '-file', '-out:' + str(out), '-thread-count:2', '-vet', '-strict-style', '-sanitize:thread'],
-                                   capture_output=True, text=True, cwd=scratch)
-            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
-            env = dict(os.environ, TSAN_OPTIONS='halt_on_error=1:exitcode=66')
-            ran = subprocess.run([str(out)], capture_output=True, text=True, env=env, timeout=60, cwd=scratch)
-            report = ran.stdout + ran.stderr
-            self.assertEqual(ran.returncode, 66, report)
-            self.assertIn('WARNING: ThreadSanitizer: data race', report)
-            self.assertIn('main::shared', report)
+        planted_race(self, BINARY)
 
 
 def main(argv=None):

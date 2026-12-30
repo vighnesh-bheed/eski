@@ -201,6 +201,7 @@ class Generated:
         self.rows = []
         self.normalizations = Counter()
         self.probes = 0
+        self.jobs = None
 
     def connection(self, proto):
         if proto not in self.conns:
@@ -294,7 +295,7 @@ def run(args, out):
     generated = Generated((args.port, args.reference_port), listed, out)
     with ExitStack() as stack:
         stack.enter_context(compare.reference_server(args.reference_port, out / "redis", name=args.reference_name))
-        stack.enter_context(compare.eski_server(args.port, out / "eski", args.server.resolve()))
+        stack.enter_context(compare.eski_server(args.port, out / "eski", args.server.resolve(), {"compute": args.compute_threads}))
         stack.callback(generated.close)
         for seed in args.seeds:
             docs = c.corpus(seed, size)
@@ -312,6 +313,10 @@ def run(args, out):
                     generated.case("generated/resp%d/%d-%s-%d" % (proto, seed, storage, number), case, proto)
             if args.progress:
                 print("seed %d done" % seed, flush=True)
+        if args.compute_threads:
+            client = c.Client(args.port)
+            generated.jobs = c.compute_jobs(client)
+            client.close()
     return generated
 
 
@@ -325,6 +330,7 @@ def main():
     parser.add_argument("--size", type=int, default=DEFAULT_SIZE, help="documents per corpus, at most 1000")
     parser.add_argument("--queries", type=int, default=DEFAULT_QUERIES, help="generated cases per corpus and storage type")
     parser.add_argument("--large", action="store_true", help="use 1000 documents and 400 cases per corpus")
+    parser.add_argument("--compute-threads", type=int, default=0, help="compute threads of the Eski server, 0 through 64")
     parser.add_argument("--expected", type=Path, default=HERE / "generated-expected.json")
     parser.add_argument("--out", type=Path, help="empty output directory")
     parser.add_argument("--progress", action="store_true")
@@ -333,6 +339,8 @@ def main():
         args.size, args.queries = 1000, 400
     if not 1 <= args.size <= 1000:
         parser.error("the reference comparison keeps every LIMIT at or below 1,000, so --size is at most 1000")
+    if not 0 <= args.compute_threads <= 64:
+        parser.error("--compute-threads takes 0 through 64")
     if args.port == args.reference_port or not all(1024 <= p <= 65535 for p in (args.port, args.reference_port)):
         parser.error("choose two distinct non-privileged loopback ports")
     try:
@@ -348,7 +356,7 @@ def main():
     generated = None
     try:
         generated = run(args, out)
-        rc = int(generated.statuses["unexpected"] > 0 or not sum(generated.statuses.values()))
+        rc = int(generated.statuses["unexpected"] > 0 or not sum(generated.statuses.values()) or generated.jobs == 0)
     except (ValueError, OSError, wire.ServerGone, subprocess.SubprocessError, KeyError, TypeError, IndexError,
             KeyboardInterrupt, RuntimeError) as e:
         report["error"] = str(e) or type(e).__name__
@@ -368,6 +376,9 @@ def main():
             print("UNEXPECTED %s %s" % (row["id"], json.dumps(row["argv"])))
             print("  eski  %s" % row["eski"][:400])
             print("  redis %s" % row["redis"][:400])
+        if generated.jobs is not None:
+            report.update(compute_threads=args.compute_threads, compute_jobs=generated.jobs)
+            print("%d searches ran on compute workers" % generated.jobs)
     report["exit_code"] = rc
     (out / "generated.json").write_text(json.dumps(report, indent=1) + "\n")
     print("generated reference comparison %s, %.1f s" % ("passed" if rc == 0 else "failed", time.monotonic() - start))

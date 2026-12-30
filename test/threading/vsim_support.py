@@ -2,6 +2,7 @@ import os
 import random
 import re
 import socket
+import struct
 import sys
 import threading
 import time
@@ -283,6 +284,15 @@ def parse_monitor(line):
 
 def seeded(seed):
     return random.Random(seed)
+
+
+def peer(client):
+    return '%s:%d' % client.socket.getsockname()
+
+
+def reset(client):
+    client.socket.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
+    client.close()
 
 
 def warm(clients):

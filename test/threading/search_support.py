@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import vsim_support as vs
-from support import ServerError
+from support import ROOT, Client, ServerError
 
 MODES = ('plain', 'labels', 'owners')
 RESPS = (2, 3)
@@ -25,6 +25,12 @@ CURSOR_TAIL = re.compile(rb'(:)(\d+)(\r\n)\Z')
 HYBRID_CURSORS = re.compile(rb'(\+(?:SEARCH|VSIM)\r\n:)(\d+)(\r\n)')
 MISSING_CURSOR = re.compile(rb'(Cursor not found, id: )(\d+)()')
 ELAPSED = re.compile(rb'(\+execution_time\r\n)(?:,[^\r\n]*\r\n|\$\d+\r\n[^\r\n]*\r\n)')
+MARK = ('title', 'memory', 'body', 'memory', 'kind', 'alpha', 'price', 1, 'rank', 1, 'name', 'mark', 'flat', PROBE, 'graph', PROBE)
+JSON_MARK = '{"title":"memory","kind":"alpha","price":1,"vec":[0.25,-0.5,0.75,0.125]}'
+COUNTS = (('FT.SEARCH', 'cap', '@title:memory', 'LIMIT', 0, 0),
+          ('FT.AGGREGATE', 'cap', '@title:memory', 'GROUPBY', 0, 'REDUCE', 'COUNT', 0, 'AS', 'n'),
+          ('FT.HYBRID', 'cap', 'SEARCH', '@title:memory', 'VSIM', '@flat', '$q', 'COMBINE', 'LINEAR', 6,
+           'ALPHA', 0.7, 'BETA', 0.3, 'WINDOW', 300, 'PARAMS', 2, 'q', PROBE))
 
 
 def layout(mode):
@@ -77,6 +83,24 @@ def load(client, mode, seed=0):
         if isinstance(reply, ServerError):
             raise reply
     return readers
+
+
+def asked(index='cap', words='@title:memory', field='@flat'):
+    return [('FT.SEARCH', index, words, 'SORTBY', 'price', 'RETURN', 3, 'title', 'kind', 'price', 'LIMIT', 0, 300),
+            ('FT.AGGREGATE', index, words, 'GROUPBY', 1, '@kind', 'REDUCE', 'COUNT', 0, 'AS', 'n', 'SORTBY', 2, '@kind', 'ASC'),
+            ('FT.HYBRID', index, 'SEARCH', words, 'VSIM', field, '$q', 'COMBINE', 'LINEAR', 6, 'ALPHA', 0.7, 'BETA', 0.3, 'WINDOW', 300,
+             'LIMIT', 0, 300, 'PARAMS', 2, 'q', PROBE)]
+
+
+def counts(replies):
+    return [replies[0][0], int(replies[1][1][1]), replies[2][1]]
+
+
+def threshold():
+    found = re.search(r'SEARCH_THREAD_MIN_DOCUMENTS\s*::\s*(\d+)', (ROOT / 'src/search_route.odin').read_text())
+    if not found:
+        raise AssertionError('the smallest index a worker searches is not named in src/search_route.odin')
+    return int(found.group(1))
 
 
 def battery():
@@ -132,6 +156,10 @@ def battery():
     ]
 
 
+def steady(frame):
+    return ELAPSED.sub(rb'\1<elapsed>\r\n', frame)
+
+
 class Session:
     def __init__(self, client, prefix, wrapped):
         self.raw = vs.Raw(client)
@@ -155,7 +183,7 @@ class Session:
         return match.group(1) + mark + match.group(3)
 
     def clean(self, frame, cursor=False):
-        frame = ELAPSED.sub(rb'\1<elapsed>\r\n', frame)
+        frame = steady(frame)
         if cursor:
             frame = MISSING_CURSOR.sub(self.label, HYBRID_CURSORS.sub(self.label, frame))
             if frame.startswith(b'*2\r\n'):
@@ -192,6 +220,16 @@ class Session:
         return frames + self.drain(args[1], ident)
 
 
+def now(client):
+    seconds, micros = client.call('TIME')
+    return int(seconds) * 1000 + int(micros) // 1000
+
+
+def exchange(client, commands, wrapped=False):
+    session = Session(client, (), wrapped)
+    return [steady(session.send(*command)) for command in commands]
+
+
 def battery_replies(server, readers, resp, wrapped=False):
     client = server.client()
     try:
@@ -205,6 +243,29 @@ def battery_replies(server, readers, resp, wrapped=False):
         return out
     finally:
         client.close()
+
+
+class Unindexed(vs.Noise):
+    def __init__(self, server, mode='plain', seed=0):
+        super().__init__(server, mode, (), seed)
+
+    def run(self, port, mode, keys, seed, cas):
+        rng = random.Random(seed)
+        prefix = vs.at(mode)
+        try:
+            c = Client(port, timeout=60)
+            while not self.stop.is_set():
+                n = rng.randint(0, 99)
+                text, table = 'free:s%d' % n, 'free:h%d' % (n % 9)
+                commands = [('SET', text, 'x' * n), ('GET', text), ('PEXPIRE', text, 5), ('INCR', 'free:n'), ('HSET', table, 'f%d' % n, n),
+                            ('HGET', table, 'f%d' % n), ('DEL', table), ('RPUSH', 'free:l', n), ('LTRIM', 'free:l', -20, -1)]
+                for reply in c.pipeline([(*prefix, *command) for command in commands]):
+                    if isinstance(reply, ServerError):
+                        raise reply
+                self.count += len(commands)
+            c.close()
+        except BaseException as error:
+            self.errors.append(error)
 
 
 def answered(replies):
