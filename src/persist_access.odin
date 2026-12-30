@@ -399,6 +399,9 @@ access_info_forget :: proc(b: ^[dynamic]u8) {
 	info_line_int(b, "owners_forget_sequence", i64(access_forget_seq))
 	info_line_int(b, "owners_forget_in_snapshot", i64(access_forget_in_snapshot_value()))
 	info_line_int(b, "owners_forget_in_aof", i64(access_forget_in_aof_value()))
+	if change_log_dir != "" {
+		info_line_int(b, "owners_forget_in_change_log", i64(change_log_forgotten()))
+	}
 }
 
 access_put_uint :: proc(w: ^rdb.Writer, v: u64) {

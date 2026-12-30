@@ -40,9 +40,14 @@ when SIMULATION {
 		argv_init()
 		commands_init()
 		srv.conns = make([dynamic]^Conn, 16)
-		if scoped {
-			simulation_acl_user("visible", "U", "owner:visible" if with_owners else "")
-			simulation_acl_user("hidden", "U" if with_owners else "S", "owner:hidden" if with_owners else "")
+		if scoped && with_owners {
+			simulation_acl_user("visible", "clearance:U", "owner:visible")
+			simulation_acl_user("hidden", "clearance:U", "owner:hidden")
+			simulation_acl_user("operator", "clearance:*", "owners:*", "owner-shared", "owner-operator")
+		} else if scoped {
+			simulation_acl_user("visible", "clearance:U")
+			simulation_acl_user("hidden", "clearance:S")
+			simulation_acl_user("operator", "clearance:*")
 		}
 		acl_startup()
 		hash_store_init()
@@ -53,14 +58,15 @@ when SIMULATION {
 	}
 
 	@(private)
-	simulation_acl_user :: proc(name, marking, owner_rule: string) {
-		rules := []string{"user", name, "on", "nopass", "~*", "&*", "+@all", "clearance:U" if marking == "U" else "clearance:S", owner_rule}
-		argv := make([][]u8, len(rules), context.temp_allocator)
-		for rule, i in rules {
-			argv[i] = transmute([]u8)rule
+	simulation_acl_user :: proc(name: string, scope: ..string) {
+		argv := make([dynamic][]u8, context.temp_allocator)
+		for rule in ([]string{"user", name, "on", "nopass", "~*", "&*", "+@all"}) {
+			append(&argv, transmute([]u8)rule)
 		}
-		used := len(argv) - 1 if owner_rule == "" else len(argv)
-		_, problem := acl_config_directive(argv[:used])
+		for rule in scope {
+			append(&argv, transmute([]u8)rule)
+		}
+		_, problem := acl_config_directive(argv[:])
 		assert(problem == "")
 	}
 
@@ -110,7 +116,19 @@ when SIMULATION {
 	}
 
 	simulation_clear :: proc() {
-		db_flush_all()
+		if labels_on {
+			access_flush_everything()
+			clear(&label_quotas)
+			for e in owner_table.entries {
+				if e != nil {
+					e.keyspace.quota = 0
+					e.keyspace.quota_set = false
+				}
+			}
+			access_forget_seq = 0
+		} else {
+			db_flush_all()
+		}
 		search_definitions_clear()
 		pst.dirty = 0
 		pst.dirty_explicit = false

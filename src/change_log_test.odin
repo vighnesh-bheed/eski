@@ -18,10 +18,12 @@ Log_Fixture :: struct {
 	buf: [dynamic]u8,
 	selected_db: int,
 	enabled: bool,
+	forget_seq: u64,
+	forget_in_aof: u64,
 }
 
 @(private = "file")
-log_open :: proc(t: ^testing.T, f: ^Log_Fixture, levels: []string) -> bool {
+log_open :: proc(t: ^testing.T, f: ^Log_Fixture, levels: []string, owners := false) -> bool {
 	path, err := os.make_directory_temp("", "eski-change-log-*", context.allocator)
 	if !testing.expect_value(t, err, nil) {
 		return false
@@ -37,8 +39,12 @@ log_open :: proc(t: ^testing.T, f: ^Log_Fixture, levels: []string) -> bool {
 	for name in levels {
 		testing.expect_value(t, lb.config_add_level(&label_scheme, name), lb.Config_Error.None)
 	}
-	labels_on = lb.config_labelled(&label_scheme)
-	label_scheme_labelled = labels_on
+	label_scheme_labelled = lb.config_labelled(&label_scheme)
+	labels_on = label_scheme_labelled || owners
+	owners_on = owners
+	f.forget_seq, f.forget_in_aof = access_forget_seq, access_forget_in_aof
+	access_forget_seq = 4 if owners else 0
+	access_forget_in_aof = access_forget_seq
 	aof.buf = {}
 	aof.state = .Enabled
 	aof.selected_db = -1
@@ -66,7 +72,9 @@ log_close :: proc(f: ^Log_Fixture) {
 	aof.buf, aof.selected_db = f.buf, f.selected_db
 	aof.state = .Enabled if f.enabled else .Disabled
 	change_log_dir, change_log_limits = f.dir, f.limits
+	access_forget_seq, access_forget_in_aof = f.forget_seq, f.forget_in_aof
 	labels_on = false
+	owners_on = false
 	label_scheme_labelled = false
 	lb.config_destroy(&label_scheme)
 	lb.config_default(&label_scheme)
@@ -113,6 +121,23 @@ expect_compartments :: proc(t: ^testing.T, f: ^Log_Fixture, position: u64, want:
 	testing.expect_value(t, changelog.scope_decode(record[:], &scope, &names), changelog.Status.Ok)
 	testing.expect_value(t, strings.join(scope.names[.Compartments], ",", context.temp_allocator), strings.join(want, ",", context.temp_allocator))
 	testing.expect_value(t, strings.join(scope.names[.Levels], ",", context.temp_allocator), "U,S")
+}
+
+@(private = "file")
+expect_forget :: proc(t: ^testing.T, f: ^Log_Fixture, position, want: u64) {
+	record: [dynamic]u8
+	defer delete(record)
+	_, status := changelog.directory_read_scope(&f.directory, {f.epoch, position}, &record)
+	testing.expect_value(t, status, changelog.Status.Ok)
+	scope: changelog.Scope
+	testing.expect_value(t, changelog.scope_decode(record[:], &scope, nil), changelog.Status.Ok)
+	testing.expect_value(t, scope.forget, want)
+}
+
+@(private = "file")
+forget :: proc() {
+	access_forget_seq += 1
+	change_log_forget_noted()
 }
 
 @(private = "file")
@@ -235,6 +260,94 @@ a_log_stops_when_the_server_leaves_its_mode :: proc(t: ^testing.T) {
 	testing.expect(t, !change_log_active)
 	expect_record(t, &f, 1, -1, "one")
 	expect_end(t, &f, 2, .Offline)
+}
+
+@(test)
+a_forget_ends_its_segment_and_waits_for_the_rewrite :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	f: Log_Fixture
+	if !log_open(t, &f, {lb.DEFAULT_LEVEL}, true) {
+		return
+	}
+	defer log_close(&f)
+	write_batch("one", 0)
+	forget()
+	write_batch("two", 0)
+	write_batch("three", 0)
+	forget()
+	forget()
+	write_batch("four", 0)
+	write_batch("five", 0)
+	for want, i in ([]u64{4, 4, 5, 5, 7, 7}) {
+		expect_forget(t, &f, u64(i + 1), want)
+	}
+	change_log_cron()
+	testing.expect_value(t, change_log_forgotten(), u64(4))
+	expect_record(t, &f, 1, -1, "one")
+	access_forget_in_aof = 5
+	change_log_cron()
+	testing.expect_value(t, change_log_forgotten(), u64(5))
+	expect_end(t, &f, 2, .Stale)
+	expect_record(t, &f, 3, 0, "three")
+	access_forget_in_aof = 7
+	change_log_cron()
+	testing.expect_value(t, change_log_forgotten(), u64(7))
+	expect_end(t, &f, 4, .Stale)
+	expect_record(t, &f, 5, 0, "five")
+	expect_end(t, &f, 6)
+}
+
+@(test)
+many_forgets_are_dropped_a_few_segments_at_a_time :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	f: Log_Fixture
+	if !log_open(t, &f, {"U", "S"}, true) {
+		return
+	}
+	defer log_close(&f)
+	for _ in 0 ..< 2 * CHANGE_LOG_DROPS + 1 {
+		forget()
+		write_batch("a forget", 0)
+	}
+	access_forget_in_aof = access_forget_seq
+	for passes in 1 ..= 2 {
+		change_log_cron()
+		testing.expect_value(t, change_log_forgotten(), u64(4 + passes * CHANGE_LOG_DROPS))
+	}
+	change_log_cron()
+	testing.expect_value(t, change_log_forgotten(), access_forget_seq)
+	for _ in 0 ..< 2 * CHANGE_LOG_DROPS {
+		forget()
+		write_batch("a forget", 0)
+	}
+	access_forget_in_aof = access_forget_seq
+	change_log_shutdown()
+	testing.expect_value(t, change_log_forgotten(), access_forget_seq)
+	expect_end(t, &f, 4 * CHANGE_LOG_DROPS + 2)
+}
+
+@(test)
+a_stopped_log_keeps_the_forgets_it_did_not_apply :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	f: Log_Fixture
+	if !log_open(t, &f, {lb.DEFAULT_LEVEL}, true) {
+		return
+	}
+	defer log_close(&f)
+	write_batch("one", 0)
+	forget()
+	write_batch("two", 0)
+	change_log_stop("the test stops it")
+	forget()
+	access_forget_in_aof = access_forget_seq
+	change_log_cron()
+	change_log_shutdown()
+	testing.expect_value(t, change_log_forgotten(), u64(4))
+	expect_record(t, &f, 1, -1, "one")
+	change_log_aof_switched()
+	change_log_startup()
+	testing.expect_value(t, change_log_forgotten(), u64(6))
+	expect_end(t, &f, 1, .Wrong_Epoch)
 }
 
 @(test)

@@ -46,10 +46,10 @@
   "src/label/marking.odin": "5c2a4d0a04203f4e845dad9d24407f1c3871ff8768da4c8134364141e573a8e0",
   "src/keyspace_labels_cmd.odin": "446b5a396194324f01b2a40a96078bc8ce9a02d20c770de3ecb3d98094c8d4c7",
   "src/keyspace_owners.odin": "c3afa465a606aa45bf896099919aa711031057bed194d858cd90b0f70eb39552",
-  "src/owner_commands.odin": "a6d32a1360ff6ce0380f2a0cf8155b747e63c6d16fdaab94635fb803a36de028",
+  "src/owner_commands.odin": "8937c50b037a7ec7c65730792f7451b9d795d0c25d847c7f82cd142d880a6e96",
   "src/vsettype/codec.odin": "11e1e609be81712908791394599ba24cfb225399f94f8fe72285530b41d0850f",
   "src/vsettype/codec_graph.odin": "27134cef640c673fc30a37526e138aee7d656e9c74dc86ae3c5ad470a957e2bd",
   "src/vsettype/codec_scoped.odin": "9359dd53d62ef27fc3e843522e8c17f6ecd1731e9d564a7ac6a1a199f2cd062d",
   "src/hnsw/restore.odin": "904ec5989060ef1b271747ce4d1e7a983f6bbe93f7d6a412c230167f8850bba9",
-  "src/persist_access.odin": "64d5a73ee36c947d13952b9e98ffe14bd4bcbe71022a46d48b272044adf6437b"
+  "src/persist_access.odin": "a36fb61ee2daa0b3f95088e2b30f4b71d36369c45447422e2b4f381b2d3ee69c"
 }

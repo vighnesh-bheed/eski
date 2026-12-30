@@ -59,7 +59,7 @@ class World:
         self.expiring.append((scope, key))
 
     def soon(self):
-        return self.ahead(40)
+        return self.ahead(FIELD_MS)
 
     def past(self, at):
         for c in self.pair.clients:

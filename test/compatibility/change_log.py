@@ -28,12 +28,17 @@ END = 3
 OFFLINE = 4
 CONTINUITY = 5
 UNSUPPORTED = 6
-CARRIED = ('labels',)
+CARRIED = ('labels', 'owners', 'both')
 CASES = ('case_sort_over_expired_field', 'case_refill_over_lower_copy', 'case_set_over_expired', 'case_set_nx',
          'case_store_with_expired_source', 'case_vadd_over_expired_presence', 'case_declassify_onto_expired')
 TURNED_ON = ("ERR CONFIG SET failed (possibly related to argument '%s') - a label scheme or owner mode cannot be turned on "
              "while change-log-dir is configured; set it in the configuration and restart")
 CRASH_WRITES = 4
+FORGOTTEN = 'forgotten-user-77'
+SECRET = 'FORGOTTENDATA77'
+HELD = 'can still hold data that OWNERS FORGET removed, up to forget sequence %d;'
+DROPPED = 'The change log no longer holds records from before OWNERS FORGET, up to forget sequence %d'
+PENDING = 'eski-change-pending'
 
 
 def setUpModule():
@@ -279,12 +284,16 @@ class ScopedFiles(Base):
 
 
 class ScopedServer(Base):
-    def primary(self, mode, extra=()):
+    def primary(self, mode, extra=(), delay=0):
         folder = self.folder('log')
-        s = self.server('a', folder, extra, mode)
+        s = self.server('a', folder, ('--owners-forget-aof-delay', str(delay)) + tuple(extra), mode)
         c = s.up()
         c.call(*sl.top(mode), 'DEBUG', 'SET-ACTIVE-EXPIRE', 0)
         return folder, s, c
+
+    def tenant(self, mode, s, c):
+        c.call(*sl.top(mode), 'ACL', 'SETUSER', 'tenant', *(word for word in sl.OWNER_OPERATOR if word != 'owner-operator'))
+        return s.client('tenant')
 
     def world(self, mode, s, c):
         pair = sl.Pair(c)
@@ -302,26 +311,28 @@ class ScopedServer(Base):
         self.assertEqual(diff, [], '%s differ at %r' % (what, diff[:8]))
         for one in (c, f):
             self.assertIsInstance(one.call(*sl.top(mode), 'DEBUG', 'CHARGE-CHECK'), int)
+        if sl.MODES[mode]['owners']:
+            sequences = [lf.info(one, *sl.top(mode))['owners_forget_sequence'] for one in (c, f)]
+            self.assertEqual(sequences[0], sequences[1], what)
+
+    def rewrite(self, mode, c):
+        before = sl.rewrites(c, mode)
+        c.call(*sl.top(mode), 'BGREWRITEAOF')
+        sl.wait_rewritten(c, mode, before)
 
 
 class Replay(ScopedServer):
     def check_mode(self, mode):
         folder, s, c = self.primary(mode)
         flags = cf.FLAGS[mode]
+        marker = cf.marker(flags)
         world = self.world(mode, s, c)
         world.build()
         world.reap()
         first_file = sl.last_incr(s.run.directory).read_bytes()
-        before = sl.rewrites(c, mode)
-        c.call(*sl.top(mode), 'BGREWRITEAOF')
-        sl.wait_rewritten(c, mode, before)
-        world.later()
-        second_file = sl.last_incr(s.run.directory).read_bytes()
         log = cf.Log(folder)
         self.assertEqual(log.flags, flags)
-        for data in (first_file, second_file):
-            self.assertTrue(data.startswith(cf.marker(flags)))
-        self.assertEqual(log.payload(), first_file[len(cf.marker(flags)):] + second_file[len(cf.marker(flags)):])
+        self.assertEqual(marker + log.payload(), first_file)
         epoch = log.epoch.hex()
         head, settings = self.settings(folder, epoch, 1)
         self.assertEqual((head['version'], head['labelled'], head['owners']), ('2', str(flags & 1), str(flags >> 1)))
@@ -329,14 +340,24 @@ class Replay(ScopedServer):
         wanted.setdefault('label-levels', 'UNCLASSIFIED')
         self.assertEqual(settings, wanted)
         stream, following = self.export(folder, epoch, 1)
-        self.assertEqual((stream, following), (cf.marker(flags) + log.payload(), log.next))
+        self.assertEqual((stream, following), (first_file, log.next))
         follower, f = self.follow('b', stream, mode=mode)
         self.same_state(mode, c, f, 'the primary and the replayed server')
-        world.call(*world.p(world.s('high')), 'SET', 'after', 'the export')
-        more, _ = self.export(folder, epoch, following, command='continue')
+        self.assertNotIn('owners_forget_in_change_log', lf.info(f, *sl.top(mode)))
+        self.rewrite(mode, c)
+        world.later()
+        second_file = sl.last_incr(s.run.directory).read_bytes()
+        self.assertTrue(second_file.startswith(marker))
+        more, after = self.export(folder, epoch, following, command='continue')
+        self.assertEqual(marker + more, second_file)
+        if not flags & cf.OWNERS:
+            self.assertEqual(self.export(folder, epoch, 1), (first_file + more, after))
+        world.call(*world.p(world.s('high')), 'SET', 'after', 'the rewrite')
+        last, _ = self.export(folder, epoch, after, command='continue')
+        self.assertTrue(last.startswith(b'*2\r\n$6\r\nSELECT\r\n$1\r\n0\r\n'), last[:40])
         follower.stop()
         with sl.last_incr(follower.run.directory).open('ab') as out:
-            out.write(more)
+            out.write(more + last)
         self.same_state(mode, c, follower.up(), 'the primary and the extended replay')
 
     def check_case(self, mode, case):
@@ -447,9 +468,8 @@ class Refusals(ScopedServer):
             self.refused('scoped-key%d' % i, encrypted, extra, 'labels')
         self.refused('off', 'change-log-dir requires appendonly yes', ('--appendonly', 'no'))
         self.refused('scoped-off', 'change-log-dir requires appendonly yes', ('--appendonly', 'no'), 'labels')
-        for mode in ('owners', 'both'):
-            if mode not in CARRIED:
-                self.refused(mode, 'change-log-dir is incompatible with owner mode', (), mode)
+        self.refused('owner-key', encrypted, ('--encryption-key-file', str(key)), 'owners')
+        self.refused('owner-off', 'change-log-dir requires appendonly yes', ('--appendonly', 'no'), 'owners')
 
     def test_a_mode_cannot_be_turned_on_beside_the_log(self):
         folder = self.folder('log')
@@ -475,6 +495,15 @@ class Refusals(ScopedServer):
         c.call(*sl.at('labels', 'C'), 'SET', 'k', 1)
         self.assertEqual(rows(cf.Log(folder).frames())[-1], [b'LABEL', b'AS', b'C', b'SET', b'k', b'1'])
 
+    def test_labels_cannot_be_turned_on_beside_an_owner_log(self):
+        folder, s, c = self.primary('owners')
+        self.assertEqual(error_of(c, *sl.top('owners'), 'CONFIG', 'SET', 'label-levels', 'U,S'), TURNED_ON % 'label-levels')
+        self.assertEqual(c.call(*sl.top('owners'), 'CONFIG', 'SET', 'label-levels', 'PLAIN'), 'OK')
+        c.call('LABEL', 'AS', 'PLAIN', 'OWNER', 'u1', 'SET', 'k', 1)
+        log = cf.Log(folder)
+        self.assertEqual([segment.scope['levels'] for segment in log.segments], [['UNCLASSIFIED'], ['PLAIN']])
+        self.assertEqual(rows(log.frames())[-1], [b'LABEL', b'AS', b'PLAIN', b'OWNER', b'u1', b'SET', b'k', b'1'])
+
     def test_what_would_part_the_log_from_the_data_stays_refused(self):
         for mode in ('',) + CARRIED:
             with self.subTest(mode=mode):
@@ -489,18 +518,24 @@ class Refusals(ScopedServer):
                 self.assertIn('dir cannot change while change-log-dir is configured', error_of(c, *p, 'CONFIG', 'SET', 'dir', str(self.root)))
 
     def test_a_stream_is_refused_by_a_server_of_another_mode_or_scheme(self):
-        folder, s, c = self.primary('labels')
-        c.call(*sl.at('labels', 'S//A'), 'SET', 'k', 1)
-        stream, _ = self.export(folder, cf.Log(folder).epoch.hex(), 1)
-        others = [('', ()), ('owners', ()), ('labels', ('--label-compartments', 'X,Y'))]
-        for i, (mode, extra) in enumerate(others):
-            other = self.server('other%d' % i, extra=extra, mode=mode)
-            other.up()
-            other.stop()
-            sl.last_incr(other.run.directory).write_bytes(stream)
-            code, text = other.refused()
-            self.assertEqual(code, 1)
-            self.assertIn(sl.REFUSED, text)
+        modes = ('',) + CARRIED
+        for mode in modes:
+            folder = self.folder('log-' + mode)
+            c = self.server('a-' + mode, folder, (), mode).up()
+            c.call(*(sl.at(mode, *ll.SCOPES[mode]['high']) if mode else ()), 'SET', 'k', 1)
+            stream, _ = self.export(folder, cf.Log(folder).epoch.hex(), 1)
+            others = [(other, ()) for other in modes if other != mode]
+            if mode and sl.MODES[mode]['labelled']:
+                others.append((mode, ('--label-compartments', 'X,Y')))
+            for i, (other, extra) in enumerate(others):
+                with self.subTest(stream=mode, server=other, extra=extra):
+                    s = self.server('b-%s-%d' % (mode, i), extra=extra, mode=other)
+                    s.up()
+                    s.stop()
+                    sl.last_incr(s.run.directory).write_bytes(stream)
+                    code, text = s.refused()
+                    self.assertEqual(code, 1)
+                    self.assertIn(sl.REFUSED, text)
 
 
 class ScopedRestart(ScopedServer):
@@ -562,6 +597,177 @@ class ScopedStream(ScopedServer):
         self.assertNotEqual(cf.Log(folder).epoch, log.epoch)
 
 
+class ForgetServer(ScopedServer):
+    def user(self, mode, name):
+        return sl.at(mode, sl.MODES[mode]['low'], name)
+
+    def fill(self, mode, c, name, value):
+        p = self.user(mode, name)
+        c.call(*p, 'SET', 'key', value)
+        c.call(*p, 'RPUSH', 'list', value, 'two')
+        c.call(*p, 'VADD', 'vectors', 'VALUES', 3, 1, 2, 3, value)
+
+    def forget(self, mode, c, name=FORGOTTEN):
+        return c.call(*sl.top(mode), 'OWNERS', 'FORGET', name)[-1]
+
+    def forgets(self, mode, c):
+        got = lf.info(c, *sl.top(mode))
+        return int(got['owners_forget_sequence']), int(got['owners_forget_in_change_log'])
+
+    def wait_dropped(self, mode, c, number):
+        sl.wait_for(lambda: self.forgets(mode, c) == (number, number), 20, 'the change log to drop what was forgotten')
+
+    def assert_gone(self, s, folder, *needles):
+        sl.wait_history_gone(s.run.directory)
+        for place in (folder, s.run.directory):
+            for needle in needles or (FORGOTTEN, SECRET):
+                self.assertEqual(sl.holding(place, needle), [])
+
+
+class Forget(ForgetServer):
+    def check_purge(self, mode):
+        folder, s, c = self.primary(mode)
+        self.fill(mode, c, FORGOTTEN, SECRET)
+        self.fill(mode, c, 'stays-user-5', 'kept')
+        self.assertEqual(self.forgets(mode, c), (0, 0))
+        self.assertEqual(self.forget(mode, c), 1)
+        self.fill(mode, c, FORGOTTEN, 'NEWDATA78')
+        self.assertEqual(self.forgets(mode, c), (1, 0))
+        self.assertNotIn('owners_forget_in_change_log', lf.info(self.tenant(mode, s, c), *self.user(mode, 'stays-user-5')))
+        whole = cf.Log(folder)
+        self.assertEqual([segment.scope['forget'] for segment in whole.segments], [0, 1])
+        self.assertEqual(sl.scoped(rows(whole.segments[0].frames)[-1])[1], [b'OWNERS', b'FORGET', FORGOTTEN.encode()])
+        self.assertTrue(sl.holding(folder, SECRET))
+        self.rewrite(mode, c)
+        self.wait_dropped(mode, c, 1)
+        self.assertIn(DROPPED % 1, s.run.log())
+        log = cf.Log(folder)
+        first = whole.segments[1].first
+        self.assertEqual((log.epoch, log.segments[0].first), (whole.epoch, first))
+        self.answers(CONTINUITY, 'Stale', folder, 'export', log.epoch.hex(), first - 1)
+        self.assertEqual(self.export(folder, log.epoch.hex(), first, command='continue')[1], log.next)
+        self.assert_gone(s, folder, SECRET)
+        for name, value in ((FORGOTTEN, b'NEWDATA78'), ('stays-user-5', b'kept')):
+            self.assertEqual(c.call(*self.user(mode, name), 'GET', 'key'), value)
+        self.assertTrue(sl.holding(folder, 'NEWDATA78'))
+
+    def check_transaction(self, mode):
+        folder, s, c = self.primary(mode)
+        write = self.user(mode, 'stays-user-5') + ('SET', 'earlier', 1)
+        other = sl.top(mode) + ('OWNERS', 'FORGET', 'another-user')
+        for number, earlier in ((1, write), (3, other)):
+            self.fill(mode, c, FORGOTTEN, SECRET)
+            replies = c.pipeline([earlier, sl.top(mode) + ('MULTI',), ('OWNERS', 'FORGET', FORGOTTEN), ('WAITAOF', 1, 0, 0), ('EXEC',)])
+            self.assertEqual(replies[1:4], ['OK', 'QUEUED', 'QUEUED'])
+            self.assertEqual((replies[4][0][-1], replies[4][1][0]), (number, 1))
+            log = cf.Log(folder)
+            self.assertEqual([segment.scope['forget'] for segment in log.segments[-2:]], [number - 1, number])
+            self.assertIn(FORGOTTEN.encode(), log.segments[-2].frames[-1][2])
+            self.assertEqual(log.segments[-1].frames, [])
+            self.rewrite(mode, c)
+            self.wait_dropped(mode, c, number)
+            self.assert_gone(s, folder)
+
+    def check_timer(self, mode):
+        folder, s, c = self.primary(mode, delay=1)
+        self.fill(mode, c, FORGOTTEN, SECRET)
+        before = sl.rewrites(c, mode)
+        self.forget(mode, c)
+        self.wait_dropped(mode, c, 1)
+        self.assertEqual(sl.rewrites(c, mode), before + 1)
+        self.assert_gone(s, folder)
+
+    def check_shutdown(self, mode):
+        folder, s, c = self.primary(mode)
+        self.fill(mode, c, FORGOTTEN, SECRET)
+        self.forget(mode, c)
+        self.assertTrue(sl.holding(folder, SECRET))
+        self.assertEqual(s.stop(), 0)
+        self.assert_gone(s, folder)
+        self.assertEqual([segment.scope['forget'] for segment in cf.Log(folder).segments], [1])
+        self.assertNotIn('can still hold data', s.run.log())
+
+    def check_shutdown_without_a_save(self, mode):
+        folder, s, c = self.primary(mode)
+        self.fill(mode, c, FORGOTTEN, SECRET)
+        self.forget(mode, c)
+        try:
+            c.call(*sl.top(mode), 'SHUTDOWN', 'NOSAVE')
+        except (ServerError, EOFError, OSError):
+            pass
+        self.assertEqual(km.died(s.run), 0)
+        self.assertIn(HELD % 1, s.run.log())
+        self.assertTrue(sl.holding(folder, SECRET))
+        c = s.up()
+        self.assertEqual(self.forgets(mode, c), (1, 1))
+        self.assertEqual(sl.holding(folder, SECRET), [])
+        self.assertEqual(sl.holding(folder, FORGOTTEN), [])
+
+    def check_stopped_log(self, mode):
+        folder, s, c = self.primary(mode)
+        self.fill(mode, c, FORGOTTEN, SECRET)
+        (folder / PENDING).mkdir()
+        self.forget(mode, c)
+        self.assertIn('Change log stopped', s.run.log())
+        self.assertEqual(self.forget(mode, c, 'another-user'), 2)
+        self.assertEqual([s.run.log().count(HELD % number) for number in (1, 2)], [1, 1])
+        self.rewrite(mode, c)
+        sl.wait_for(lambda: lf.info(c, *sl.top(mode))['owners_forget_in_aof'] == '2', 20, 'the rewrite to cover both forgets')
+        self.assertEqual(self.forgets(mode, c), (2, 0))
+        self.assertTrue(sl.holding(folder, SECRET))
+        self.assertEqual(s.stop(), 0)
+        self.assertEqual([s.run.log().count(HELD % number) for number in (1, 2)], [1, 2])
+        (folder / PENDING).rmdir()
+        self.assertEqual(self.forgets(mode, s.up()), (2, 2))
+        self.assert_gone(s, folder)
+
+
+class ForgetCrash(ForgetServer):
+    def killed(self, s):
+        code = km.died(s.run)
+        km.reap_tracers()
+        self.assertEqual(code, -signal.SIGKILL)
+
+    def check_kill_while_a_forget_ends_its_segment(self, mode):
+        folder, s, c = self.primary(mode)
+        self.fill(mode, c, FORGOTTEN, SECRET)
+        before = cf.Log(folder)
+        km.attach(s.run.process.pid, ['-P', str(folder)], 'renameat', 1)
+        with self.assertRaises((EOFError, OSError)):
+            self.forget(mode, c)
+        self.killed(s)
+        log = cf.Log(folder)
+        self.assertEqual((len(log.segments), log.next), (1, before.next + 1))
+        self.assertTrue((folder / PENDING).is_file())
+        self.assertTrue(sl.holding(folder, SECRET))
+        c = s.up()
+        self.assertEqual(self.forgets(mode, c), (1, 1))
+        self.assertIsNone(c.call(*self.user(mode, FORGOTTEN), 'GET', 'key'))
+        self.assertEqual(sl.holding(folder, SECRET), [])
+        self.assertEqual(sl.holding(folder, FORGOTTEN), [])
+        self.assertEqual((cf.Log(folder).others, (folder / PENDING).exists()), ([], False))
+
+    def check_kill_while_segments_are_dropped(self, mode, unlink):
+        folder, s, c = self.primary(mode)
+        for i in range(3):
+            self.fill(mode, c, 'user-%d' % i, 'SECRET-%d' % i)
+            self.assertEqual(self.forget(mode, c, 'user-%d' % i), i + 1)
+        c.call(*self.user(mode, 'stays-user-5'), 'SET', 'key', 'kept')
+        whole = cf.Log(folder)
+        self.assertEqual([segment.scope['forget'] for segment in whole.segments], [0, 1, 2, 3])
+        km.attach(s.run.process.pid, ['-P', str(folder)], 'unlinkat', unlink)
+        c.call(*sl.top(mode), 'BGREWRITEAOF')
+        self.killed(s)
+        log = cf.Log(folder)
+        firsts = [segment.first for segment in whole.segments]
+        self.assertEqual([segment.first for segment in log.segments], firsts[unlink - 1:])
+        self.assertEqual([f for f in log.frames() if f[0] < whole.next], [f for f in whole.frames() if f[0] >= firsts[unlink - 1]])
+        c = s.up()
+        self.assertEqual(self.forgets(mode, c), (3, 3))
+        self.assertEqual(c.call(*self.user(mode, 'stays-user-5'), 'GET', 'key'), b'kept')
+        self.assertEqual(sl.holding(folder, 'SECRET-'), [])
+
+
 class Crash(ScopedServer):
     def check_mode(self, mode):
         for write in range(1, 2 * CRASH_WRITES + 1):
@@ -620,7 +826,19 @@ for _mode in CARRIED:
     setattr(ScopedStream, 'test_small_%s_segments_each_hold_a_scope_and_a_record' % _mode, mode_test('check_small_segments', _mode))
     if sl.MODES[_mode]['labelled']:
         setattr(QuotaEviction, 'test_label_quota_evictions_replay_%s' % _mode,
-                mode_test('check_mode', _mode, ll.SCOPES[_mode]['mid'], 'LABEL', 'QUOTA', 'C'))
+                mode_test('check_mode', _mode, ('C', ''), 'LABEL', 'QUOTA', 'C'))
+    if sl.MODES[_mode]['owners']:
+        setattr(QuotaEviction, 'test_owner_quota_evictions_replay_%s' % _mode,
+                mode_test('check_mode', _mode, ll.SCOPES[_mode]['mid'], 'OWNERS', 'QUOTA', ll.SCOPES[_mode]['mid'][1]))
+        setattr(Forget, 'test_a_covered_forget_leaves_the_%s_log' % _mode, mode_test('check_purge', _mode))
+        setattr(Forget, 'test_a_forget_in_a_transaction_ends_its_%s_segment' % _mode, mode_test('check_transaction', _mode))
+        setattr(Forget, 'test_the_forget_timer_reaches_the_%s_log' % _mode, mode_test('check_timer', _mode))
+        setattr(Forget, 'test_a_clean_shutdown_empties_the_%s_log_of_a_forgotten_user' % _mode, mode_test('check_shutdown', _mode))
+        setattr(Forget, 'test_a_shutdown_without_a_save_warns_about_the_%s_log' % _mode, mode_test('check_shutdown_without_a_save', _mode))
+        setattr(Forget, 'test_a_stopped_%s_log_warns_at_each_forget' % _mode, mode_test('check_stopped_log', _mode))
+setattr(ForgetCrash, 'test_a_kill_while_a_forget_ends_its_segment', mode_test('check_kill_while_a_forget_ends_its_segment', 'both'))
+for _unlink in (1, 2, 3):
+    setattr(ForgetCrash, 'test_a_kill_before_segment_%d_is_dropped' % _unlink, mode_test('check_kill_while_segments_are_dropped', 'both', _unlink))
 for _mode in ('',) + CARRIED:
     setattr(Crash, 'test_a_kill_at_each_write_of_a_%s_log' % (_mode or 'plain'), mode_test('check_mode', _mode))
 

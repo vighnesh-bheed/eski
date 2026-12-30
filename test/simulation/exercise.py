@@ -13,7 +13,7 @@ import time
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2]
 MAX_SEED = (1 << 64) - 1
-CASES = ('disk', 'restart', 'network', 'labels', 'owners')
+CASES = ('disk', 'restart', 'labels-restart', 'owners-restart', 'network', 'labels', 'owners')
 
 
 def bounded(low, high):
