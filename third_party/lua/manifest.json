@@ -360,7 +360,7 @@
     },
     {
       "path": "patches/lua-finalizer-scope.patch",
-      "purpose": "Guard proxy finalizer dispatch with active and installation scopes while preserving the original collector schedule and physical memory accounting"
+      "purpose": "Guard proxy finalizer dispatch with active and installation scopes and leave the instruction hook on inside proxy finalizers, while preserving the original collector schedule and physical memory accounting"
     },
     {
       "path": "patches/lua-line-count-error.patch",

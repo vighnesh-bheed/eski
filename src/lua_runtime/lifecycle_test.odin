@@ -607,17 +607,23 @@ ffi_debugger_inspects_steps_and_protects_eval :: proc(t: ^testing.T) {
 
 @(test)
 ffi_debugger_infinite_loop_prompts_and_aborts :: proc(t: ^testing.T) {
-	state := Native_Debug_State{mode = 1}
-	callbacks := Callbacks{opaque = &state, debug_read = native_debug_read, debug_write = native_debug_write}
-	options := native_options()
-	options.debug_mode = 2
-	options.instruction_limit = 0
-	options.busy_threshold_ms = 1
-	options.identifier = native_arg("debugtest")
-	result := native_eval("while true do end", options = &options, callbacks = &callbacks)
-	testing.expect(t, state.timeout && state.ends == 1 && state.reads == 2)
-	testing.expect(t, native_debug_has(Arg{result.data, result.len}, "script aborted for user request script: debugtest"))
-	native_finish(t, &result, KILLED)
+	for source in ([]string{
+		"while true do end",
+		"local p=newproxy(true) getmetatable(p).__gc=function() while true do end end p=nil collectgarbage('collect')",
+	}) {
+		state := Native_Debug_State{mode = 1}
+		callbacks := Callbacks{opaque = &state, debug_read = native_debug_read, debug_write = native_debug_write}
+		options := native_options()
+		options.debug_mode = 2
+		options.enable_deprecated_api = 1
+		options.instruction_limit = 0
+		options.busy_threshold_ms = 1
+		options.identifier = native_arg("debugtest")
+		result := native_eval(source, options = &options, callbacks = &callbacks)
+		testing.expect(t, state.timeout && state.ends == 1 && state.reads == 2)
+		testing.expect(t, native_debug_has(Arg{result.data, result.len}, "script aborted for user request script: debugtest"))
+		native_finish(t, &result, KILLED)
+	}
 }
 
 @(test)
@@ -1309,4 +1315,135 @@ ffi_finalizer_calls_during_reply_conversion_report_the_replies_still_converting 
 	testing.expect(t, state.valid && state.deepest >= 1 && state.calls > 1)
 	native_converting_release(&state, 0)
 	testing.expect_value(t, len(state.held), 0)
+}
+
+NATIVE_LEAVE :: "collectgarbage('collect') collectgarbage('stop') for i=1,64 do local p=newproxy(true) getmetatable(p).__gc=function() "
+
+native_finalizer_options :: proc(busy_threshold_ms: u64 = 0) -> Options {
+	options := native_options()
+	options.enable_deprecated_api = 1
+	options.busy_threshold_ms = busy_threshold_ms
+	if busy_threshold_ms > 0 {
+		options.instruction_limit = 0
+	}
+	return options
+}
+
+native_busy_after_calls :: proc "c" (opaque: rawptr, wrote: i32, stats: ^Stats) -> i32 {
+	state := cast(^Native_Test_State)opaque
+	state.busy_calls += 1
+	return KILL_READONLY if state.calls >= state.abort_after else CONTINUE
+}
+
+@(test)
+ffi_looping_finalizers_stop_on_a_kill_or_the_instruction_limit :: proc(t: ^testing.T) {
+	source := "local p=newproxy(true) getmetatable(p).__gc=function() while true do end end p=nil collectgarbage('collect') return 1"
+	state := Native_Test_State{valid = true}
+	callbacks := Callbacks{busy = native_busy, opaque = &state}
+	options := native_finalizer_options(1)
+	killed := native_eval(source, options = &options, callbacks = &callbacks)
+	testing.expect(t, state.valid && state.busy_calls > 0)
+	native_finish(t, &killed, KILLED)
+	options = native_finalizer_options()
+	limited := native_eval(source, options = &options)
+	native_finish(t, &limited, LIMIT)
+	fresh := native_eval("return 31")
+	native_finish(t, &fresh, OK, ":31\r\n")
+}
+
+@(test)
+ffi_finalizers_of_a_stopped_run_never_run_later :: proc(t: ^testing.T) {
+	reset()
+	defer reset()
+	options := native_finalizer_options(1)
+	cases := []struct {
+		source: string,
+		calls: int,
+	}{
+		{NATIVE_LEAVE + "redis.call('ROUND') end end while true do end", 0},
+		{NATIVE_LEAVE + "redis.call('ROUND') while true do end end end error('stop')", 1},
+	}
+	for expected in cases {
+		state := Native_Test_State{valid = true, abort_after = expected.calls}
+		defer native_state_close(&state)
+		callbacks := Callbacks{command = native_command, busy = native_busy_after_calls, opaque = &state}
+		stopped := native_cached(expected.source, expected.source, &options, &callbacks)
+		native_finish(t, &stopped, KILLED)
+		testing.expect_value(t, state.calls, expected.calls)
+		for _ in 0..<64 {
+			prepared := eval_prepare(native_arg("return 1"), native_arg("later"), &options)
+			native_finish(t, &prepared, OK, "+OK\r\n")
+		}
+		collected := native_cached("collectgarbage('collect') return 5", "collect", &options, &callbacks)
+		native_finish(t, &collected, OK, ":5\r\n")
+		testing.expect(t, state.valid)
+		testing.expect_value(t, state.calls, expected.calls)
+	}
+}
+
+@(test)
+ffi_finalizers_stay_silent_while_compiling_loading_and_closing :: proc(t: ^testing.T) {
+	reset()
+	functions_reset()
+	defer reset()
+	defer functions_reset()
+	options := native_finalizer_options()
+	leave := NATIVE_LEAVE + "while true do end end end return 1"
+	for _ in 0..<2 {
+		left := native_cached(leave, "leave", &options)
+		native_finish(t, &left, OK, ":1\r\n")
+		for _ in 0..<400 {
+			prepared := eval_prepare(native_arg("return 1"), native_arg("later"), &options)
+			native_finish(t, &prepared, OK, "+OK\r\n")
+		}
+		left = native_cached(leave, "leave", &options)
+		native_finish(t, &left, OK, ":1\r\n")
+		reset()
+	}
+	loaded := library_load(native_arg("redis.register_function('leave',function() " + NATIVE_LEAVE + "while true do end end end return 1 end)"), &options)
+	native_finish(t, &loaded.result, OK, "+OK\r\n")
+	testing.expect(t, loaded.library != nil)
+	if loaded.library == nil {
+		return
+	}
+	left := library_call(loaded.library, 0, 0, nil, 0, nil, 2, &options, nil)
+	native_finish(t, &left, OK, ":1\r\n")
+	for _ in 0..<400 {
+		other := library_load(native_arg("redis.register_function('other',function() return 1 end)"), &options)
+		native_finish(t, &other.result, OK, "+OK\r\n")
+		library_free(other.library)
+	}
+	left = library_call(loaded.library, 0, 0, nil, 0, nil, 2, &options, nil)
+	native_finish(t, &left, OK, ":1\r\n")
+	library_free(loaded.library)
+}
+
+@(test)
+ffi_leftover_finalizers_cannot_write_globals_while_arguments_are_installed :: proc(t: ^testing.T) {
+	arguments := make([]Arg, 20000)
+	defer delete(arguments)
+	digits := make([]u8, len(arguments)*8)
+	defer delete(digits)
+	for &argument, index in arguments {
+		text := digits[index*8:][:8]
+		value := index
+		for digit in 0..<8 {
+			text[7-digit] = u8('0'+value%10)
+			value /= 10
+		}
+		argument = Arg{raw_data(text), 8}
+	}
+	for isolate in i32(0)..=1 {
+		reset()
+		defer reset()
+		options := native_finalizer_options()
+		options.isolate = isolate
+		options.memory_limit = 64*1024*1024
+		left := native_cached(NATIVE_LEAVE + "pcall(function() planted=1 end) end end return 1", "leave", &options)
+		native_finish(t, &left, OK, ":1\r\n")
+		counted := eval_cached(native_arg("return #ARGV"), native_arg("count"), 0, nil, c.size_t(len(arguments)), raw_data(arguments), 2, &options, nil)
+		native_finish(t, &counted, OK, ":20000\r\n")
+		read := native_cached("return rawget(_G,'planted')", "read", &options)
+		native_finish(t, &read, OK, "$-1\r\n")
+	}
 }
