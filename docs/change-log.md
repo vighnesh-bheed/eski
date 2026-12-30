@@ -11,7 +11,7 @@ change-log-retain-bytes 1073741824
 
 Create a dedicated directory owned by the server's effective user with mode `0700`. Files use mode `0600`, and the `eski-change-` namespace belongs to the stream. Only one Eski writer may use the directory at a time. An empty `change-log-dir` disables the mirror. The log is plaintext, so Eski refuses to start with a mirror and any encryption setting (`change-log-dir is incompatible with encrypted persistence`). A [label scheme](labels.md) and [owner mode](owners.md) are carried in the scoped form described [below](#a-log-with-labels-or-owners). Decommission any existing plaintext export before adopting encrypted storage or assigning private scopes to its data.
 
-A record contains a complete successful AOF write batch. The payload preserves AOF byte order and may contain multiple changes, expiration or eviction effects, replay metadata and `MULTI`/`EXEC` groups. Each record includes the selected database at the start of the batch. When it is `-1`, Eski had no previous selection for the AOF file and the payload supplies a `SELECT` before database-specific effects. The payload keeps AOF-only syntax, including metadata where applicable. It is intended for local consumers that understand the Eski AOF format. The stream starts with new effects after startup, so a consumer needs a matching initial state, which an [append-only base](#a-base-and-its-position) gives. Eski does not ship a replica or apply this stream to a server.
+A record contains a complete successful AOF write batch. The payload preserves AOF byte order and may contain multiple changes, expiration or eviction effects, replay metadata and `MULTI`/`EXEC` groups. Each record includes the selected database at the start of the batch. When it is `-1`, Eski had no previous selection for the AOF file and the payload supplies a `SELECT` before database-specific effects. The payload keeps AOF-only syntax, including metadata where applicable. It is intended for local consumers that understand the Eski AOF format. The stream starts with new effects after startup, so a consumer needs a matching initial state, which an [append-only base](#a-base-and-its-position) gives. The server neither sends the stream anywhere nor applies it to another server; a separate command [restores a server](#a-second-copy-that-can-be-restored) from a copy of the log and its bases.
 
 The mirror writes and syncs records after the AOF write syscall succeeds. AOF sync policy and client replies retain their normal semantics. A mirror record can be durable before its corresponding AOF write is durable. An AOF write can also succeed before the mirror stores it. The files form two separate persistence paths. Readers use shared directory locks so a live read cannot observe a batch while the mirror appends, syncs or prunes it. Use a local filesystem supporting file and directory fsync and advisory flock. The writer syncs new segment contents before publishing their names and syncs the directory after publishing or pruning segments.
 
@@ -75,6 +75,21 @@ odin build tools/change_log -out:/tmp/eski-change-log
 
 Segments roll at the configured size before appending a record that would cross the target. A single record can exceed the segment target and is capped at 1 GiB. Retention removes whole oldest segments, those of an ended epoch first, and always keeps the newest segment. A large record can therefore temporarily exceed the retention target.
 
+## A second copy that can be restored
+
+A second directory can hold a copy of the log together with the bases that go with it, in the form described [below](#file-format). The `restore` command of the local reader builds the data directory of a new server from such a copy, at any position it holds.
+
+```sh
+/tmp/eski-change-log /path/to/private/copy restore /path/to/new
+/tmp/eski-change-log /path/to/private/copy restore /path/to/new --epoch EPOCH --position POSITION
+```
+
+The copy is plaintext and holds the data of all labels and all users, so what is said about the log above holds for it too, and for every restored directory. Deleting those after a forget is the operator's part. Its directory belongs to the user who runs the tool and has mode `0700`.
+
+`restore` creates the directory it is given, which must not exist, with an `appendonlydir` that holds the newest base at or before the position, the records from there up to the position, and a manifest. It compares every file it reads with its SHA-256 first. A position means what `CHANGELOG POSITION` answered: the result holds every record below it. Without one, `restore` takes the end of the newest epoch. It prints the line and the settings that `anchor` prints, with the epoch and the position of the result. Start a server with these settings, `appendonly yes`, the new directory as `dir` and the default file names, and set yourself what the log does not hold, as for [replaying a log](#a-log-with-labels-or-owners). When the scheme was renamed or extended between the base and the position, the server applies that while it loads, so give its configuration the new names before the next start. With `--snapshot-only` the result is one file with the base alone, and the printed position is that of the base.
+
+`Wrong_Epoch`, `Stale` and `Ahead` (exit 5) mean that the copy does not hold the epoch, that the position lies before the first base or in a hole, or that it lies beyond the end. A missing or damaged file is named (exit 1), and positions that do not need it can still be restored. A `restore` that fails leaves nothing behind.
+
 ## File format
 
 The epoch marker contains the eight-byte ASCII magic `ESKICE01`, a 16-byte epoch, and a four-byte CRC32C. A segment starts with `ESKICS01`, the 16-byte epoch, the first eight-byte position, and a four-byte CRC32C. The segment filename also carries the epoch and first position. A frame begins with the bytes `CLF1`, a four-byte payload length, an eight-byte position, a signed four-byte selected database, a four-byte payload CRC32C and a four-byte header CRC32C. Each checksum covers the preceding header bytes or the specified payload. Numeric fields are little-endian. Position 2^64 - 1 never holds a record.
@@ -106,4 +121,26 @@ The auxiliary field of a base is a string that holds one record.
 | 28 to 31 | length of the scope record, 0 for a plain log |
 | from 32 | the scope record that holds for the data of the base, then a CRC32C of everything before it |
 
+A copy holds the manifest `eski-ship-manifest` and the files it lists. `eski-ship-snapshot-EPOCH-POSITION.rdb` is a base as the AOF rewrite wrote it. `eski-ship-log-EPOCH-POSITION.log` is a log segment in the form above, with the frames of the source byte for byte. A new one starts at least where a segment of the source starts. The manifest is ASCII text with one space between words and numbers without leading zeros.
+
+```text
+eski-ship 1
+epoch 0102030405060708090a0b0c0d0e0f10 version 2 flags 3 state open
+snapshot 1 size 48213 sha256 6e34...90c1 forget 0
+log 1 40 size 9000 sha256 b7d1...02fe forget 0
+end 41c7...77aa
+```
+
+| Line | Content |
+| --- | --- |
+| `eski-ship 1` | the version of the form |
+| `epoch` | an epoch, with the version and the mode flags of its log. `open` is an epoch the copy still follows, and only the last one can be open; `ended` was copied to its end, and `lost` was gone from the log before that |
+| `snapshot` | a base: the first position it does not hold, its bytes, their SHA-256 and the number of forgets it covers |
+| `log` | the first and the last record of a log file, its bytes, their SHA-256 and the number of forgets at the head of its segment |
+| `end` | the SHA-256 of all lines before it |
+
+The files of an epoch stand in the order of their first positions, a base before the log file that starts at the same one, and log files never overlap. Every stretch of positions without a hole begins with a base or with the log file that holds the position of its first base. The number of forgets never falls from line to line, and all bases have the same one. A file may be longer than its line says; the rest does not count. There are at most 5,000 files and 1,024 epochs. A manifest that breaks a rule is `Corrupt`, and one of a later version `Unsupported`.
+
 `python3 -I test/compatibility/change_log.py --server bin/eski` (package items `change-log-coordinator` and `change-log-workers`) writes and parses these files with its own encoder in `test/compatibility/change_log_files.py`, checks the reader against them, compares the log of a running server with its AOF byte for byte across a rewrite, replays an exported stream in a second server and takes a cursor through every reason it can stop. With labels, with owners and with both it builds the dataset of the [labelled log tests](persistence.md#the-append-only-file) and requires every reader's view, the digests, the quotas and the forget sequence of the replayed server to equal those of the first, also across a rewrite, a renamed and extended scheme, quota evictions and a restart, and it kills the server with `SIGKILL` at each write to a segment and checks that the log holds every acknowledged write and at most one torn record. For bases it writes without pause from a second connection while rewrites run, restores each base with the records from its position in a new server and requires the state of the first; it does the same with the bases and the ended epoch that remain after a `SIGKILL` at four points of a rewrite, and with the bases of a rename and of a shutdown. In owner mode it forgets users and searches the directories for their data after the rewrite, after a clean shutdown and after the restart that follows `SHUTDOWN NOSAVE`, a stopped mirror or a `SIGKILL` in the middle of ending or deleting a segment. The kills need `strace`, like the `kill-matrix` item. The [simulation](simulation.md) cuts the power of a virtual disk at a chosen write of a scoped workload and compares what every scope reads after the replay. `test/fuzz/fuzz.py --target changelog` feeds damaged files to the reader and to recovery, and damaged fields to the code that reads the position from a base.
+
+`python3 -I test/compatibility/change_log_ship.py --server bin/eski` (package item `change-log-ship`) runs `restore` against a copy that the test wrote itself, at every position it holds, with each file damaged or missing and with a damaged manifest, and compares the restored files byte for byte. `test/fuzz/fuzz.py --target ship` parses damaged manifests, and checks that adding a base, a forget and retention keep what they leave valid.

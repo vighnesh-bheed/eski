@@ -1,5 +1,8 @@
+from collections import namedtuple
+import hashlib
 import os
 from pathlib import Path
+import re
 import struct
 import subprocess
 
@@ -8,6 +11,12 @@ OWNERS = 2
 FLAGS = {'': None, 'labels': LABELLED, 'owners': OWNERS, 'both': LABELLED | OWNERS}
 PREFIX = 'eski-change-segment-'
 SUFFIX = '.log'
+SHIP_MANIFEST = 'eski-ship-manifest'
+OBJECT_SUFFIX = {'snapshot': '.rdb', 'log': '.log'}
+SECTION_LINE = re.compile(r'epoch ([0-9a-f]{32}) version ([12]) flags ([0-3]) state (open|ended|lost)')
+ENTRY_LINE = re.compile(r'(?:snapshot ([1-9][0-9]*)|log ([1-9][0-9]*) ([1-9][0-9]*)) size ([1-9][0-9]*) sha256 ([0-9a-f]{64}) forget (0|[1-9][0-9]*)')
+Section = namedtuple('Section', 'epoch flags state entries')
+Entry = namedtuple('Entry', 'kind first last size digest forget')
 
 
 def crc_table():
@@ -212,6 +221,100 @@ class Log:
 
     def scope_at(self, position):
         return [s.scope for s in self.segments if s.first <= position][-1]
+
+
+def object_name(epoch, entry):
+    return 'eski-ship-%s-%s-%016x%s' % (entry.kind, epoch.hex(), entry.first, OBJECT_SUFFIX[entry.kind])
+
+
+def entry_end(entry):
+    return entry.last + 1 if entry.kind == 'log' else entry.first
+
+
+def manifest_text(sections):
+    lines = ['eski-ship 1']
+    for epoch, flags, state, entries in sections:
+        lines.append('epoch %s version %d flags %d state %s' % (epoch.hex(), 1 if flags is None else 2, flags or 0, state))
+        for e in entries:
+            place = '%d %d' % (e.first, e.last) if e.kind == 'log' else '%d' % e.first
+            lines.append('%s %s size %d sha256 %s forget %d' % (e.kind, place, e.size, e.digest, e.forget))
+    body = ''.join(line + '\n' for line in lines).encode()
+    return body + b'end %s\n' % hashlib.sha256(body).hexdigest().encode()
+
+
+def parse_manifest(data):
+    sections = []
+    for line in data.decode('ascii').splitlines()[1:-1]:
+        head = SECTION_LINE.fullmatch(line)
+        entry = ENTRY_LINE.fullmatch(line)
+        if head:
+            flags = int(head[3]) if head[2] == '2' else None
+            sections.append(Section(bytes.fromhex(head[1]), flags, head[4], []))
+        elif entry and sections:
+            kind, first, last = ('snapshot', entry[1], entry[1]) if entry[1] else ('log', entry[2], entry[3])
+            sections[-1].entries.append(Entry(kind, int(first), int(last), int(entry[4]), entry[5], int(entry[6])))
+        else:
+            raise ValueError('the manifest has the line %r' % line)
+    if manifest_text(sections) != data:
+        raise ValueError('the manifest is not written in its one form or has a wrong last line')
+    return sections
+
+
+def runs(entries):
+    out = []
+    end = 0
+    for entry in entries:
+        if entry.first > end:
+            out.append([])
+        out[-1].append(entry)
+        end = max(end, entry_end(entry))
+    return out
+
+
+def check_manifest(sections):
+    epochs = [s.epoch for s in sections]
+    forgets = [e.forget for s in sections for e in s.entries]
+    covered = {e.forget for s in sections for e in s.entries if e.kind == 'snapshot'}
+    if bytes(16) in epochs or len(set(epochs)) != len(epochs):
+        raise ValueError('an epoch is empty or listed twice')
+    if any(s.state == 'open' for s in sections[:-1]) or not all(s.entries for s in sections):
+        raise ValueError('an older epoch is open or an epoch has no entry')
+    if forgets != sorted(forgets) or forgets and covered != {forgets[0]}:
+        raise ValueError('the forget numbers fall or a snapshot has another one')
+    for s in sections:
+        order = [(e.first, e.kind == 'log') for e in s.entries]
+        logs = [e for e in s.entries if e.kind == 'log']
+        if s.flags == 0 or not (s.flags or 0) & OWNERS and any(e.forget for e in s.entries):
+            raise ValueError('an epoch has impossible flags or a forget number without owners')
+        if order != sorted(set(order)) or any(e.last < e.first for e in logs) or any(a.last >= b.first for a, b in zip(logs, logs[1:])):
+            raise ValueError('the entries are not in order or overlap')
+        for run in runs(s.entries):
+            if run[0].kind == 'log' and (len(run) < 2 or run[1].kind == 'log' or run[1].first > run[0].last):
+                raise ValueError('nothing can be restored from the log at position %d' % run[0].first)
+
+
+class Target:
+    def __init__(self, folder):
+        self.folder = Path(folder)
+        self.sections = parse_manifest((self.folder / SHIP_MANIFEST).read_bytes())
+        check_manifest(self.sections)
+
+    def objects(self):
+        return [(s, e, self.folder / object_name(s.epoch, e)) for s in self.sections for e in s.entries]
+
+    def ranges(self):
+        return [(s.epoch, next(e.first for e in run if e.kind == 'snapshot'), max(map(entry_end, run))) for s in self.sections for run in runs(s.entries)]
+
+    def store(self):
+        put_file(self.folder / SHIP_MANIFEST, manifest_text(self.sections))
+
+
+def write_target(folder, epoch, flags, objects, state='open'):
+    entries = []
+    for kind, first, last, forget, data in objects:
+        entries.append(Entry(kind, first, last, len(data), hashlib.sha256(data).hexdigest(), forget))
+        put_file(folder / object_name(epoch, entries[-1]), data)
+    put_file(folder / SHIP_MANIFEST, manifest_text([Section(epoch, flags, state, entries)]))
 
 
 def build_reader(folder):

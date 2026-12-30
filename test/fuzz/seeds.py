@@ -36,6 +36,22 @@ def snapshot_fields(*fields):
     return b"REDIS0012" + b"".join(b"\xfa" + bytes([len(name)]) + name + bytes([len(value)]) + value for name, value in fields)
 
 
+def ship_manifest(*lines, mode=0):
+    return bytes([mode]) + b"".join(line.encode() + b"\n" for line in ("eski-ship 1", *lines))
+
+
+def ship_epoch(number, state="open", version=2, flags=3):
+    return "epoch %032x version %d flags %d state %s" % (number, version, flags, state)
+
+
+def ship_snapshot(position, forget=0, size=500):
+    return "snapshot %d size %d sha256 %s forget %d" % (position, size, "1" * 64, forget)
+
+
+def ship_log(first, last, forget=0, size=9000):
+    return "log %d %d size %d sha256 %s forget %d" % (first, last, size, "2" * 64, forget)
+
+
 def log_files(*files, mode=0):
     return bytes([mode]) + b"".join(struct.pack("<H", len(f)) + f for f in files)
 
@@ -145,6 +161,17 @@ SEEDS = {
         b"\x00" + log_anchor(2, 3, 1 << 40, log_scope(3, 2, [b"U", b"S"])),
         b"\x01" + snapshot_fields((b"redis-ver", b"7.4.11"), (b"aof-base", b"1"), (b"eski-change-anchor", log_anchor(1, 0, 1))) + b"\xff",
     ],
+    "ship": [
+        ship_manifest(),
+        ship_manifest(ship_epoch(1), ship_snapshot(1), ship_log(1, 40), ship_log(41, 60), mode=2),
+        ship_manifest(ship_epoch(1, "ended", 1, 0), ship_snapshot(1), ship_log(1, 9),
+                      ship_epoch(2), ship_snapshot(1), ship_log(1, 10), ship_snapshot(5), ship_log(11, 20), mode=6),
+        ship_manifest(ship_epoch(1, "lost"), ship_log(3, 20), ship_snapshot(9), ship_log(21, 30, 4), mode=20),
+        ship_manifest(ship_epoch(1), ship_snapshot(1), ship_log(1, 10), ship_snapshot(20), ship_log(20, 30), ship_snapshot(31)),
+        ship_manifest(ship_epoch(1), ship_snapshot(1), ship_log(1, 10), ship_log(11, 12, 1), ship_log(13, 15, 1), ship_log(16, 20, 2), mode=4),
+        ship_manifest(ship_epoch(1), ship_log(1, (1 << 64) - 2), ship_snapshot((1 << 64) - 2)),
+        ship_manifest(ship_epoch(1), ship_snapshot(1), mode=1),
+    ],
 }
 
 DICTIONARIES = {
@@ -163,4 +190,6 @@ DICTIONARIES = {
     "changelog": [b"ESKICE01", b"ESKICE02", b"ESKICE03", b"ESKICS01", b"ESKICS02", b"ESKICS03", b"CLF1", EPOCH, b"\x01\x00\x00\x00",
                   b"\x14\x00\x00\x00", b"\xff\xff\xff\xff", b"\x01\x01\x00\x00", b"\x01U", b"\x01S", b"\x03WEB",
                   b"REDIS0012", b"\xfa\x12eski-change-anchor", b"\xc3"],
+    "ship": [b"eski-ship 1\n", b"eski-ship 2\n", b"epoch ", b" version ", b" flags ", b" state ", b"open\n", b"ended\n", b"lost\n",
+             b"snapshot ", b"log ", b" size ", b" sha256 ", b" forget ", b"end ", b"1" * 32, b"2" * 64, b"18446744073709551614"],
 }

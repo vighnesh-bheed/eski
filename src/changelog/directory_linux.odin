@@ -75,7 +75,6 @@ dirfd :: proc(state: rawptr) -> linux.Fd {
 	return (^Directory)(state).fd
 }
 
-@(private)
 os_status :: proc(err: linux.Errno) -> Status {
 	if err == .NONE {
 		return .Ok
@@ -83,7 +82,6 @@ os_status :: proc(err: linux.Errno) -> Status {
 	return .Missing if err == .ENOENT else .IO
 }
 
-@(private)
 private_file :: proc(fd: linux.Fd) -> bool {
 	st: linux.Stat
 	return linux.fstat(fd, &st) == .NONE && st.mode & linux.S_IFMT == linux.S_IFREG &&
@@ -320,7 +318,6 @@ directory_truncate :: proc(state: rawptr, file: File, size: i64) -> Status {
 	}
 }
 
-@(private)
 sync_fd :: proc(fd: linux.Fd) -> Status {
 	for {
 		err := linux.fsync(fd)

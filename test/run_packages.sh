@@ -126,7 +126,7 @@ work=""
 
 test_dirs() {
 	local root
-	for root in src test; do
+	for root in src test tools; do
 		if [ -d "$root" ]; then
 			find "$root" -name '.*' -prune -o -type f -name '*_test.odin' -print | sed 's|/[^/]*$||'
 		fi
@@ -326,7 +326,7 @@ items() {
 
 fuzz_items() {
 	local target
-	for target in resp query json jsonpath vfilter snapshot changelog; do
+	for target in resp query json jsonpath vfilter snapshot changelog ship; do
 		item fuzz "$target" test/fuzz/fuzz.py driver --target "$target" --runs "$((100000 * fuzz_scale))" --seed "${ESKI_FUZZ_SEED:-1}"
 	done
 	for target in memcached expression restore restore-sanitized aof snapshot-file; do
@@ -439,6 +439,7 @@ driver_items() {
 	script_item "kill-matrix" "test/compatibility/kill_matrix.py" --server "$driver_binary"
 	script_item "change-log-coordinator" "test/compatibility/change_log.py" --server "$driver_binary" --keyspace-threads 0
 	script_item "change-log-workers" "test/compatibility/change_log.py" --server "$driver_binary" --keyspace-threads 2 PlainServer
+	script_item "change-log-ship" "test/compatibility/change_log_ship.py" --server "$driver_binary" --keyspace-threads 0
 	script_item "expiry-log-bytes" "test/compatibility/expiry_log_bytes.py" --server "$driver_binary"
 	script_item "expiry-log-bytes-sealed" "test/compatibility/expiry_log_bytes.py" --server "$driver_binary" --sealed
 	script_item "encryption" "test/compatibility/encryption.py" --server "$driver_binary" --keyspace-threads 0

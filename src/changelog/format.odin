@@ -52,7 +52,6 @@ FRAME_HEADER_SIZE :: 28
 @(private)
 EPOCH_HEADER_SIZE :: 28
 
-@(private)
 SCOPED_EPOCH_SIZE :: 32
 
 @(private)
@@ -115,7 +114,6 @@ magic_version :: proc(data: []u8, magics: ^[Version]string) -> (Version, Status)
 	return .Plain, .Unsupported if numbered && text[:MAGIC_SIZE - 2] == magics[.Plain][:MAGIC_SIZE - 2] else .Corrupt
 }
 
-@(private)
 encode_epoch :: proc(info: Epoch_Info, out: ^[SCOPED_EPOCH_SIZE]u8) -> []u8 {
 	out^ = {}
 	copy(out[:MAGIC_SIZE], EPOCH_MAGIC[info.version])
