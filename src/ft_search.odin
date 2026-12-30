@@ -55,6 +55,7 @@ Search_Row :: struct {
 	key:       string,
 	scope:     ow.Scope,
 	id:        u32,
+	part:      u32,
 	score:     f64,
 	nearest:   f64,
 	values:    [dynamic]Search_Distance,
@@ -65,6 +66,8 @@ Search_Row :: struct {
 	resolved:  bool,
 	packed:    bool,
 }
+
+#assert(offset_of(Search_Row, score) == offset_of(Search_Row, id) + 8)
 
 Search_Sort_Kind :: enum {
 	Score,
@@ -399,7 +402,7 @@ search_collect :: proc(c: ^Conn, view: ^Search_Query_View, parsed: ^fq.Parsed, o
 			stored.numbers = nil
 			for hit, at in hits {
 				doc := dt.get(&data.docs, hit.doc)
-				row := Search_Row{key = doc.key, scope = scope, id = hit.doc}
+				row := Search_Row{key = doc.key, scope = scope, id = hit.doc, part = u32(ordinal)}
 				row.sort = search_row_sort_value(&row, pick.sort^, pick.now, &stored)
 				if !row.sort.present || row.sort.number != hit.score {
 					fi.result_destroy(&result)
@@ -434,7 +437,7 @@ search_collect :: proc(c: ^Conn, view: ^Search_Query_View, parsed: ^fq.Parsed, o
 		reserve(&found, min(len(found) + len(hits), pick.keep) if pick != nil else len(found) + len(hits))
 		for hit in hits {
 			doc := dt.get(&data.docs, hit.doc)
-			row := Search_Row{key = doc.key, scope = scope, id = hit.doc, score = hit.score, nearest = hit.distance}
+			row := Search_Row{key = doc.key, scope = scope, id = hit.doc, part = u32(ordinal), score = hit.score, nearest = hit.distance}
 			if result.knn {
 				search_add_distance(&row, result.knn_alias, hit.distance)
 			}

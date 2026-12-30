@@ -248,17 +248,17 @@ class AuditedWriters(search.Writers):
     pass
 
 
-def build(odin, define, out):
+def build(odin, defines, out):
     flags = DEBUG_BUILD.search((ROOT / 'build.sh').read_text())
     if not flags:
         raise SystemExit('build.sh does not show the flags of its debug build where they were')
-    subprocess.run([odin, 'build', 'src', *flags.group(1).split(), '-thread-count:2', '-define:%s=true' % define, '-out:' + str(out)],
+    subprocess.run([odin, 'build', 'src', *flags.group(1).split(), '-thread-count:2', *['-define:%s=true' % name for name in defines], '-out:' + str(out)],
                    check=True, cwd=ROOT, timeout=1800)
     return out
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description='Search jobs held inside a query, and search replies on a server that repeats every job on the coordinator; builds both servers.')
+    parser = argparse.ArgumentParser(description='Search jobs held inside a query, and search replies on a server that repeats every job on the coordinator and compares every kept value with its document; builds both servers.')
     parser.add_argument('--odin', default=os.environ.get('ODIN') or shutil.which('odin') or str(Path.home() / 'odin/current/odin'))
     parser.add_argument('--seed', type=int, default=0, help='seed of the corpus; printed again when a case fails')
     parser.add_argument('--ports', default=os.environ.get('ESKI_SEARCH_PORTS', ''), help='inclusive port range such as 7100-7199; default: ESKI_SEARCH_PORTS, otherwise any free port')
@@ -273,8 +273,8 @@ def main(argv=None):
     for tool in ('tools/build_lua.sh', 'tools/build_diagnostics.sh'):
         subprocess.run(['bash', tool, 'release'], check=True, cwd=ROOT, stdout=subprocess.DEVNULL, timeout=600)
     with tempfile.TemporaryDirectory(prefix='eski-search-gate-') as scratch:
-        Gate.binary = Held.binary = HeldScoped.binary = build(args.odin, 'ESKI_SEARCH_GATE', Path(scratch) / 'eski-gate')
-        Gate.audit = AuditedPairs.binary = AuditedWriters.binary = build(args.odin, 'SEARCH_JOB_AUDIT', Path(scratch) / 'eski-audit')
+        Gate.binary = Held.binary = HeldScoped.binary = build(args.odin, ('ESKI_SEARCH_GATE',), Path(scratch) / 'eski-gate')
+        Gate.audit = AuditedPairs.binary = AuditedWriters.binary = build(args.odin, ('SEARCH_JOB_AUDIT', 'SEARCH_LIVENESS_AUDIT'), Path(scratch) / 'eski-audit')
         return search.run(suite, args.timeout)
 
 

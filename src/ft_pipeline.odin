@@ -203,7 +203,7 @@ ft_load_value :: proc(row: ^FT_Row, col: FT_Column, now: u64, memo: ^FT_Fold_Mem
 FT_Hash_Load :: struct {
 	col:    FT_Column,
 	column: ^FT_Number_Column,
-	stored: ^fi.Sorted_Column,
+	stored: []^fi.Sorted_Column,
 }
 
 ft_pipeline_load :: proc(rows: []FT_Row, step: ^FT_Pipeline_Step, schema: map[string]FT_Column, known: ^map[string]bool, now: u64, on_json := false, dialect := 2, expand := false, cols: ^FT_Columns = nil) {
@@ -234,7 +234,7 @@ ft_pipeline_load :: proc(rows: []FT_Row, step: ^FT_Pipeline_Step, schema: map[st
 			col.fold = false
 			loads[i].col = col
 			if !step.all {
-				loads[i].stored = ft_stored_column(cols, col)
+				loads[i].stored = ft_stored_columns(cols, col)
 				if loads[i].stored == nil {
 					loads[i].column = ft_number_column(cols, rows, col)
 				}
@@ -276,7 +276,7 @@ ft_pipeline_load :: proc(rows: []FT_Row, step: ^FT_Pipeline_Step, schema: map[st
 					continue
 				}
 				held := false
-				if stored := loads[i].stored; stored != nil {
+				if stored := ft_stored_at(loads[i].stored, row.doc.part); stored != nil {
 					kept, state := ft_stored_value(stored, row.doc.id, false)
 					ft_stored_audit(&row, loads[i].col, now, kept, state)
 					if state == .Held {
@@ -316,7 +316,7 @@ FT_Columns :: struct {
 	schema, sortable: map[string]FT_Column,
 	grouped, on_json: bool,
 	now: u64,
-	data: ^fi.Index,
+	parts: []^fi.Index,
 	numbers: []FT_Number_Column,
 }
 
@@ -336,13 +336,13 @@ ft_pipeline_property :: proc(cols: ^FT_Columns, rows: []FT_Row, name: string, us
 	if exists && !cols.grouped {
 		cols.known[name] = true
 		source := search_json_source(col.source)
-		stored := ft_stored_column(cols, col)
-		column := ft_number_column(cols, rows, col) if stored == nil else nil
-		ahead := stored == nil && column == nil && !cols.on_json && col.source != "__key" && ft_documents_ahead()
+		columns := ft_stored_columns(cols, col)
+		column := ft_number_column(cols, rows, col) if columns == nil else nil
+		ahead := columns == nil && column == nil && !cols.on_json && col.source != "__key" && ft_documents_ahead()
 		folds: FT_Fold_Memo
 		memo := &folds if col.fold && !search_order_whole() else nil
 		for &row, at in rows {
-			if stored != nil {
+			if stored := ft_stored_at(columns, row.doc.part); stored != nil {
 				kept, state := ft_stored_value(stored, row.doc.id, col.fold)
 				ft_stored_audit(&row, col, cols.now, kept, state)
 				if state == .Held {
@@ -618,9 +618,9 @@ ft_collect_finish :: proc(r: ^FT_Reducer, rows: []FT_Row) -> FT_Value {
 	return out[:]
 }
 
-ft_pipeline_run :: proc(index: ^Search_Index, pipeline: ^FT_Pipeline, input: []FT_Row, known: map[string]bool, state: ^Search_Query_State, hybrid: bool, profile: ^Search_Profile = nil, data: ^fi.Index = nil, backing := -1, from := 0) -> (FT_Pipeline_Result, string) {
+ft_pipeline_run :: proc(index: ^Search_Index, pipeline: ^FT_Pipeline, input: []FT_Row, known: map[string]bool, state: ^Search_Query_State, hybrid: bool, profile: ^Search_Profile = nil, parts: []^fi.Index = nil, backing := -1, from := 0) -> (FT_Pipeline_Result, string) {
 	rows := input
-	cols := FT_Columns{known = known, schema = ft_schema_columns(index, false), sortable = ft_schema_columns(index, true), now = state.now, on_json = index.spec.on_json, data = data}
+	cols := FT_Columns{known = known, schema = ft_schema_columns(index, false), sortable = ft_schema_columns(index, true), now = state.now, on_json = index.spec.on_json, parts = parts}
 	backing_count := len(rows) if backing < 0 else backing
 	result := FT_Pipeline_Result{rows = rows, total = backing_count, expand = pipeline.expand}
 	limit := false

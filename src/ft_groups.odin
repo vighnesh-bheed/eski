@@ -81,8 +81,9 @@ ft_direct_bound :: proc "contextless" (bound: []FT_Direct_Binding, name: string)
 
 @(private = "file")
 ft_direct_complete :: proc(cols: ^FT_Columns, col: FT_Column) -> ^fi.Sorted_Column {
-	stored := ft_stored_column(cols, col)
-	if stored == nil || stored.absent != 0 || !fi.sorted_complete(cols.data, stored) {
+	data := cols.parts[0]
+	stored := ft_stored_column(data, col)
+	if stored == nil || stored.absent != 0 || !fi.sorted_complete(data, stored) {
 		return nil
 	}
 	return stored
@@ -150,7 +151,8 @@ ft_direct_plan :: proc(index: ^Search_Index, pipeline: ^FT_Pipeline, data: ^fi.I
 	if !options.unscored || options.track_matches || options.explain_scores || search_order_whole() {
 		return
 	}
-	cols := FT_Columns{data = data, on_json = index.spec.on_json, schema = ft_schema_columns(index, false), sortable = ft_schema_columns(index, true)}
+	parts := [1]^fi.Index{data}
+	cols := FT_Columns{parts = parts[:], on_json = index.spec.on_json, schema = ft_schema_columns(index, false), sortable = ft_schema_columns(index, true)}
 	bound := make([dynamic]FT_Direct_Binding, context.temp_allocator)
 	at := 0
 	for at < len(pipeline.steps) && pipeline.steps[at].kind != .Group {

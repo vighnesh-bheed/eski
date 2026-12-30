@@ -24,11 +24,12 @@ FT_Number_Column :: struct {
 }
 
 ft_number_column :: proc(cols: ^FT_Columns, rows: []FT_Row, col: FT_Column) -> ^FT_Number_Column {
-	if cols == nil || cols.data == nil || cols.grouped || cols.on_json || !col.numeric || col.ordinal <= 0 || col.source == "__key" || search_order_whole() {
+	if labels_on || cols == nil || len(cols.parts) != 1 || cols.grouped || cols.on_json || !col.numeric || col.ordinal <= 0 || col.source == "__key" || search_order_whole() {
 		return nil
 	}
-	fields := cols.data.definition.fields
-	if col.ordinal > len(fields) || col.ordinal > len(cols.data.slots) {
+	data := cols.parts[0]
+	fields := data.definition.fields
+	if col.ordinal > len(fields) || col.ordinal > len(data.slots) {
 		return nil
 	}
 	field := &fields[col.ordinal - 1]
@@ -36,12 +37,12 @@ ft_number_column :: proc(cols: ^FT_Columns, rows: []FT_Row, col: FT_Column) -> ^
 		return nil
 	}
 	if cols.numbers == nil {
-		cols.numbers = make([]FT_Number_Column, len(cols.data.slots), context.temp_allocator)
+		cols.numbers = make([]FT_Number_Column, len(data.slots), context.temp_allocator)
 	}
 	column := &cols.numbers[col.ordinal - 1]
 	if !column.tried {
 		column.tried = true
-		ft_number_column_build(column, cols.data.slots[col.ordinal - 1].numbers, rows)
+		ft_number_column_build(column, data.slots[col.ordinal - 1].numbers, rows)
 	}
 	return column if column.usable else nil
 }
@@ -110,19 +111,37 @@ FT_Stored_State :: enum u8 {
 	Held,
 }
 
-ft_stored_column :: proc(cols: ^FT_Columns, col: FT_Column) -> ^fi.Sorted_Column {
-	if cols == nil || cols.data == nil || cols.grouped || cols.on_json || col.ordinal <= 0 || col.source == "__key" || search_order_whole() {
+ft_stored_column :: proc(data: ^fi.Index, col: FT_Column) -> ^fi.Sorted_Column {
+	if data == nil || data.sorted == nil || col.ordinal <= 0 || col.ordinal > len(data.definition.fields) || col.source == "__key" {
 		return nil
 	}
-	fields := cols.data.definition.fields
-	if col.ordinal > len(fields) {
-		return nil
-	}
-	field := &fields[col.ordinal - 1]
+	field := &data.definition.fields[col.ordinal - 1]
 	if field.source != col.source || (field.kind == .Numeric) != col.numeric {
 		return nil
 	}
-	return fi.sorted_column(cols.data, col.ordinal - 1)
+	return fi.sorted_column(data, col.ordinal - 1)
+}
+
+ft_stored_columns :: proc(cols: ^FT_Columns, col: FT_Column) -> []^fi.Sorted_Column {
+	if cols == nil || cols.grouped || cols.on_json || search_order_whole() {
+		return nil
+	}
+	columns: []^fi.Sorted_Column
+	for data, i in cols.parts {
+		stored := ft_stored_column(data, col)
+		if stored == nil {
+			continue
+		}
+		if columns == nil {
+			columns = make([]^fi.Sorted_Column, len(cols.parts), context.temp_allocator)
+		}
+		columns[i] = stored
+	}
+	return columns
+}
+
+ft_stored_at :: #force_inline proc "contextless" (columns: []^fi.Sorted_Column, part: u32) -> ^fi.Sorted_Column #no_bounds_check {
+	return columns[part] if int(part) < len(columns) else nil
 }
 
 ft_stored_value :: #force_inline proc "contextless" (column: ^fi.Sorted_Column, id: u32, fold: bool) -> (value: FT_Value, state: FT_Stored_State) {

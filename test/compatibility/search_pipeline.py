@@ -399,6 +399,48 @@ class SearchPipeline(unittest.TestCase):
         result = agg(pair, 'LOAD', 1, '@__key', 'SORTBY', 1, '@__key', scope=alice, query='fox')
         self.assertEqual(result, [3, [b'__key', b'doc:a'], [b'__key', b'doc:o'], [b'__key', b'doc:z']])
 
+    def test_scoped_aggregates_read_the_sortable_values_of_the_visible_copies(self):
+        long = 'L' * 300
+        for mode in ('labels', 'owners', 'both'):
+            with self.subTest(mode=mode):
+                _, c = self.server(mode)
+                low = sl.at(mode, 'U' if mode != 'owners' else 'UNCLASSIFIED')
+                high, apart = {
+                    'labels': (sl.at(mode, 'S//A'), sl.at(mode, 'S//B')),
+                    'owners': (sl.at(mode, 'UNCLASSIFIED', 'alice'), sl.at(mode, 'UNCLASSIFIED', 'bob')),
+                    'both': (sl.at(mode, 'C', 'alice'), sl.at(mode, 'C', 'bob')),
+                }[mode]
+                c.call(*low, 'FT.CREATE', 'values', 'PREFIX', 1, 'v:', 'SCHEMA', 'g', 'TAG', 'SORTABLE', 'UNF',
+                       'n', 'NUMERIC', 'SORTABLE', 's', 'TEXT', 'SORTABLE', 'UNF', 'NOINDEX')
+                for scope, number in ((high, 100), (apart, 1000)):
+                    c.call(*scope, 'HSET', 'v:both', 'g', 'upper', 'n', number, 's', 'Upper')
+                    c.call(*scope, 'HSET', 'v:%d' % number, 'g', 'own', 'n', number + 1, 's', long)
+                    c.call(*scope, 'SET', 'v:shadow', 'plain')
+                c.call(*low, 'HSET', 'v:both', 'g', 'lower', 'n', 1, 's', 'Lower')
+                c.call(*low, 'HSET', 'v:low', 'g', 'lower', 'n', 2)
+                c.call(*low, 'HSET', 'v:shadow', 'g', 'lower', 'n', 4, 's', 'Shadowed')
+
+                def rows(scope, *pipeline):
+                    return sorted(sorted(pairs(row).items()) for row in agg(c, *pipeline, index='values', scope=scope)[1:])
+
+                loaded = 'LOAD', 4, '@__key', '@g', '@n', '@s', 'SORTBY', 2, '@n', 'ASC'
+                expected = {
+                    low: [('v:both', 'lower', 1, 'Lower'), ('v:low', 'lower', 2, None), ('v:shadow', 'lower', 4, 'Shadowed')],
+                    high: [('v:both', 'upper', 100, 'Upper'), ('v:low', 'lower', 2, None), ('v:100', 'own', 101, long)],
+                    apart: [('v:both', 'upper', 1000, 'Upper'), ('v:low', 'lower', 2, None), ('v:1000', 'own', 1001, long)],
+                }
+                for scope, documents in expected.items():
+                    want = sorted(sorted((name.encode(), str(value).encode()) for name, value in zip(('__key', 'g', 'n', 's'), row) if value is not None)
+                                  for row in documents)
+                    self.assertEqual(rows(scope, *loaded), want)
+                    sums = {}
+                    for _, group, number, _ in documents:
+                        sums[group] = sums.get(group, 0) + number
+                    self.assertEqual(rows(scope, 'GROUPBY', 1, '@g', 'REDUCE', 'SUM', 1, '@n', 'AS', 'sum'),
+                                     sorted([(b'g', group.encode()), (b'sum', str(total).encode())] for group, total in sums.items()))
+                    ordered = agg(c, *loaded, index='values', scope=scope)[1:]
+                    self.assertEqual([int(pairs(row)[b'n']) for row in ordered], sorted(row[2] for row in documents))
+
     def test_idle_cursor_reaping_and_capacity(self):
         _, c = self.server()
         corpus(c)

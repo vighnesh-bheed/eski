@@ -254,7 +254,7 @@ ft_hybrid_collect_vector :: proc(c: ^Conn, view: ^Search_Query_View, req: ^FT_Hy
 		for hit in found {
 			doc := dt.get(&data.docs, hit.doc)
 			append(&out, Search_Row{
-				key = doc.key, scope = view.state.scopes[data], id = hit.doc,
+				key = doc.key, scope = view.state.scopes[data], id = hit.doc, part = u32(ordinal),
 				nearest = hit.distance, score = fi.vector_similarity(metric, hit.distance), sort = {true, hit.distance, ""},
 			})
 		}

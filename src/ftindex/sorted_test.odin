@@ -5,8 +5,11 @@ import "core:strings"
 import "core:testing"
 import "../doctable"
 import "../text"
+import vt "../vsettype"
 
 SORTED_TEST_SEED :: 20261124
+
+SORTED_FIXED_EXCESS :: 1024
 
 Sorted_Model :: struct {
 	g, s, n, k: string,
@@ -97,6 +100,16 @@ sorted_check :: proc(t: ^testing.T, ix: ^Index, model: ^map[string]Sorted_Model,
 	testing.expect_value(t, tags.known, live - long, loc = loc)
 	testing.expect_value(t, sorted_complete(ix, tags), long == 0, loc = loc)
 	testing.expect_value(t, sorted_complete(ix, sorted_column(ix, 3)), true, loc = loc)
+	charged := 0
+	for &c in ix.sorted.columns {
+		for &entry in c.entries {
+			if entry.refs != 0 {
+				charged += 256 + 4 * len(entry.raw)
+			}
+		}
+	}
+	testing.expect_value(t, ix.sorted.values, charged, loc = loc)
+	testing.expect_value(t, sorted_charge(ix, live), charged + 4 * 16 * live, loc = loc)
 	return true
 }
 
@@ -215,6 +228,93 @@ sorted_store_follows_every_write :: proc(t: ^testing.T) {
 		}
 		testing.expect_value(t, len(c.table), 0)
 	}
+	testing.expect_value(t, ix.sorted.values, 0)
+	testing.expect_value(t, sorted_charge(&ix, 0), 0)
 	pages, texts := sorted_bytes(&ix)
 	testing.expect(t, pages >= 0 && texts >= 0)
+}
+
+Sorted_Shape :: struct {
+	name:    string,
+	kind:    Field_Kind,
+	fields:  int,
+	docs:    int,
+	covered: int,
+	value:   proc(i: int) -> string,
+}
+
+sorted_shape_short :: proc(i: int) -> string {
+	return fmt.tprintf("A%X", i)
+}
+
+sorted_shape_long :: proc(i: int) -> string {
+	return fmt.tprintf("%s%08d", strings.repeat("\u023a", (SORTED_TEXT_MAX - 8) / 2, context.temp_allocator), i)
+}
+
+sorted_shape_shared :: proc(i: int) -> string {
+	return "Red"
+}
+
+sorted_shape_number :: proc(i: int) -> string {
+	return fmt.tprintf("%d", i)
+}
+
+sorted_shape_follow :: proc(t: ^testing.T, shape: ^Sorted_Shape) {
+	names := make([]string, shape.fields)
+	fields := make([]Field, shape.fields)
+	values := make([]Value, shape.fields)
+	defer {
+		for name in names {
+			delete(name)
+		}
+		delete(names)
+		delete(fields)
+		delete(values)
+	}
+	for &name, i in names {
+		name = fmt.aprintf("f%d", i)
+		fields[i] = field_default(name, shape.kind)
+		fields[i].sortable, fields[i].no_index = true, true
+	}
+	ledger: vt.Ledger
+	charge := vt.Charge{root = &ledger}
+	ix: Index
+	if !testing.expectf(t, init(&ix, definition_default(fields), scoped = true, sorted = vt.charge_allocator(&charge)) == .None, "%s: the index was not made", shape.name) {
+		return
+	}
+	for i in 0 ..< shape.docs {
+		held := shape.value(i) if shape.value != nil else ""
+		for &value, at in values {
+			value = {names[at], held}
+		}
+		_, err := add(&ix, fmt.tprintf("d:%d", i), values if shape.value != nil else nil)
+		if !testing.expectf(t, err == .None, "%s: document %d answered %v", shape.name, i, err) {
+			break
+		}
+		real := charge.bytes - vt.usable_size(ix.sorted) - vt.usable_size(raw_data(ix.sorted.fold))
+		excess := real - sorted_charge(&ix, i + 1)
+		allowed := shape.fields * SORTED_FIXED_EXCESS if i + 1 < shape.covered else 0
+		if !testing.expectf(t, excess <= allowed, "%s: %d documents hold %d bytes, %d above the charge", shape.name, i + 1, real, excess) {
+			break
+		}
+		free_all(context.temp_allocator)
+	}
+	destroy(&ix)
+	testing.expect_value(t, charge.bytes, 0)
+}
+
+@(test)
+sorted_charge_covers_a_dense_store :: proc(t: ^testing.T) {
+	shapes := [?]Sorted_Shape {
+		{"short values", .Tag, 1, 4200, 16, sorted_shape_short},
+		{"long values", .Text, 1, 1100, 16, sorted_shape_long},
+		{"one value", .Tag, 1, 4200, 128, sorted_shape_shared},
+		{"no value", .Text, 1, 4200, 128, nil},
+		{"numbers", .Numeric, 1, 4200, 640, sorted_shape_number},
+		{"many tag fields", .Tag, 60, 400, 16, sorted_shape_short},
+		{"many number fields", .Numeric, 60, 700, 640, sorted_shape_number},
+	}
+	for &shape in shapes {
+		sorted_shape_follow(t, &shape)
+	}
 }

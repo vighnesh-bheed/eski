@@ -19,9 +19,8 @@ SCOPED_KEYS :: SEARCH_THREAD_MIN_DOCUMENTS + 32
 SCOPED_ROUNDS :: 200
 
 @(private = "file")
-SCOPED_ARGUMENTS :: 64
+SCOPED_ARGUMENTS :: 256
 
-@(private = "file")
 Scoped_Mode :: enum {
 	Labels,
 	Owners,
@@ -38,13 +37,11 @@ Scoped_Event :: enum {
 	Document_Lapsed,
 }
 
-@(private = "file")
 Scoped_Place :: struct {
 	label: string,
 	owner: string,
 }
 
-@(private = "file")
 Scoped_Kept :: struct {
 	labels:   bool,
 	owners:   bool,
@@ -55,7 +52,6 @@ Scoped_Kept :: struct {
 	count:    int,
 }
 
-@(private = "file")
 Scoped_Test :: struct {
 	using job: Job_Test,
 	mode:      Scoped_Mode,
@@ -67,21 +63,18 @@ Scoped_Test :: struct {
 	moved:     int,
 }
 
-@(private = "file")
 scoped_places := [Scoped_Mode][]Scoped_Place{
 	.Labels = {{"S//A", ""}, {"C//A", ""}, {"C//B", ""}, {"C", ""}, {"U", ""}},
 	.Owners = {{"", "u2"}, {"", "u1"}, {"", ""}},
 	.Both   = {{"S", "u1"}, {"C", "u1"}, {"C", "u2"}, {"U", "u1"}, {"C", ""}, {"U", ""}},
 }
 
-@(private = "file")
 scoped_readers := [Scoped_Mode][]Scoped_Place{
 	.Labels = {{"C//A", ""}, {"S//A/B", ""}, {"C", ""}},
 	.Owners = {{"", "u1"}, {"", ""}},
 	.Both   = {{"C", "u1"}, {"S", "u1"}, {"C", ""}},
 }
 
-@(private = "file")
 scoped_hidden := [Scoped_Mode]Scoped_Place{
 	.Labels = {"C//B", ""},
 	.Owners = {"", "u2"},
@@ -142,7 +135,6 @@ scoped_headed :: proc(s: ^Scoped_Test, place: Scoped_Place, args: []string) -> [
 	return out[:]
 }
 
-@(private = "file")
 scoped_run :: proc(s: ^Scoped_Test, place: Scoped_Place, args: ..string) -> string {
 	threads := compute_threads
 	compute_threads = 0
@@ -168,7 +160,6 @@ scoped_enter :: proc(c: ^Conn, name: string) -> bool {
 	return acl_authenticate(c, words[:], words[1], words[2])
 }
 
-@(private = "file")
 scoped_open :: proc(t: ^testing.T, s: ^Scoped_Test, mode: Scoped_Mode) -> bool {
 	if !job_begin(t, &s.job) {
 		return false
@@ -259,7 +250,6 @@ scoped_partitions_drop :: proc() {
 	clear(&label_streams)
 }
 
-@(private = "file")
 scoped_close :: proc(s: ^Scoped_Test) {
 	defer for &slot in cmd_table {
 		if slot.stats == &s.rest {

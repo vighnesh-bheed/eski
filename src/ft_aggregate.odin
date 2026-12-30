@@ -190,7 +190,7 @@ ft_aggregate_finish :: proc(c: ^Conn, p: ^FT_Aggregate_Prepared, walker: ^Search
 		}
 		rows := ft_pipeline_rows(docs[:reach], pipeline.add_scores, ft_pipeline_cells(pipeline, int(knn != nil)))
 		err: string
-		result, err = ft_pipeline_run(index, pipeline, rows, p.known, &view.state, false, c.search_profile, p.data if p.single else nil, len(docs))
+		result, err = ft_pipeline_run(index, pipeline, rows, p.known, &view.state, false, c.search_profile, view.view.indexes, len(docs))
 		if err != "" {
 			reply_error(c, err)
 			return
