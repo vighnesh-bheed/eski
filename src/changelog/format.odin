@@ -41,6 +41,7 @@ Status :: enum {
 	IO,
 	Unsupported,
 	Ended,
+	Claimed,
 }
 
 MAX_PAYLOAD :: 1 << 30
@@ -148,7 +149,6 @@ decode_epoch :: proc(data: []u8) -> (info: Epoch_Info, status: Status) {
 	return info, .Ok
 }
 
-@(private)
 encode_segment :: proc(info: Epoch_Info, position: u64, scope: []u8, out: ^[dynamic]u8) -> Status {
 	size := SEGMENT_HEADER_SIZE if info.version == .Plain else SCOPED_SEGMENT_FIXED + len(scope) + 4
 	if resize(out, size) != nil {
@@ -208,7 +208,6 @@ read_segment_header :: proc(disk: Disk, file: File, size: i64, info: Epoch_Info,
 	return SCOPED_SEGMENT_FIXED + length + 4, .Ok
 }
 
-@(private)
 encode_frame :: proc(position: u64, db: i32, payload: []u8) -> (out: [FRAME_HEADER_SIZE]u8) {
 	endian.unchecked_put_u32le(out[:4], FRAME_MAGIC)
 	endian.unchecked_put_u32le(out[4:8], u32(len(payload)))

@@ -14,6 +14,9 @@ EPOCHS_MAX :: 1024
 ENTRIES_MAX :: 5000
 
 @(private)
+LOGS_MAX :: ENTRIES_MAX - 2
+
+@(private)
 LINE_MAX :: 165
 
 #assert((ENTRIES_MAX + EPOCHS_MAX + 2) * LINE_MAX <= MANIFEST_MAX)
@@ -301,6 +304,21 @@ manifest_section :: proc(m: ^Manifest, epoch: changelog.Epoch) -> ^Section {
 section_end :: proc(section: Section) -> (next: u64) {
 	for entry in section.entries {
 		next = max(next, entry_end(entry))
+	}
+	return
+}
+
+@(private)
+since_snapshot :: proc(section: Section) -> (newest: Entry, bytes: i64, logs: int) {
+	for entry in section.entries {
+		if entry.kind == .Snapshot {
+			newest = entry
+			bytes = 0
+			logs = 0
+		} else {
+			bytes += entry.size
+			logs += 1
+		}
 	}
 	return
 }

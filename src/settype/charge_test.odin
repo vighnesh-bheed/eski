@@ -58,12 +58,16 @@ the_running_charge_of_a_set_equals_its_content :: proc(t: ^testing.T) {
 	set_max_listpack_value = 48
 	r := charge_rng_make("set charge")
 	buf: [128]u8
-	first := [1]u8{'1'}
+	first, text := [1]u8{'1'}, [1]u8{'a'}
 	s := create(first[:], 1)
 	seen: [Encoding]bool
 	popped: Popped
 	defer popped_destroy(&popped)
 	for step in 0 ..< 9000 {
+		if step == 4500 {
+			destroy(s)
+			s = create(text[:], 1)
+		}
 		seen[s.encoding] = true
 		switch charge_below(&r, 11) {
 		case 0, 1, 2, 3:

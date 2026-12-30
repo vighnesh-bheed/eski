@@ -46,6 +46,8 @@ fail :: proc(status: changelog.Status, what := "") -> ! {
 		code = 6
 	case .Ended:
 		code = 7
+	case .Claimed:
+		code = 8
 	}
 	linux.exit_group(i32(code))
 }
@@ -57,6 +59,8 @@ usage :: proc() -> ! {
 	fmt.eprintln("       eski-change-log DIRECTORY export EPOCH POSITION [COUNT]")
 	fmt.eprintln("       eski-change-log DIRECTORY continue EPOCH POSITION [COUNT]")
 	fmt.eprintln("       eski-change-log SNAPSHOT anchor")
+	fmt.eprintln("       eski-change-log DIRECTORY ship TARGET --aof-dir DIRECTORY [--aof-name NAME] [--poll-ms N]")
+	fmt.eprintln("                       [--snapshot-after-bytes N] [--retain-bytes N]")
 	fmt.eprintln("       eski-change-log TARGET restore OUT [--epoch EPOCH --position POSITION] [--snapshot-only]")
 	linux.exit_group(2)
 }
@@ -189,7 +193,7 @@ main :: proc() {
 		if len(args) != 5 && len(args) != 6 {
 			usage()
 		}
-	case "restore":
+	case "ship", "restore":
 		if len(args) < 4 {
 			usage()
 		}
@@ -199,6 +203,9 @@ main :: proc() {
 	switch command {
 	case "anchor":
 		print_anchor(args[1])
+		return
+	case "ship":
+		run_ship(args[1], args[3], args[4:])
 		return
 	case "restore":
 		run_restore(args[1], args[3], args[4:])

@@ -11,6 +11,7 @@ OWNERS = 2
 FLAGS = {'': None, 'labels': LABELLED, 'owners': OWNERS, 'both': LABELLED | OWNERS}
 PREFIX = 'eski-change-segment-'
 SUFFIX = '.log'
+SHIP_LOCK = 'eski-ship.lock'
 SHIP_MANIFEST = 'eski-ship-manifest'
 OBJECT_SUFFIX = {'snapshot': '.rdb', 'log': '.log'}
 SECTION_LINE = re.compile(r'epoch ([0-9a-f]{32}) version ([12]) flags ([0-3]) state (open|ended|lost)')
@@ -152,6 +153,18 @@ def parse_scope(data):
     if not f.done():
         raise ValueError('a scope record has bytes after its names')
     return {'flags': flags, 'forget': forget, 'levels': lists[0], 'compartments': lists[1], 'trusts': lists[2]}
+
+
+def parse_anchor(data):
+    f = Input(data, 'an anchor')
+    form, version, flags, zero = (f.number(1) for _ in range(4))
+    epoch = f.take(16)
+    position = f.number(8)
+    scope = f.take(f.number(4))
+    f.check(0)
+    if form != 1 or version not in (1, 2) or zero or not f.done() or bool(scope) != (version == 2):
+        raise ValueError('an anchor has an unknown form')
+    return epoch, flags if scope else None, position, parse_scope(scope) if scope else None
 
 
 class Segment:
@@ -301,6 +314,9 @@ class Target:
 
     def objects(self):
         return [(s, e, self.folder / object_name(s.epoch, e)) for s in self.sections for e in s.entries]
+
+    def snapshots(self):
+        return [(s.epoch, e.first) for s, e, _ in self.objects() if e.kind == 'snapshot']
 
     def ranges(self):
         return [(s.epoch, next(e.first for e in run if e.kind == 'snapshot'), max(map(entry_end, run))) for s in self.sections for run in runs(s.entries)]

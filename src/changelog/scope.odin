@@ -76,7 +76,6 @@ scope_name_valid :: proc(name: string) -> bool {
 	return word
 }
 
-@(private)
 scope_forget :: proc(scope: []u8) -> u64 {
 	return endian.unchecked_get_u64le(scope[4:12]) if len(scope) > 0 else 0
 }
