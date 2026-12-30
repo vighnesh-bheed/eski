@@ -381,6 +381,7 @@ cmd_specs := [?]Cmd_Spec {
 	{"bzpopmax", -3, {.Write, .Fast, .Blocking}, .None, 1, -2, 1, {{.Index, 1, "", 0, .Range, -2, 1, 0, {.Rw, .Access, .Delete}}}},
 	{"bzpopmin", -3, {.Write, .Fast, .Blocking}, .None, 1, -2, 1, {{.Index, 1, "", 0, .Range, -2, 1, 0, {.Rw, .Access, .Delete}}}},
 	{"changelog", -2, {}, .None, 0, 0, 0, nil},
+	{"changelog|apply", 7, {.Admin, .Noscript, .No_Multi, .Skip_Slowlog}, .None, 0, 0, 0, nil},
 	{"changelog|help", 2, {.Loading, .Stale}, .None, 0, 0, 0, nil},
 	{"changelog|position", 2, {.Admin, .Noscript, .No_Multi}, .None, 0, 0, 0, nil},
 	{"client", -2, {.Sentinel}, .None, 0, 0, 0, nil},

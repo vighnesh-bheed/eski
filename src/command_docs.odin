@@ -1181,6 +1181,21 @@ cmd_docs := [?]Cmd_Doc {
 		complexity = "Depends on subcommand.",
 	},
 	{
+		name = "changelog|apply",
+		summary = "Applies one change-log record to a read-only standby.",
+		since = "0.1.0",
+		group = .Server,
+		complexity = "O(N) where N is the work of the commands in the record.",
+		acl = {.Admin, .Slow, .Dangerous},
+		args = {
+			{name = "epoch", kind = .String},
+			{name = "position", kind = .Integer},
+			{name = "db", kind = .Integer},
+			{name = "checksum", kind = .Integer},
+			{name = "payload", kind = .String},
+		},
+	},
+	{
 		name = "changelog|help",
 		summary = "Returns helpful text about the different subcommands.",
 		since = "0.1.0",

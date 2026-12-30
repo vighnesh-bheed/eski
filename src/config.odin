@@ -635,6 +635,12 @@ config_cmd_set :: proc(c: ^Conn, argv: [][]u8) {
 			invalid = true
 			continue
 		}
+		if standby_refuses_setting(cf.name, argv[3 + i * 2]) {
+			errstr = STANDBY_SETTING
+			err_name = string(name)
+			invalid = true
+			continue
+		}
 		if pst.loading && .Deny_Loading in cf.flags && !(aof.loading && c == aof.fake && labels_on && aof_scheme_setting(name)) {
 			deny_loading = true
 			invalid = true
@@ -2721,6 +2727,7 @@ config_startup :: proc() {
 		config_fatal(0, "", "debug-hash-seed is a test setting and needs enable-debug-command set to yes or local")
 	}
 	label_scheme_startup()
+	standby_config_startup()
 	change_log_config_startup()
 	process_title_init()
 	if cfg.logfile != "" {

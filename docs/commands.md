@@ -1,8 +1,8 @@
 # Command inventory
 
-Generated from a temporary instance of the built executable using `COMMAND DOCS`, `COMMAND LIST` and `COMMAND COUNT`. The inventory contains 297 top-level commands and 423 names including subcommands. Metadata describes the protocol surface; the [command-group pages](README.md) and [conformance record](conformance.md) define implemented behavior and remaining gaps. Lua scripts, Function libraries and debugging have the scope documented in [scripting](scripting.md). Replication and clustering remain outside the node scope. Usage, compatible clients and execution limits are documented in the [search guide](search.md) and the [JSON guide](json.md).
+Generated from a temporary instance of the built executable using `COMMAND DOCS`, `COMMAND LIST` and `COMMAND COUNT`. The inventory contains 297 top-level commands and 424 names including subcommands. Metadata describes the protocol surface; the [command-group pages](README.md) and [conformance record](conformance.md) define implemented behavior and remaining gaps. Lua scripts, Function libraries and debugging have the scope documented in [scripting](scripting.md). Replication and clustering remain outside the node scope. Usage, compatible clients and execution limits are documented in the [search guide](search.md) and the [JSON guide](json.md).
 
-Regenerate with `python3 -I test/readme_tables.py`; verify with `python3 -I test/readme_tables.py --check`. Use `--server HOST:PORT` to inspect an existing instance without starting one. The canonical command-metadata SHA256 is `59d99f59d81ba0ceef50e1cd29f15be88e322a45607c7a56091a835cda15d6b4`.
+Regenerate with `python3 -I test/readme_tables.py`; verify with `python3 -I test/readme_tables.py --check`. Use `--server HOST:PORT` to inspect an existing instance without starting one. The canonical command-metadata SHA256 is `e92dc7f0dc34683619ddcac00cef266b35e56588fa8e7259cc9b873eb80a8565`.
 
 ## Bitmap
 
@@ -317,6 +317,7 @@ Regenerate with `python3 -I test/readme_tables.py`; verify with `python3 -I test
 | `BGREWRITEAOF` | — | Asynchronously rewrites the append-only file to disk. |
 | `BGSAVE` | `[SCHEDULE]` | Asynchronously saves the database(s) to disk. |
 | `CHANGELOG` | — | A container for commands about the change log. |
+| `CHANGELOG APPLY` | `<epoch> <position> <db> <checksum> <payload>` | Applies one change-log record to a read-only standby. |
 | `CHANGELOG HELP` | — | Returns helpful text about the different subcommands. |
 | `CHANGELOG POSITION` | — | Writes pending changes to the change log and returns its epoch and the position of its next record. |
 | `COMMAND` | — | Returns detailed information about all commands. |

@@ -1,6 +1,6 @@
 # Eski documentation
 
-Eski is a single-node in-memory engine with an Odin host and embedded Lua 5.1.5 C runtime. RESP clients can use its implemented command surface, and an optional second listener speaks the memcached text protocol. Lua scripts, executable Function libraries and interactive debugging are implemented. The [verification record](build-run-test.md#verification) describes executed checks, exclusions and resource limits. Dynamic module loading, replication, Sentinel and Cluster remain outside the node scope.
+Eski is a single-node in-memory engine with an Odin host and embedded Lua 5.1.5 C runtime. RESP clients can use its implemented command surface, and an optional second listener speaks the memcached text protocol. Lua scripts, executable Function libraries and interactive debugging are implemented. The [verification record](build-run-test.md#verification) describes executed checks, exclusions and resource limits. Dynamic module loading, the Redis replication protocol, Sentinel and Cluster remain outside the node scope.
 
 Start with [build, run and test](build-run-test.md) and [architecture](architecture.md). Use the [generated command reference](commands.md) for the current registry and argument metadata, [conformance](conformance.md) for recorded coverage and differences, and [benchmarks](benchmarks.md) for measured workloads and methodology.
 
@@ -34,6 +34,7 @@ Start with [build, run and test](build-run-test.md) and [architecture](architect
 | Label schemes, clearances, contexts and signed levels | [Labels](labels.md) |
 | Per-user privacy with owner ids, owner logins, quotas, forgetting a user and the operator | [Owners](owners.md) |
 | Snapshots, append-only files and payload transfer | [Persistence](persistence.md) |
+| The change log, a copy that can be restored at a position and a read-only standby | [Change log](change-log.md) |
 | Seeded simulation and native AOF restart checks | [Simulation](simulation.md) |
 | One-host correctness and benchmark workflow | [Rented run](rented-run.md) |
 | What the one-host run measures as the baseline, and its contract with the run | [Baseline measurement plan](baseline.md) |

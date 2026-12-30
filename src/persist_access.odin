@@ -271,7 +271,7 @@ access_forget_noted :: proc() -> u64 {
 		access_forget_aof_due_ms = srv.now_ms + owners_forget_aof_delay * 1000
 	}
 	access_forget_snapshot_warned = false
-	if !aof.loading && !pst.loading {
+	if standby_on || !aof.loading && !pst.loading {
 		access_forget_warn_aof()
 		access_forget_warn_snapshot()
 	}
@@ -1446,7 +1446,7 @@ access_load_finish :: proc() -> string {
 	if h.forget > access_forget_seq {
 		access_forget_seq = h.forget
 	}
-	if aof.loading {
+	if aof.loading && !standby_on {
 		access_forget_in_aof = h.forget
 	} else {
 		if ld.startup {

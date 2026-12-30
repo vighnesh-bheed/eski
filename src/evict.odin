@@ -389,7 +389,7 @@ eviction_exceeded_total_us :: proc() -> i64 {
 }
 
 perform_evictions :: proc(arriving := 0) -> Evict_Result {
-	if aof.loading || pst.loading || srv.pause_end_ms > srv.now_ms {
+	if standby_on || aof.loading || pst.loading || srv.pause_end_ms > srv.now_ms {
 		return .Ok
 	}
 	if !memory_state_over_current(arriving) {

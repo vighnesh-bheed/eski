@@ -214,7 +214,7 @@ special_mc_port := Config_Special{config_mc_port_set, config_mc_port_get, config
 special_mc_item_size := Config_Special{config_mc_item_size_set, config_mc_item_size_get, config_mc_item_size_rewrite}
 special_databases := Config_Special{config_databases_set, config_databases_get, config_databases_rewrite}
 
-CONFIG_TABLE_LEN :: 220
+CONFIG_TABLE_LEN :: 221
 
 configs: [CONFIG_TABLE_LEN]Config
 
@@ -293,6 +293,7 @@ config_table_init :: proc() {
 		{name = "change-log-dir", type = .Str, flags = {.Immutable, .Hidden, .Null_Empty}, store = &change_log_dir},
 		{name = "change-log-segment-bytes", type = .Num, flags = {.Immutable, .Hidden, .Memory}, def = 64 * 1024 * 1024, lo = 65, hi = LLONG_MAX_CFG, store = &change_log_limits.segment_bytes},
 		{name = "change-log-retain-bytes", type = .Num, flags = {.Immutable, .Hidden, .Memory}, def = 1024 * 1024 * 1024, lo = 65, hi = LLONG_MAX_CFG, store = &change_log_limits.retain_bytes},
+		{name = "change-log-standby", type = .Bool, flags = {.Immutable, .Hidden}, def = 0, store = &standby_on},
 		{name = "server-cpulist", alias = "server_cpulist", type = .Str, flags = {.Immutable, .Null_Empty}, store = &cfg.server_cpulist},
 		{name = "bio-cpulist", alias = "bio_cpulist", type = .Str, flags = {.Immutable, .Null_Empty}, store = &cfg.bio_cpulist},
 		{name = "aof-rewrite-cpulist", alias = "aof_rewrite_cpulist", type = .Str, flags = {.Immutable, .Null_Empty}, store = &cfg.aof_rewrite_cpulist},

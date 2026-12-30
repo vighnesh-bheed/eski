@@ -2394,7 +2394,7 @@ expired_key_copy :: proc(kp: ^Key_Handle, s: ^Slab) {
 }
 
 expiry_deletion_paused :: #force_inline proc "contextless" () -> bool {
-	return srv.pause_end_ms > srv.now_ms
+	return standby_on || srv.pause_end_ms > srv.now_ms
 }
 
 db_active_expire :: proc() {
