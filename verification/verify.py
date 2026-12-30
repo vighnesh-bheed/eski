@@ -10,7 +10,7 @@ os.environ.pop('DEBUGINFOD_URLS', None)
 
 ROOT = Path(__file__).resolve().parents[1]
 VERIFICATION = Path(__file__).resolve().parent
-AREAS = {'scheduling': 7, 'lifecycle': 8}
+AREAS = {'scheduling': 7, 'lifecycle': 8, 'pins': 'pins'}
 
 
 def digest(path):
@@ -22,7 +22,40 @@ def assets(package):
             if path.is_file() and not {'.build', '__pycache__'}.intersection(path.relative_to(package).parts)}
 
 
+def validate_pins(path):
+    receipt = json.loads(path.read_text())
+    if receipt.get('success') is not True or receipt.get('exhausted') is not True or receipt.get('area') != AREAS['pins']:
+        raise RuntimeError('pins: incomplete or unsuccessful verification')
+    package = VERIFICATION / 'pins'
+    if receipt.get('tool_sha256') != {str((package / filename).relative_to(ROOT)): sha for filename, sha in assets(package).items()}:
+        raise RuntimeError('pins: verification assets changed')
+    sources = receipt.get('source_sha256')
+    if not sources or any(digest(ROOT / filename) != expected for filename, expected in sources.items()):
+        raise RuntimeError('pins: missing or changed runtime sources')
+    families, invariants = receipt.get('families', {}), receipt.get('invariants', {})
+    if set(families) != {'vectors', 'search'} or set(invariants) != set(families):
+        raise RuntimeError('pins: missing protocol family')
+    totals = dict.fromkeys(('states', 'edges', 'scenarios'), 0)
+    for name, family in families.items():
+        if family.get('exhausted') is not True or not family.get('bounds'):
+            raise RuntimeError(f'pins: incomplete scenario exploration: {name}')
+        for field in totals:
+            if type(family.get(field)) is not int or family[field] <= 0:
+                raise RuntimeError(f'pins: empty exploration evidence: {name} {field}')
+            totals[field] += family[field]
+        if not invariants[name] or len(set(invariants[name])) != len(invariants[name]) or set(invariants[name]) != set(family.get('invariant_coverage', {})):
+            raise RuntimeError(f'pins: incomplete invariant inventory: {name}')
+        mutants = family.get('mutant_witnesses')
+        if not mutants or any(value.get('rejected') is not True or value.get('replayed') is not True for value in mutants.values()):
+            raise RuntimeError(f'pins: missing rejected mutation controls: {name}')
+    if any(receipt.get(field) != total for field, total in totals.items()):
+        raise RuntimeError('pins: scenario totals disagree')
+    return receipt
+
+
 def validate(name, path, server, tsan_server):
+    if name == 'pins':
+        return validate_pins(path)
     receipt = json.loads(path.read_text())
     if receipt.get('success') is not True or receipt.get('exhausted') is not True or receipt.get('area') != AREAS[name]:
         raise RuntimeError(f'{name}: incomplete or unsuccessful verification')
@@ -134,7 +167,7 @@ def main():
                    '--output', str(target), '--server', str(server)]
         if tsan_server is not None:
             command.extend(['--tsan-server', str(tsan_server)])
-        print(f'Verifying area {AREAS[name]}: {name}', flush=True)
+        print(f'Verifying {name}', flush=True)
         with (target / 'verify.log').open('w') as log:
             result = subprocess.run(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
         if result.returncode:
@@ -143,8 +176,8 @@ def main():
         receipts[name] = {'area': AREAS[name], 'states': receipt['states'], 'edges': receipt['edges'],
                           'scenarios': receipt['scenarios'], 'invariants': receipt['invariants'],
                           'receipt_sha256': digest(child_receipt), 'receipt': str(child_receipt)}
-        print(f'{name}: complete exploration and actual implementation checks passed', flush=True)
-    result = {'success': True, 'areas': sorted(AREAS[name] for name in receipts), 'projects': receipts,
+        print(f'{name}: complete exploration' + ('' if name == 'pins' else ' and actual implementation checks') + ' passed', flush=True)
+    result = {'success': True, 'areas': [AREAS[name] for name in receipts], 'projects': receipts,
               'verification_source_sha256': {str(path.relative_to(ROOT)): digest(path)
                   for path in sorted(VERIFICATION.rglob('*')) if path.is_file()
                   and not {'.build', '__pycache__'}.intersection(path.relative_to(VERIFICATION).parts)},

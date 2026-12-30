@@ -99,6 +99,7 @@ def probe_check(output):
                ESKI_LIFECYCLE_CHANGE_LOG=str(journal))
     result = run([output / 'lifecycle_probe'], output, 'actual-probe', timeout=30, env=env)
     required = ['POOL|parked_callbacks_alive|joined_before_free|resume_hooks|accepted_completed',
+                'SEARCH|joined_before_fork|pinned_until_published|repeated_after_a_write|dropped_at_shutdown',
                 'FORK|libc_atfork|four_exact_masks|child_tid_and_state_reset|change_log_detached|parent_state_retained',
                 'SHUTDOWN|queued_zero_active_one|blocked_until_release|logger_after_callback', 'LIFECYCLE|PASS']
     if not all(line in result['stdout'].splitlines() for line in required):

@@ -1,8 +1,4 @@
-import collections
 import dataclasses
-import itertools
-import json
-import time
 
 
 INVARIANTS = ['no_change_or_free_of_a_set_while_a_job_that_pinned_it_reads',
@@ -237,85 +233,6 @@ def invariants(s, scenario):
     return sorted(set(failures))
 
 
-def as_json(state):
-    return json.loads(json.dumps(dataclasses.asdict(state), default=sorted))
-
-
-def explore(scenario, mutant='', state_cap=400000, seconds=60):
-    started = time.monotonic()
-    start = initial(scenario)
-    predecessor = {start: None}
-    queue = collections.deque([start])
-    reverse = collections.defaultdict(set)
-    forward = collections.defaultdict(set)
-    coverage = collections.Counter()
-    checked = collections.Counter()
-    waiting = collections.Counter()
-    terminals = set()
-    edges = 0
-
-    def witness(state, failures):
-        trace = []
-        while predecessor[state] is not None:
-            previous, action = predecessor[state]
-            trace.append({'action': action, 'state': as_json(state)})
-            state = previous
-        return {'violations': failures, 'initial': as_json(start), 'trace': list(reversed(trace)),
-                'scenario': dataclasses.asdict(scenario), 'mutant': mutant}
-
-    while queue:
-        if len(predecessor) > state_cap or time.monotonic() - started > seconds:
-            raise AssertionError('finite exploration cap reached; exhaustive success forbidden')
-        state = queue.popleft()
-        failures = invariants(state, scenario)
-        if failures:
-            return {'exhausted': False, 'states': len(predecessor), 'edges': edges, 'counterexample': witness(state, failures)}
-        checked.update(INVARIANTS)
-        successors = steps(state, scenario, mutant)
-        if terminal(state, scenario):
-            terminals.add(state)
-        if not successors and not terminal(state, scenario):
-            return {'exhausted': False, 'states': len(predecessor), 'edges': edges,
-                    'counterexample': witness(state, ['deadlock: a writer or the pool can never proceed'])}
-        if state.coordinator[0] in ('quiesce', 'fork') and not any(name.startswith(('quiesce', 'writer', 'fork')) for name, _ in successors):
-            waiting['coordinator_waits_on_the_pool'] += 1
-        for action, successor in successors:
-            edges += 1
-            coverage[action] += 1
-            reverse[successor].add(state)
-            forward[state].add(successor)
-            if successor not in predecessor:
-                predecessor[successor] = (state, action)
-                queue.append(successor)
-    reachable = set(terminals)
-    pending = collections.deque(terminals)
-    while pending:
-        for previous in reverse[pending.popleft()]:
-            if previous not in reachable:
-                reachable.add(previous)
-                pending.append(previous)
-    if len(reachable) != len(predecessor):
-        stuck = next(state for state in predecessor if state not in reachable)
-        return {'exhausted': False, 'states': len(predecessor), 'edges': edges,
-                'counterexample': witness(stuck, ['no completion path'])}
-    indegree = {state: len(reverse[state]) for state in predecessor}
-    ready = collections.deque(state for state, degree in indegree.items() if degree == 0)
-    ordered = 0
-    while ready:
-        state = ready.popleft()
-        ordered += 1
-        for successor in forward[state]:
-            indegree[successor] -= 1
-            if indegree[successor] == 0:
-                ready.append(successor)
-    if ordered != len(predecessor):
-        raise AssertionError('progress graph contains a cycle requiring additional fairness analysis')
-    return {'exhausted': True, 'states': len(predecessor), 'edges': edges, 'terminals': len(terminals),
-            'transition_coverage': dict(coverage), 'invariant_coverage': dict(checked),
-            'intentional_wait_states': dict(waiting), 'nonterminal_deadlocks': 0, 'progress_cycles': 0,
-            'states_with_completion_path': len(reachable)}
-
-
 def scenarios():
     writer_sets = [
         (('mutate', 0),),
@@ -335,17 +252,6 @@ def scenarios():
                                    events=events, sets=2)
 
 
-def replay(scenario, mutant, witness):
-    current = initial(scenario)
-    for item in witness['trace']:
-        choices = [state for action, state in steps(current, scenario, mutant)
-                   if action == item['action'] and as_json(state) == item['state']]
-        if len(choices) != 1:
-            raise AssertionError('counterexample replay is ambiguous or invalid')
-        current = choices[0]
-    return current
-
-
 MUTANTS = {
     'writer_skips_quiesce': ('no_change_or_free_of_a_set_while_a_job_that_pinned_it_reads',
                              'a_job_reads_the_set_as_it_was_when_the_job_was_admitted', 'no_job_reads_a_freed_set'),
@@ -358,62 +264,12 @@ MUTANTS = {
     'coordinated_without_pin': ('a_reply_shows_the_set_as_it_was_when_the_job_was_admitted',),
 }
 
+TRANSITIONS = ('worker_begins_search', 'worker_completes_and_keeps_the_pin_for_the_reply', 'worker_skips_cancelled_job',
+               'submit_pins_and_queues', 'missing_set_answers_inline', 'tick_publishes_and_unpins',
+               'full_pool_searches_on_the_coordinator_and_pins_for_the_reply', 'quiesce_writes_the_reply_of_a_finished_search',
+               'quiesce_unpins_a_cancelled_finished_job',
+               'tick_drops_cancelled_job', 'writer_hook_quiesces', 'quiesce_withdraws_queued_job_and_answers_inline',
+               'quiesce_withdraws_cancelled_job', 'writer_changes_after_pins_release', 'client_close_cancels',
+               'forget_closes_owner_connections', 'fork_stops_and_joins_pool', 'fork_snapshot_after_join')
 
-def verify_models():
-    results = []
-    for scenario in scenarios():
-        result = explore(scenario)
-        if not result['exhausted']:
-            raise AssertionError(json.dumps(result['counterexample'])[:4000])
-        results.append({'scenario': dataclasses.asdict(scenario), **result})
-    mutants = {}
-    for name, expected in MUTANTS.items():
-        found = None
-        for scenario in scenarios():
-            result = explore(scenario, name)
-            if 'counterexample' in result:
-                found = result['counterexample']
-                break
-        if found is None:
-            raise AssertionError('meaningful mutant survived: ' + name)
-        if not set(found['violations']) & set(expected):
-            raise AssertionError('mutant %s failed for an unexpected reason: %r' % (name, found['violations']))
-        scenario = Scenario(**{k: tuple(tuple(x) if isinstance(x, list) else x for x in v) if isinstance(v, list) else v
-                               for k, v in found['scenario'].items()})
-        final = replay(scenario, name, found)
-        if found['violations'][0].startswith(('deadlock', 'no completion')):
-            if steps(final, scenario, name) and found['violations'][0].startswith('deadlock'):
-                raise AssertionError('deadlock witness of %s still has successors' % name)
-        elif not invariants(final, scenario):
-            raise AssertionError('counterexample of %s does not violate an invariant on replay' % name)
-        mutants[name] = {'rejected': True, 'replayed': True, **found}
-    coverage = collections.Counter()
-    checked = collections.Counter()
-    for r in results:
-        coverage.update(r['transition_coverage'])
-        checked.update(r['invariant_coverage'])
-    required = {'worker_begins_search', 'worker_completes_and_keeps_the_pin_for_the_reply', 'worker_skips_cancelled_job',
-                'submit_pins_and_queues', 'missing_set_answers_inline', 'tick_publishes_and_unpins',
-                'full_pool_searches_on_the_coordinator_and_pins_for_the_reply', 'quiesce_writes_the_reply_of_a_finished_search',
-                'quiesce_unpins_a_cancelled_finished_job',
-                'tick_drops_cancelled_job', 'writer_hook_quiesces', 'quiesce_withdraws_queued_job_and_answers_inline',
-                'quiesce_withdraws_cancelled_job', 'writer_changes_after_pins_release', 'client_close_cancels',
-                'forget_closes_owner_connections', 'fork_stops_and_joins_pool', 'fork_snapshot_after_join'}
-    missing = required - coverage.keys()
-    if missing:
-        raise AssertionError('uncovered pin transitions: ' + ', '.join(sorted(missing)))
-    return {'bounds': {'workers': [1, 2], 'jobs': [1, 2, 3], 'sets': 2, 'owners': 2,
-                       'writer_programs': 5, 'event_programs': 6, 'state_cap_per_scenario': 400000,
-                       'seconds_cap_per_scenario': 60},
-            'exhausted': True, 'scenarios': results, 'scenario_count': len(results),
-            'states': sum(r['states'] for r in results), 'edges': sum(r['edges'] for r in results),
-            'transition_coverage': dict(coverage), 'invariant_coverage': dict(checked),
-            'rejected_mutants': mutants,
-            'liveness': 'Every reachable state has a terminal path and the progress graph is acyclic. Completion assumes fair worker steps and searches that terminate; the coordinator waits only on the pool and runs no other command while it waits.',
-            'ordering': 'Sequentially consistent abstract steps; the pool mutex publishes queue and state changes and the release store of the completed state ends a pin. No weak-memory or machine-code race proof.'}
-
-
-if __name__ == '__main__':
-    summary = verify_models()
-    print(json.dumps({k: summary[k] for k in ('scenario_count', 'states', 'edges')}))
-    print(sorted(summary['rejected_mutants']))
+BOUNDS = {'workers': [1, 2], 'jobs': [1, 2, 3], 'sets': 2, 'owners': 2, 'writer_programs': 5, 'event_programs': 6}
