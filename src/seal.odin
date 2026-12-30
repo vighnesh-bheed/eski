@@ -4,8 +4,6 @@ import "core:sys/linux"
 import "rdb"
 import "seal"
 
-SEAL_KEY_FILE_MAX :: 80
-
 SEAL_PAGE :: 4096
 
 Seal_File_Writer :: seal.File_Writer
@@ -73,44 +71,12 @@ seal_keys_alloc :: proc() -> ^Seal_Keys {
 @(private = "file")
 seal_read_key_file :: proc(path: string, k: ^seal.Key) -> (reason: string, detail: string) {
 	buf: [PERSIST_PATH_MAX]u8
-	fd, err := linux.open(persist_cstr(path, buf[:]), {.CLOEXEC, .NONBLOCK, .NOCTTY})
+	err: linux.Errno
+	reason, err = seal.key_file_read(persist_cstr(path, buf[:]), k)
 	if err != .NONE {
-		return "cannot be opened: ", errno_text(err)
+		detail = errno_text(err)
 	}
-	defer linux.close(fd)
-	sb: linux.Stat
-	if serr := linux.fstat(fd, &sb); serr != .NONE {
-		return "cannot be examined: ", errno_text(serr)
-	}
-	if sb.mode & linux.S_IFMT != linux.S_IFREG {
-		return "is not a regular file", ""
-	}
-	if sb.mode & {.IRGRP, .IWGRP, .IXGRP, .IROTH, .IWOTH, .IXOTH} != {} {
-		return "can be read or written by its group or by other users; allow its owner only (mode 0400 or 0600)", ""
-	}
-	if sb.uid != linux.geteuid() && sb.uid != 0 {
-		return "belongs to another user; it must belong to the user the server runs as, or to root", ""
-	}
-	text: [SEAL_KEY_FILE_MAX]u8
-	defer seal.zero(&text, len(text))
-	n := 0
-	for n < len(text) {
-		got, rerr := linux.read(fd, text[n:])
-		if rerr == .EINTR {
-			continue
-		}
-		if rerr != .NONE {
-			return "cannot be read: ", errno_text(rerr)
-		}
-		if got <= 0 {
-			break
-		}
-		n += got
-	}
-	if !seal.key_parse(text[:n], k) {
-		return "must hold exactly 64 hexadecimal characters (32 random bytes), optionally followed by one newline", ""
-	}
-	return "", ""
+	return
 }
 
 seal_load_keys :: proc() {
