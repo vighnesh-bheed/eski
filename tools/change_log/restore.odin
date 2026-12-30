@@ -4,6 +4,7 @@ import "core:fmt"
 import "core:os"
 import "core:sys/linux"
 import "../../src/changelog"
+import "../../src/seal"
 import "ship"
 
 open_directory :: proc(path: string) -> (directory: changelog.Directory) {
@@ -15,6 +16,7 @@ open_directory :: proc(path: string) -> (directory: changelog.Directory) {
 
 run_restore :: proc(path, out: string, args: []string) {
 	epoch, position: string
+	key: ^seal.Key
 	snapshot_only := false
 	for i := 0; i < len(args); i += 1 {
 		if args[i] == "--snapshot-only" {
@@ -29,6 +31,8 @@ run_restore :: proc(path, out: string, args: []string) {
 			epoch = args[i + 1]
 		case "--position":
 			position = args[i + 1]
+		case "--seal-key-file":
+			key = seal_key(args[i + 1])
 		case:
 			usage()
 		}
@@ -42,7 +46,7 @@ run_restore :: proc(path, out: string, args: []string) {
 		linux.exit_group(1)
 	}
 	manifest: ship.Manifest
-	target := open_copy(path, &manifest)
+	target := open_copy(path, key, &manifest)
 	cursor: changelog.Cursor
 	if epoch != "" {
 		cursor = parse_cursor(epoch, position)

@@ -23,6 +23,7 @@ POINTS = {
     'base-write': ('snapshot', 'write', 1),
     'removal': ('removed', 'unlinkat', 1),
 }
+SEALED_POINTS = {'log-write': 2, 'base-write': 2}
 GONE = 'dropped %s, which is damaged or missing'
 
 setUpModule = cl.setUpModule
@@ -51,6 +52,8 @@ class KilledShipper(FaultServer):
     def check_kill(self, mode, point):
         folder, s, c = self.primary(mode, SMALL)
         kind, calls, when = POINTS[point]
+        if cf.KEY:
+            when = SEALED_POINTS.get(point, when)
         removal = point == 'removal'
         shipper = self.shipper(s, folder, '--snapshot-after-bytes', 1, *(('--retain-bytes', 1) if removal else ()))
         epoch = cf.Log(folder).epoch
@@ -96,7 +99,7 @@ class DamagedCopy(FaultServer):
         self.wait_shipped(shipper, epoch, self.position(mode, c))
         self.assertEqual(shipper.stop(), 0)
         objects = self.check_target(shipper.target, folder).objects()
-        whole = {path: path.read_bytes() for _, _, path in objects}
+        whole = {path: cf.content(path) for _, _, path in objects}
         logs = [path for _, entry, path in objects if entry.kind == 'log']
         snapshot = next(path for _, entry, path in objects if (entry.kind, entry.first) == ('snapshot', base))
         self.damage(logs[0])
@@ -116,7 +119,7 @@ class DamagedCopy(FaultServer):
         self.assertEqual([line for line in said if line.startswith('wrote ')], ['wrote %s again' % path.name for path in (logs[0], logs[-1])])
         self.assertEqual([line for line in said if line.startswith('dropped ')], [GONE % snapshot.name])
         for path, data in whole.items():
-            self.assertEqual(path.read_bytes(), data, path.name)
+            self.assertEqual(cf.content(path), data, path.name)
         self.check_target(shipper.target, folder)
         self.check_newest(mode, c, shipper)
 
@@ -184,7 +187,8 @@ class KilledPrimary(FaultServer):
         value = int(f.call(*p, 'GET', 'n'))
         self.assertEqual(sorted((acknowledged, value, sent)), [acknowledged, value, sent])
         stream, _ = self.export(folder, epoch.hex(), 1, ended='Ended')
-        base = shipper.target / cf.object_name(epoch, target.sections[0].entries[0])
+        base = self.root / 'first-base'
+        base.write_bytes(cf.content(shipper.target / cf.object_name(epoch, target.sections[0].entries[0])))
         self.same_state(mode, f, self.restore('exported', base, stream, mode), 'the copy and the log of the ended epoch')
 
     def check_rewrite(self, mode, point):
@@ -211,7 +215,7 @@ class ForgottenUser(FaultServer, cl.ForgetServer):
         return folder, s, c, shipper, epoch
 
     def held(self, folder):
-        return sorted({name for needle in (cl.FORGOTTEN, cl.SECRET) for name in sl.holding(folder, needle)})
+        return self.holders(folder, cl.FORGOTTEN, cl.SECRET)
 
     def check_gone(self, mode, folder, c, shipper):
         self.assertEqual(self.held(shipper.target), [])
@@ -309,4 +313,4 @@ for _mode in ('owners', 'both'):
 
 
 if __name__ == '__main__':
-    cl.main()
+    cs.main()

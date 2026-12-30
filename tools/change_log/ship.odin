@@ -7,6 +7,7 @@ import "core:strings"
 import "core:sys/linux"
 import "core:time"
 import "../../src/changelog"
+import "../../src/seal"
 import "ship"
 
 POLL_MS_MAX :: 60_000
@@ -28,6 +29,7 @@ option_number :: proc(text: string) -> i64 {
 run_ship :: proc(source, target: string, args: []string) {
 	poll_ms := i64(100)
 	aof_dir: string
+	key: ^seal.Key
 	options := ship.Options {
 		aof_name = "appendonly.aof",
 		snapshot_after_bytes = 1 << 30,
@@ -52,6 +54,8 @@ run_ship :: proc(source, target: string, args: []string) {
 			options.snapshot_after_bytes = option_number(value)
 		case "--retain-bytes":
 			options.retain_bytes = option_number(value)
+		case "--seal-key-file":
+			key = seal_key(value)
 		case:
 			usage()
 		}
@@ -63,9 +67,9 @@ run_ship :: proc(source, target: string, args: []string) {
 	s := ship.Shipper {
 		options = options,
 		source = open_directory(source),
-		target = open_directory(target),
+		target = {directory = open_directory(target), key = key},
 	}
-	if status := changelog.directory_claim(&s.target, ship.LOCK_NAME); status != .Ok {
+	if status := changelog.directory_claim(&s.target.directory, ship.LOCK_NAME); status != .Ok {
 		fail(status, target)
 	}
 	err: linux.Errno
@@ -74,6 +78,9 @@ run_ship :: proc(source, target: string, args: []string) {
 		fail(changelog.os_status(err), aof_dir)
 	}
 	status := ship.shipper_start(&s)
+	if s.target.refusal != "" {
+		copy_refuse(&s.target, target, status)
+	}
 	libc.signal(libc.SIGINT, stop)
 	libc.signal(libc.SIGTERM, stop)
 	for status == .Ok && !intrinsics.volatile_load(&stopping) {

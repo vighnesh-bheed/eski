@@ -162,7 +162,10 @@ wait_for_more :: proc(r: ^Replay, status: changelog.Status) -> bool {
 		fmt.eprintfln("%v: the copy cannot go on from position %d of epoch %s, so the standby needs a new base", status, cursor.position, epoch_text(cursor.epoch))
 		linux.exit_group(9)
 	}
-	fail(status, r.path if r.feed.fault == {} else string(ship.object_name(r.feed.fault)))
+	if r.feed.fault == {} {
+		copy_refuse(r.feed.target, r.path, status)
+	}
+	fail(status, string(ship.object_name(r.feed.fault)))
 }
 
 @(private = "file")
@@ -194,6 +197,7 @@ run_replay :: proc(path, host, port: string, args: []string) {
 		usage()
 	}
 	r := Replay{path = path, user = "default", poll_ms = 100}
+	key: ^seal.Key
 	for i := 0; i < len(args); i += 2 {
 		if i + 1 == len(args) {
 			usage()
@@ -210,6 +214,8 @@ run_replay :: proc(path, host, port: string, args: []string) {
 			r.password = password
 		case "--poll-ms":
 			r.poll_ms = i32(min(option_number(value), POLL_MS_MAX))
+		case "--seal-key-file":
+			key = seal_key(value)
 		case:
 			usage()
 		}
@@ -217,7 +223,7 @@ run_replay :: proc(path, host, port: string, args: []string) {
 	if r.user != "default" && r.password == "" {
 		usage()
 	}
-	target := open_directory(path)
+	target := ship.Target{directory = open_directory(path), key = key}
 	r.feed.target = &target
 	wait := RETRY_MS
 	told := false

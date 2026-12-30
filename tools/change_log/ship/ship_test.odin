@@ -8,6 +8,7 @@ import "core:testing"
 import "core:time"
 import "../../../src/changelog"
 import "../../../src/rdb"
+import "../../../src/seal"
 
 @(private = "file")
 SEGMENTS :: changelog.Limits{200, 1 << 20}
@@ -18,6 +19,16 @@ Fixture :: struct {
 	source: changelog.Directory,
 	log: changelog.Log,
 	shipper: Shipper,
+	key: ^seal.Key,
+}
+
+@(private = "file")
+key_of :: proc(number: u8) -> (key: seal.Key) {
+	for &byte, i in key.bytes {
+		byte = number + u8(i)
+	}
+	seal.key_set_id(&key)
+	return
 }
 
 @(private = "file")
@@ -118,7 +129,7 @@ changes :: proc(first, next: u64) -> string {
 }
 
 @(private = "file")
-put_base :: proc(t: ^testing.T, f: ^Fixture, sequence: int, position: u64, damaged := false) {
+put_base :: proc(t: ^testing.T, f: ^Fixture, sequence: int, position: u64, damaged := false, padding := 0) {
 	record: [dynamic]u8
 	defer delete(record)
 	expect_ok(t, changelog.anchor_encode({info = f.log.info, position = position, scope = f.log.scope[:]}, &record))
@@ -127,6 +138,11 @@ put_base :: proc(t: ^testing.T, f: ^Fixture, sequence: int, position: u64, damag
 	defer rdb.writer_destroy(&w)
 	rdb.put_header(&w, 0, 0, true)
 	rdb.put_aux(&w, changelog.ANCHOR_FIELD, record[:])
+	if padding > 0 {
+		filler := make([]u8, padding)
+		defer delete(filler)
+		rdb.put_aux(&w, "padding", filler)
+	}
 	rdb.put_trailer(&w)
 	data := rdb.writer_bytes(&w)
 	if damaged {
@@ -142,8 +158,9 @@ start :: proc(t: ^testing.T, f: ^Fixture) -> changelog.Status {
 		options = {aof_name = "appendonly.aof", step = time.Minute, snapshot_after_bytes = 1 << 30, retain_bytes = 1 << 33},
 	}
 	expect_ok(t, changelog.directory_open(&s.source, place(f, "source")))
-	expect_ok(t, changelog.directory_open(&s.target, place(f, "target")))
-	expect_ok(t, changelog.directory_claim(&s.target, LOCK_NAME))
+	expect_ok(t, changelog.directory_open(&s.target.directory, place(f, "target")))
+	expect_ok(t, changelog.directory_claim(&s.target.directory, LOCK_NAME))
+	s.target.key = f.key
 	err: linux.Errno
 	s.aof, err = linux.open(strings.clone_to_cstring(place(f, "aof"), context.temp_allocator), {.DIRECTORY, .CLOEXEC})
 	testing.expect_value(t, err, linux.Errno.NONE)
@@ -155,7 +172,7 @@ stop :: proc(f: ^Fixture) {
 	s := &f.shipper
 	shipper_stop(s)
 	changelog.directory_close(&s.source)
-	changelog.directory_close(&s.target)
+	changelog.directory_close(&s.target.directory)
 	linux.close(s.aof)
 }
 
@@ -237,9 +254,28 @@ expect_restore :: proc(t: ^testing.T, f: ^Fixture, number: u8, from, position: u
 	stored, _ := os.read_entire_file(fmt.tprintf("%s/%s/%s", out, LOG_FOLDER, LOG_CHANGES), context.temp_allocator)
 	testing.expect_value(t, string(stored), fmt.tprintf("%s%s", changelog.access_marker(r.section.info.flags), changes(from, position)), loc)
 	base, _ := os.read_entire_file(fmt.tprintf("%s/%s/%s", out, LOG_FOLDER, LOG_BASE), context.temp_allocator)
-	object, _ := os.read_entire_file(file_of(f, r.object), context.temp_allocator)
-	testing.expect(t, len(base) > 0 && string(base) == string(object), loc = loc)
+	names, status := directory_names(f.shipper.aof)
+	expect_ok(t, status, loc)
+	shipped := false
+	for name in names {
+		source, _ := os.read_entire_file(place(f, fmt.tprintf("aof/%s", name)), context.temp_allocator)
+		shipped |= string(source) == string(base)
+	}
+	testing.expect(t, len(base) > 0 && shipped, loc = loc)
 	testing.expect(t, os.remove_all(out) == nil, loc = loc)
+}
+
+@(private = "file")
+expect_sealed :: proc(t: ^testing.T, f: ^Fixture, loc := #caller_location) {
+	names, status := directory_names(f.shipper.target.fd)
+	expect_ok(t, status, loc)
+	for name in names {
+		if name == "." || name == ".." || name == LOCK_NAME {
+			continue
+		}
+		data, _ := os.read_entire_file(place(f, fmt.tprintf("target/%s", name)), context.temp_allocator)
+		testing.expect(t, seal.looks_encrypted(data) && !strings.contains(string(data), "change"), name, loc = loc)
+	}
 }
 
 @(private = "file")
@@ -707,9 +743,9 @@ a_feed_names_a_damaged_object_and_goes_on_after_its_repair :: proc(t: ^testing.T
 	expect_ok(t, start(t, &f))
 	drain(t, &f)
 	stop(&f)
-	target: changelog.Directory
-	expect_ok(t, changelog.directory_open(&target, place(&f, "target")))
-	defer changelog.directory_close(&target)
+	target: Target
+	expect_ok(t, changelog.directory_open(&target.directory, place(&f, "target")))
+	defer changelog.directory_close(&target.directory)
 	feed := Feed{target = &target}
 	defer feed_close(&feed)
 	feed_seek(&feed, {epoch_of(1), 1})
@@ -761,4 +797,155 @@ a_feed_needs_only_what_it_has_not_read :: proc(t: ^testing.T) {
 	expect_feed(t, &feeds[0], 12, .End)
 	expect_feed(t, &feeds[1], 2, .Stale)
 	expect_feed(t, &feeds[2], 12, .End)
+}
+
+@(test)
+a_sealed_copy_serves_what_a_plain_one_does :: proc(t: ^testing.T) {
+	f: Fixture
+	if !fixture_open(t, &f) {
+		return
+	}
+	defer fixture_close(&f)
+	key := key_of(1)
+	f.key = &key
+	write(t, &f, 10)
+	put_base(t, &f, 1, 1)
+	expect_ok(t, start(t, &f))
+	drain(t, &f)
+	expect_target(t, &f, "[1 open @1 1-4 5-8 9-10]")
+	feeds: [2]Feed
+	defer for &feed in feeds {
+		feed_close(&feed)
+	}
+	for &feed in feeds {
+		feed.target = &f.shipper.target
+		feed_seek(&feed, {epoch_of(1), 2})
+		expect_feed(t, &feed, 11, .End)
+	}
+	for _ in 0 ..< 2 {
+		write(t, &f, 1)
+		drain(t, &f)
+		expect_feed(t, &feeds[0], f.log.next.position, .End)
+	}
+	expect_target(t, &f, "[1 open @1 1-4 5-8 9-12]")
+	expect_sealed(t, &f)
+	for position in u64(1) ..= 13 {
+		expect_restore(t, &f, 1, 1, position)
+	}
+	stop(&f)
+	grown := file_of(&f, {.Log, {epoch_of(1), 9}})
+	before, _ := os.read_entire_file(grown, context.temp_allocator)
+	damage(t, &f, .Log, 5)
+	damage(t, &f, .Log, 9, gone = true)
+	expect_ok(t, start(t, &f))
+	defer stop(&f)
+	after, _ := os.read_entire_file(grown, context.temp_allocator)
+	if testing.expect(t, min(len(before), len(after)) > seal.HEADER_SIZE) {
+		testing.expect(t, string(before[:seal.HEADER_SIZE]) != string(after[:seal.HEADER_SIZE]))
+	}
+	expect_target(t, &f, "[1 open @1 1-4 5-8 9-12]")
+	expect_feed(t, &feeds[1], 13, .End)
+	write(t, &f, 1)
+	drain(t, &f)
+	expect_target(t, &f, "[1 open @1 1-4 5-8 9-12 13-13]")
+	expect_sealed(t, &f)
+	for &feed in feeds {
+		expect_feed(t, &feed, 14, .End)
+	}
+	expect_restore(t, &f, 1, 1, 14)
+}
+
+@(test)
+records_cross_the_segments_of_a_sealed_log :: proc(t: ^testing.T) {
+	f: Fixture
+	if !fixture_open(t, &f, {1 << 20, 1 << 24}) {
+		return
+	}
+	defer fixture_close(&f)
+	key := key_of(1)
+	f.key = &key
+	put_base(t, &f, 1, 1, padding = PIECE_BYTES + 100_000)
+	expect_ok(t, start(t, &f))
+	defer stop(&f)
+	bytes := make([]u8, 6 * seal.SEGMENT_MAX)
+	defer delete(bytes)
+	for &byte, i in bytes {
+		byte = u8(i ~ i >> 8)
+	}
+	sizes := [?]int{1, seal.SEGMENT_MAX - 100, 3, seal.SEGMENT_MAX, 5 * seal.SEGMENT_MAX + 1, 2}
+	for round in 0 ..< 3 {
+		for size in sizes {
+			expect_ok(t, changelog.append_record(&f.log, 0, bytes[round:][:size]))
+			if round > 0 {
+				drain(t, &f)
+			}
+		}
+	}
+	feed := Feed{target = &f.shipper.target}
+	defer feed_close(&feed)
+	feed_seek(&feed, {epoch_of(1), 1})
+	for round in 0 ..< 3 {
+		for size in sizes {
+			record, status := feed_next(&feed)
+			expect_ok(t, status)
+			testing.expect(t, string(record.payload) == string(bytes[round:][:size]))
+		}
+	}
+	expect_feed(t, &feed, f.log.next.position, .End)
+	section := &f.shipper.manifest.sections[0]
+	testing.expect(t, len(section.entries) > 2)
+	for entry in section.entries {
+		expect_ok(t, entry_check(&f.shipper.target, section, entry))
+	}
+	expect_restore(t, &f, 1, 1, 1)
+}
+
+@(test)
+a_copy_is_sealed_with_one_key_or_plain :: proc(t: ^testing.T) {
+	f: Fixture
+	if !fixture_open(t, &f) {
+		return
+	}
+	defer fixture_close(&f)
+	key, other := key_of(1), key_of(2)
+	f.key = &key
+	write(t, &f, 2)
+	put_base(t, &f, 1, 1)
+	expect_ok(t, start(t, &f))
+	drain(t, &f)
+	expect_target(t, &f, "[1 open @1 1-2]")
+	stop(&f)
+	refusals := [2]string{"is sealed; name its key file with --seal-key-file", "is sealed with another key"}
+	for wrong, i in ([2]^seal.Key{nil, &other}) {
+		f.key = wrong
+		testing.expect_value(t, start(t, &f), changelog.Status.Invalid)
+		testing.expect_value(t, f.shipper.target.refusal, refusals[i])
+		stop(&f)
+	}
+	f.key = &key
+	name := place(&f, "target/eski-ship-manifest")
+	whole, _ := os.read_entire_file(name, context.temp_allocator)
+	for at in ([4]int{8, 9, 30, len(whole) - 1}) {
+		whole[at] ~= 1
+		testing.expect(t, os.write_entire_file(name, whole) == nil)
+		testing.expect_value(t, start(t, &f), changelog.Status.Corrupt)
+		testing.expect_value(t, f.shipper.target.refusal, "")
+		stop(&f)
+		whole[at] ~= 1
+	}
+	testing.expect(t, os.write_entire_file(name, whole) == nil)
+	expect_ok(t, start(t, &f))
+	expect_target(t, &f, "[1 open @1 1-2]")
+	stop(&f)
+	plain: Fixture
+	if !fixture_open(t, &plain) {
+		return
+	}
+	defer fixture_close(&plain)
+	expect_ok(t, start(t, &plain))
+	stop(&plain)
+	plain.key = &key
+	testing.expect_value(t, start(t, &plain), changelog.Status.Invalid)
+	testing.expect_value(t, plain.shipper.target.refusal, "is not sealed, so it takes no --seal-key-file")
+	stop(&plain)
 }

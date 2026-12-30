@@ -4,6 +4,18 @@ import "core:sys/linux"
 
 KEY_FILE_MAX :: 80
 
+SECRET_PAGE :: 4096
+
+secret_page :: proc "contextless" () -> rawptr {
+	page, err := linux.mmap(0, SECRET_PAGE, {.READ, .WRITE}, {.PRIVATE, .ANONYMOUS})
+	if err != .NONE {
+		return nil
+	}
+	linux.madvise(page, SECRET_PAGE, .DONTDUMP)
+	linux.mlock(page, SECRET_PAGE)
+	return page
+}
+
 secret_read :: proc "contextless" (path: cstring, out: []u8) -> (size: int, reason: string, err: linux.Errno) {
 	fd: linux.Fd
 	fd, err = linux.open(path, {.CLOEXEC, .NONBLOCK, .NOCTTY})

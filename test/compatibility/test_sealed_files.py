@@ -7,19 +7,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import sealed_files as sf
 
 
-def gcm(key, nonce, aad, plain):
-    count = (len(plain) + 15) // 16
-    stream = sf.blocks(key, bytes(16) + sf.counters(nonce, 1, 1) + sf.counters(nonce, count, 2))
-    table = sf.tables(int.from_bytes(stream[:16], 'big'))
-    cipher = bytes(a ^ b for a, b in zip(plain, stream[32:]))
-    tag = bytes(a ^ b for a, b in zip(sf.ghash(table, aad, cipher), stream[16:32]))
-    return cipher, tag
-
-
 class Primitives(unittest.TestCase):
     def test_gcm_matches_the_published_aes_256_cases_with_a_zero_key(self):
-        self.assertEqual(gcm(bytes(32), bytes(12), b'', b''), (b'', bytes.fromhex('530f8afbc74536b9a963b4f1c4cb738b')))
-        self.assertEqual(gcm(bytes(32), bytes(12), b'', bytes(16)),
+        self.assertEqual(sf.gcm(bytes(32), bytes(12), b'', b''), (b'', bytes.fromhex('530f8afbc74536b9a963b4f1c4cb738b')))
+        self.assertEqual(sf.gcm(bytes(32), bytes(12), b'', bytes(16)),
                          (bytes.fromhex('cea7403d4d606b6e074ec5d3baf39d18'), bytes.fromhex('d0d1c8a799996bf0265b98b5d48ab919')))
 
     def test_hkdf_matches_rfc_5869_case_one(self):
@@ -42,12 +33,24 @@ class Primitives(unittest.TestCase):
 
 
 class Reads(unittest.TestCase):
-    def sealed_file(self, opener, plain):
-        salt = bytes(range(32))
-        header = sf.MAGIC + bytes([2, sf.AES_256_GCM]) + opener.key_id + salt
-        word = len(plain).to_bytes(4, 'little')
-        cipher, tag = gcm(sf.hkdf(opener.key, salt, sf.INFOS[2], 32), sf.nonce(0, True), header + word, plain)
-        return header + word + cipher + tag
+    def test_sealed_bytes_open_to_what_they_were(self):
+        opener = sf.Opener('22' * 32)
+        data = bytes(range(256)) * 3
+        for kind in sf.INFOS:
+            for size in (100, len(data)):
+                whole = opener.seal(kind, data, size)
+                self.assertEqual(opener.open(whole), data)
+                last = len(data) % size or size
+                shorter = whole[:-(sf.WORD + last + sf.TAG)]
+                if kind in sf.UNCLOSED:
+                    self.assertEqual(opener.open(shorter), data[:-last])
+                else:
+                    with self.assertRaises(ValueError):
+                        opener.open(shorter)
+                damaged = bytearray(whole)
+                damaged[-1] ^= 1
+                with self.assertRaises(ValueError):
+                    opener.open(bytes(damaged))
 
     def test_a_plain_data_file_under_a_key_is_refused_and_counted(self):
         import tempfile
@@ -56,7 +59,7 @@ class Reads(unittest.TestCase):
             directory = Path(folder) / 'appendonlydir'
             directory.mkdir()
             sealed, plain, empty, other = directory / 'a.1.incr.aof', directory / 'b.1.incr.aof', directory / 'c.1.incr.aof', Path(folder) / 'notes.txt'
-            sf.ORIGINAL['write_bytes'](sealed, self.sealed_file(reads.opener, b'*1\r\n$4\r\nPING\r\n'))
+            sf.ORIGINAL['write_bytes'](sealed, reads.opener.seal(2, b'*1\r\n$4\r\nPING\r\n'))
             sf.ORIGINAL['write_bytes'](plain, b'*1\r\n$4\r\nPING\r\n')
             sf.ORIGINAL['write_bytes'](empty, b'')
             sf.ORIGINAL['write_bytes'](other, b'plain text')

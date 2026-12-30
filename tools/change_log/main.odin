@@ -69,11 +69,13 @@ usage :: proc() -> ! {
 	fmt.eprintln("       eski-change-log DIRECTORY continue EPOCH POSITION [COUNT]")
 	fmt.eprintln("       eski-change-log SNAPSHOT anchor")
 	fmt.eprintln("       eski-change-log DIRECTORY ship TARGET --aof-dir DIRECTORY [--aof-name NAME] [--poll-ms N]")
-	fmt.eprintln("                       [--snapshot-after-bytes N] [--retain-bytes N]")
+	fmt.eprintln("                       [--snapshot-after-bytes N] [--retain-bytes N] [--seal-key-file FILE]")
 	fmt.eprintln("       eski-change-log TARGET restore OUT [--epoch EPOCH --position POSITION] [--snapshot-only]")
-	fmt.eprintln("       eski-change-log TARGET status")
-	fmt.eprintln("       eski-change-log TARGET verify")
+	fmt.eprintln("                       [--seal-key-file FILE]")
+	fmt.eprintln("       eski-change-log TARGET status [--seal-key-file FILE]")
+	fmt.eprintln("       eski-change-log TARGET verify [--seal-key-file FILE]")
 	fmt.eprintln("       eski-change-log TARGET replay HOST PORT [--user NAME] [--password-file FILE] [--poll-ms N]")
+	fmt.eprintln("                       [--seal-key-file FILE]")
 	linux.exit_group(2)
 }
 
@@ -193,8 +195,12 @@ main :: proc() {
 	args := os.args
 	command := args[2] if len(args) > 2 else ""
 	switch command {
-	case "first", "anchor", "status", "verify":
+	case "first", "anchor":
 		if len(args) != 3 {
+			usage()
+		}
+	case "status", "verify":
+		if len(args) != 3 && (len(args) != 5 || args[3] != "--seal-key-file") {
 			usage()
 		}
 	case "read", "scope":
@@ -230,10 +236,10 @@ main :: proc() {
 		run_replay(args[1], args[3], args[4], args[5:])
 		return
 	case "status":
-		run_status(args[1])
+		run_status(args[1], seal_key(args[4]) if len(args) == 5 else nil)
 		return
 	case "verify":
-		run_verify(args[1])
+		run_verify(args[1], seal_key(args[4]) if len(args) == 5 else nil)
 		return
 	}
 	directory: changelog.Directory

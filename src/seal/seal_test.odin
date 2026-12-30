@@ -597,6 +597,29 @@ a_manifest_is_one_closing_segment :: proc(t: ^testing.T) {
 }
 
 @(test)
+shipped_files_have_kinds_of_their_own :: proc(t: ^testing.T) {
+	key := test_key()
+	text := make([]u8, MANIFEST_MAX, context.temp_allocator)
+	sealed, back: [dynamic]u8
+	sealed.allocator = context.temp_allocator
+	back.allocator = context.temp_allocator
+	testing.expect(t, seal_whole(&key, .Ship_Manifest, test_salt(11), text, &sealed))
+	ok, _ := open_whole(&key, sealed[:], .Ship_Manifest, &back)
+	testing.expect(t, ok && same(back[:], text))
+	sealed[8] = u8(Kind.Manifest)
+	clear(&back)
+	ok, _ = open_whole(&key, sealed[:], .Manifest, &back)
+	testing.expect(t, !ok)
+	testing.expect(t, !seal_whole(&key, .Ship_Log, test_salt(11), text, &sealed))
+	for kind in ([2]Kind{.Ship_Log, .Ship_Manifest}) {
+		h := header_bytes(Header{kind = kind, algorithm = ALGORITHM_AES_256_GCM, key_id = key.id})
+		parsed, res := header_parse(h[:])
+		testing.expect_value(t, res, Header_Result.Ok)
+		testing.expect_value(t, parsed.kind, kind)
+	}
+}
+
+@(test)
 plain_bytes_are_not_taken_for_an_envelope :: proc(t: ^testing.T) {
 	_, res := header_parse(transmute([]u8)string("REDIS0012"))
 	testing.expect_value(t, res, Header_Result.Not_Encrypted)

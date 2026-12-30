@@ -1,3 +1,4 @@
+import atexit
 import hashlib
 import os
 from pathlib import Path
@@ -5,6 +6,8 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
+from unittest import mock
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2]
@@ -14,6 +17,7 @@ import change_log_files as cf
 import labelled_files as lf
 import labelled_log as ll
 import scoped_log as sl
+import sealed_files as sf
 
 CLAIMED = 8
 EPOCH = cl.EPOCH
@@ -22,6 +26,19 @@ FILES = {'appendonly.aof.1.base.rdb', 'appendonly.aof.1.incr.aof', cl.MANIFEST}
 NAMES = b'label-levels "U,TOP SECRET"\nlabel-compartments "A"\nlabel-trust-levels "WEB"\nowners yes\n'
 
 setUpModule = cl.setUpModule
+
+
+def use_key(folder):
+    path = folder / 'copy.key'
+    cf.KEY = sf.Opener(sf.write_key(path))
+    cl.SEAL = ('--seal-key-file', str(path))
+
+
+def seal_copies(test):
+    if cf.KEY is None:
+        test.addCleanup(setattr, cf, 'KEY', None)
+        test.addCleanup(setattr, cl, 'SEAL', ())
+        use_key(test.root)
 
 
 def check_tool(test, folder):
@@ -40,7 +57,7 @@ class Shipper:
         self.target = target
         self.path = target.parent / (target.name + '.txt')
         self.command = [str(cl.READER), str(source), 'ship', str(target), '--aof-dir', str(sl.log_dir(s.run.directory)), '--poll-ms', '5']
-        self.command += map(str, options)
+        self.command += map(str, (*cl.SEAL, *options))
         self.process = None
 
     def start(self, tracer=()):
@@ -117,10 +134,14 @@ class ShipServer(cl.AnchorServer):
         words = [word for setting, value in settings.items() for word in ('--' + setting, value)]
         return head, self.server(name, extra=words, mode=mode).up()
 
+    def holders(self, folder, *needles):
+        return sorted(path.name for path in sl.tree_files(folder) if any(needle.encode() in cf.content(path) for needle in needles))
+
     def check_object(self, section, entry, path):
         data = path.read_bytes()
         found = (path.stat().st_mode & 0o777, len(data), hashlib.sha256(data).hexdigest())
         self.assertEqual(found, (0o600, entry.size, entry.digest), path.name)
+        data = cf.opened(entry.kind, data)
         if entry.kind == 'log':
             segment = cf.Segment(section.epoch, section.flags, entry.first, data)
             self.assertFalse(segment.torn, path.name)
@@ -320,7 +341,7 @@ class CraftedTarget(cl.Base):
         for options in ((), ('--snapshot-only',)):
             out = place / 'out'
             words = ['strace', '-f', '-qq', '-o', '/dev/null', '-P', place, '-e', 'trace=fsync', '-e', 'inject=fsync:error=EIO',
-                     cl.READER, folder, 'restore', out, *options]
+                     cl.READER, folder, 'restore', out, *options, *cl.SEAL]
             got = subprocess.run([*map(str, words)], capture_output=True, timeout=60)
             self.assertEqual((got.returncode, got.stdout), (cl.CORRUPT, b''), got.stderr)
             self.assertIn('%s: IO' % out, got.stderr.decode())
@@ -366,7 +387,7 @@ class CraftedTarget(cl.Base):
             cf.put_file(path, whole)
         section = target.sections[0]
         moved = section.entries[0]._replace(first=2, last=2)
-        cf.put_file(folder / cf.object_name(EPOCH, moved), data['snapshot', 1])
+        cf.put_file(folder / cf.object_name(EPOCH, moved), target.objects()[0][2].read_bytes())
         target.sections = [section._replace(entries=[section.entries[1], moved] + section.entries[2:])]
         target.store()
         self.refused(cl.CORRUPT, '%s: Corrupt' % cf.object_name(EPOCH, moved), folder, *self.at(2))
@@ -386,16 +407,16 @@ class CraftedTarget(cl.Base):
     def test_a_damaged_manifest_is_refused(self):
         folder, _ = self.sample()
         path = folder / cf.SHIP_MANIFEST
-        whole = path.read_bytes()
+        whole = cf.content(path)
         cases = [(b'', 'Corrupt'), (whole[:-1], 'Corrupt'), (whole + b'\n', 'Corrupt'), (whole.replace(b'state open', b'state lost'), 'Corrupt'),
                  (whole.replace(b'eski-ship 1', b'eski-ship 2'), 'Unsupported')]
         for data, text in cases:
-            path.write_bytes(data)
+            path.write_bytes(cf.stored('manifest', data))
             code = cl.UNSUPPORTED if text == 'Unsupported' else cl.CORRUPT
             self.refused(code, '%s: %s' % (folder, text), folder)
             for command in ('status', 'verify'):
                 self.answers(code, '%s: %s' % (folder, text), folder, command)
-        path.write_bytes(cf.manifest_text([]))
+        path.write_bytes(cf.stored('manifest', cf.manifest_text([])))
         check_tool(self, folder)
         self.refused(cl.CORRUPT, '%s holds no snapshot yet' % folder, folder)
         path.chmod(0o644)
@@ -410,11 +431,11 @@ class CraftedTarget(cl.Base):
         source, aof = self.folder('source'), self.folder('aof')
         options = ('--aof-dir', aof)
         self.answers(cl.CORRUPT, 'Missing', source, 'ship', self.folder('empty'), *options)
-        self.assertEqual((self.root / 'empty' / cf.SHIP_MANIFEST).read_bytes(), cf.manifest_text([]))
+        self.assertEqual(cf.content(self.root / 'empty' / cf.SHIP_MANIFEST), cf.manifest_text([]))
         self.answers(cl.CORRUPT, '%s: Missing' % (self.root / 'nothing'), source, 'ship', folder, '--aof-dir', self.root / 'nothing')
         path = folder / cf.SHIP_MANIFEST
         whole = path.read_bytes()
-        path.write_bytes(whole.replace(b'eski-ship 1', b'eski-ship 2'))
+        path.write_bytes(cf.stored('manifest', cf.content(path).replace(b'eski-ship 1', b'eski-ship 2')))
         self.answers(cl.UNSUPPORTED, 'Unsupported', source, 'ship', folder, *options)
         path.write_bytes(whole)
         section, entry, log = next(row for row in cf.Target(folder).objects() if row[1].kind == 'log')
@@ -429,6 +450,61 @@ class CraftedTarget(cl.Base):
         folder.chmod(0o750)
         self.answers(cl.CORRUPT, '%s: Invalid' % folder, source, 'ship', folder, *options)
 
+    def test_a_copy_is_sealed_with_one_key_or_plain(self):
+        seal_copies(self)
+        other = self.root / 'other.key'
+        sf.write_key(other)
+        sealed, _ = self.sample('sealed')
+        with mock.patch.object(cf, 'KEY', None):
+            plain, _ = self.sample('plain')
+        source, aof = self.folder('source'), self.folder('aof')
+        refused = self.root / 'refused'
+        for folder, words, text in ((sealed, (), 'is sealed; name its key file with --seal-key-file'),
+                                    (sealed, ('--seal-key-file', other), 'is sealed with another key'),
+                                    (plain, cl.SEAL, 'is not sealed, so it takes no --seal-key-file')):
+            before = {path.name: path.read_bytes() for path in folder.iterdir()}
+            with mock.patch.object(cl, 'SEAL', words):
+                for command in (('status',), ('verify',), ('restore', refused)):
+                    self.answers(cl.CORRUPT, '%s %s' % (folder, text), folder, *command)
+                self.answers(cl.CORRUPT, '%s %s' % (folder, text), source, 'ship', folder, '--aof-dir', aof)
+            self.assertFalse(refused.exists())
+            (folder / cf.SHIP_LOCK).unlink()
+            self.assertEqual({path.name: path.read_bytes() for path in folder.iterdir()}, before)
+
+    def test_a_damaged_sealed_manifest_is_refused(self):
+        seal_copies(self)
+        folder, _ = self.sample()
+        path = folder / cf.SHIP_MANIFEST
+        whole = path.read_bytes()
+        cases = [(at, ': Corrupt') for at in (8, 9, 30, 58, 70, len(whole) - 1)] + [(10, ' is sealed with another key')]
+        damaged = [(whole[:at] + bytes([whole[at] ^ 1]) + whole[at + 1:], text) for at, text in cases]
+        damaged += [(data, ': Corrupt') for data in (b'', whole[:5], whole[:50], whole[:-1], whole + b'x', cf.stored('log', cf.manifest_text([])))]
+        for data, text in damaged:
+            path.write_bytes(data)
+            for command in ('status', 'verify'):
+                self.answers(cl.CORRUPT, '%s%s' % (folder, text), folder, command)
+        path.write_bytes(whole)
+        check_tool(self, folder)
+
+    def test_a_key_file_follows_the_rules_of_the_server(self):
+        folder, _ = self.sample()
+        text = 'ab' * 32
+        cases = [('absent', None, 0, 'cannot be opened: ENOENT'), ('short', text[1:], 0o600, 'must hold exactly 64 hexadecimal characters'),
+                 ('long', text + '\n\n', 0o600, 'must hold exactly 64 hexadecimal characters'),
+                 ('open', text, 0o640, 'can be read or written by its group or by other users'), ('target', None, 0, 'is not a regular file')]
+        for name, data, mode, words in cases:
+            path = self.root / name
+            if data:
+                path.write_text(data)
+                path.chmod(mode)
+            for command in (('status',), ('verify',), ('restore', self.root / 'refused'), ('ship', folder, '--aof-dir', folder)):
+                with mock.patch.object(cl, 'SEAL', ('--seal-key-file', path)):
+                    got = cl.reader(folder, *command)
+                self.assertEqual((got.returncode, got.stdout), (cl.CORRUPT, b''), words)
+                self.assertTrue(got.stderr.decode().startswith('%s %s' % (path, words)), got.stderr)
+                self.assertNotIn(text[1:], got.stderr.decode())
+        self.assertFalse((self.root / 'refused').exists())
+
     def test_wrong_arguments_print_the_usage(self):
         folder, _ = self.sample()
         out = self.root / 'out'
@@ -436,7 +512,7 @@ class CraftedTarget(cl.Base):
                  ('ship', folder, '--aof-dir', folder, '--poll-ms', 'x'), ('ship', folder, '--aof-dir', folder, '--poll-ms', 0),
                  ('ship', folder, '--aof-dir', folder, '--retain-bytes', '-1'),
                  ('restore',), ('restore', out, '--epoch', EPOCH.hex()), ('restore', out, '--position', 1), ('restore', out, '--position'),
-                 ('restore', out, '--other', 1), ('status', 1), ('verify', 1)]
+                 ('restore', out, '--other', 1), ('status', 1), ('verify', 1), ('status', '--seal-key-file'), ('verify', '--other', folder)]
         for arguments in cases:
             got = cl.reader(folder, *arguments)
             self.assertEqual(got.returncode, cl.USAGE, arguments)
@@ -450,5 +526,14 @@ for _mode in ('',) + cl.CARRIED:
     setattr(Epochs, 'test_a_%s_target_follows_a_restarted_primary' % _name, cl.mode_test('check_mode', _mode))
 
 
-if __name__ == '__main__':
+def main():
+    if '--sealed' in sys.argv:
+        sys.argv.remove('--sealed')
+        folder = tempfile.mkdtemp(prefix='eski-copy-key-')
+        atexit.register(shutil.rmtree, folder, True)
+        use_key(Path(folder))
     cl.main()
+
+
+if __name__ == '__main__':
+    main()

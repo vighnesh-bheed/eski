@@ -14,6 +14,8 @@ SUFFIX = '.log'
 SHIP_LOCK = 'eski-ship.lock'
 SHIP_MANIFEST = 'eski-ship-manifest'
 OBJECT_SUFFIX = {'snapshot': '.rdb', 'log': '.log'}
+SEALED_KINDS = {'snapshot': 1, 'log': 5, 'manifest': 6}
+KEY = None
 SECTION_LINE = re.compile(r'epoch ([0-9a-f]{32}) version ([12]) flags ([0-3]) state (open|ended|lost)')
 ENTRY_LINE = re.compile(r'(?:snapshot ([1-9][0-9]*)|log ([1-9][0-9]*) ([1-9][0-9]*)) size ([1-9][0-9]*) sha256 ([0-9a-f]{64}) forget (0|[1-9][0-9]*)')
 Section = namedtuple('Section', 'epoch flags state entries')
@@ -306,10 +308,27 @@ def check_manifest(sections):
                 raise ValueError('nothing can be restored from the log at position %d' % run[0].first)
 
 
+def stored(kind, data):
+    return KEY.seal(SEALED_KINDS[kind], data, 16 if kind == 'log' else 65536) if KEY else data
+
+
+def opened(kind, data):
+    if KEY and data[8:9] != bytes([SEALED_KINDS[kind]]):
+        raise ValueError('a %s of a sealed copy begins with %r' % (kind, data[:9]))
+    return KEY.open(data) if KEY else data
+
+
+def content(path):
+    for kind in SEALED_KINDS:
+        if path.name.startswith('eski-ship-' + kind):
+            return opened(kind, path.read_bytes())
+    return path.read_bytes()
+
+
 class Target:
     def __init__(self, folder):
         self.folder = Path(folder)
-        self.sections = parse_manifest((self.folder / SHIP_MANIFEST).read_bytes())
+        self.sections = parse_manifest(content(self.folder / SHIP_MANIFEST))
         check_manifest(self.sections)
 
     def objects(self):
@@ -322,15 +341,16 @@ class Target:
         return [(s.epoch, next(e.first for e in run if e.kind == 'snapshot'), max(map(entry_end, run))) for s in self.sections for run in runs(s.entries)]
 
     def store(self):
-        put_file(self.folder / SHIP_MANIFEST, manifest_text(self.sections))
+        put_file(self.folder / SHIP_MANIFEST, stored('manifest', manifest_text(self.sections)))
 
 
 def write_target(folder, epoch, flags, objects, state='open'):
     entries = []
     for kind, first, last, forget, data in objects:
+        data = stored(kind, data)
         entries.append(Entry(kind, first, last, len(data), hashlib.sha256(data).hexdigest(), forget))
         put_file(folder / object_name(epoch, entries[-1]), data)
-    put_file(folder / SHIP_MANIFEST, manifest_text([Section(epoch, flags, state, entries)]))
+    put_file(folder / SHIP_MANIFEST, stored('manifest', manifest_text([Section(epoch, flags, state, entries)])))
 
 
 def build_reader(folder):
