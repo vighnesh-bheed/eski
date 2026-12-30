@@ -34,6 +34,7 @@ Search_Query_State :: struct {
 	page_from: int,
 	refused:  bool,
 	placed:   bool,
+	carry:    Search_Deadline_Carry,
 }
 
 Search_Query_View :: struct {
@@ -87,18 +88,37 @@ Search_Sort_Value :: struct {
 	text:    string,
 }
 
+FT_Search_Prepared :: struct {
+	view:     Search_Query_View,
+	index:    ^Search_Index,
+	request:  Search_Request,
+	parsed:   ^fq.Parsed,
+	knn:      ^fq.Vector_Query,
+	sort:     Search_Sort,
+	pick:     Search_Pick,
+	options:  fi.Execute_Options,
+	scored:   fi.Execute_Options,
+	window:   int,
+	capped:   bool,
+	unsorted: bool,
+	picking:  bool,
+}
+
 cmd_ft_search :: proc(c: ^Conn, argv: [][]u8) {
-	reader := search_scope()
-	index := search_query_index(c, string(argv[1]), reader)
-	if index == nil {
-		return
+	ft_search_command(c, argv, nil)
+}
+
+ft_search_command :: proc(c: ^Conn, argv: [][]u8, walker: ^Search_Walker, plan: ^Search_Walk_Plan = nil) {
+	p: FT_Search_Prepared
+	defer ft_search_close(&p)
+	if ft_search_prepare(c, argv, &p, plan) {
+		ft_search_finish(c, &p, walker)
 	}
-	request, error := search_request_parse(argv[3:], on_json = index.spec.on_json)
-	if error != "" {
-		reply_error(c, error)
-		return
-	}
-	search_run(c, index, reader, string(argv[2]), &request)
+}
+
+ft_search_close :: proc(p: ^FT_Search_Prepared) {
+	fq.parsed_destroy(p.parsed)
+	search_query_view_close(&p.view)
 }
 
 search_note_dialect :: proc "contextless" (index: ^Search_Index, dialect: int) {
@@ -178,20 +198,31 @@ search_query_view_close :: proc(q: ^Search_Query_View) {
 	}
 }
 
-@(private = "file")
-search_run :: proc(c: ^Conn, index: ^Search_Index, reader: ow.Scope, query: string, request: ^Search_Request) {
+ft_search_prepare :: proc(c: ^Conn, argv: [][]u8, p: ^FT_Search_Prepared, plan: ^Search_Walk_Plan = nil) -> bool {
+	reader := search_scope()
+	p.index = search_query_index(c, string(argv[1]), reader)
+	if p.index == nil {
+		return false
+	}
+	index := p.index
+	problem: string
+	p.request, problem = search_request_parse(argv[3:], on_json = index.spec.on_json)
+	if problem != "" {
+		reply_error(c, problem)
+		return false
+	}
+	request := &p.request
 	if request.json_expand {
 		if reason := search_expand_error(c, request.query_options.dialect, index.spec.on_json); reason != "" {
 			reply_error(c, reason)
-			return
+			return false
 		}
 	}
 	a := context.temp_allocator
-	view: Search_Query_View
-	defer search_query_view_close(&view)
-	if !search_query_view_open(&view, index, reader, request.timeout_ms, request.in_keys) {
+	view := &p.view
+	if !search_query_view_open(view, index, reader, request.timeout_ms, request.in_keys) {
 		reply_error(c, SEARCH_OUT_OF_MEMORY)
-		return
+		return false
 	}
 	if request.has_in_keys && view.state.keys == nil {
 		view.state.keys = make(map[string]bool, 1, a)
@@ -202,60 +233,85 @@ search_run :: proc(c: ^Conn, index: ^Search_Index, reader: ow.Scope, query: stri
 		}
 	}
 	indexes := view.view.indexes
-	parsed, parse_error := fi.parse(indexes[0], query, request.query_options)
-	defer fq.parsed_destroy(parsed)
+	parse_error: fq.Error
+	p.parsed, parse_error = fi.parse(indexes[0], string(argv[2]), request.query_options)
 	if parse_error.code != .None {
 		reply_error(c, fq.error_reply(parse_error, a))
-		return
+		return false
 	}
+	parsed := p.parsed
 	search_note_dialect(index, request.query_options.dialect)
 	search_apply_legacy_filters(&parsed.query, indexes[0], request.filters[:])
 	if len(request.in_fields) > 0 {
 		search_limit_text_fields(parsed, indexes[0], request.in_fields)
 	}
-	knn := search_knn(parsed)
+	p.knn = search_knn(parsed)
+	knn := p.knn
 	if knn != nil && knn.score_alias == "" {
 		knn.score_alias = fmt.tprintf("__%s_score", index.spec.definition.fields[knn.field].name)
 	}
 	if len(view.snapshots) == 0 {
 		if error := search_validate_empty_vectors(parsed, indexes[0]); error.code != .None {
 			reply_error(c, fq.error_reply(error, a))
-			return
+			return false
 		}
 	}
 	if error := search_snippet_validate(index, request); error != "" {
 		reply_error(c, error)
-		return
+		return false
 	}
-	sort, sort_error := search_sort_spec(index, request, parsed, knn != nil)
+	sort_error: string
+	p.sort, sort_error = search_sort_spec(index, request, parsed, knn != nil)
 	if sort_error != "" {
 		reply_error(c, sort_error)
-		return
+		return false
 	}
-	capped := request.query_options.dialect == 4 && !request.with_count
-	unsorted := capped && knn == nil && !request.has_sort && !search_query_has_text(&parsed.query, parsed.query.root)
-	if unsorted {
+	if request.snippet.deferred {
+		view.state.carry = {armed = true}
+	}
+	sort := &p.sort
+	p.capped = request.query_options.dialect == 4 && !request.with_count
+	p.unsorted = p.capped && knn == nil && !request.has_sort && !search_query_has_text(&parsed.query, parsed.query.root)
+	if p.unsorted {
 		sort.kind = .Id
 	}
-	options := request.execute_options
+	options := &p.options
+	options^ = request.execute_options
 	options.unscored_wildcard = request.has_in_keys
-	window := search_window(request.offset, request.count)
-	if search_ranked_window(&sort, knn != nil, options.scorer_kind) || (knn == nil && window == 0 && !search_order_whole()) {
-		options.limit = window
+	p.window = search_window(request.offset, request.count)
+	if search_ranked_window(sort, knn != nil, options.scorer_kind) || (knn == nil && p.window == 0 && !search_order_whole()) {
+		options.limit = p.window
 	}
-	pick := Search_Pick{sort = &sort, keep = max(int) if search_order_whole() else window, now = view.state.now, source = search_sort_source(&sort)}
-	picking := knn == nil && !(sort.kind == .Score && fi.scorer_needs(options.scorer_kind, .Normalised))
-	scored := options
-	search_plain_options(&options, &view, index, parsed, request, &sort, knn != nil, window)
+	p.pick = Search_Pick{sort = sort, keep = max(int) if search_order_whole() else p.window, now = view.state.now, source = search_sort_source(sort)}
+	p.picking = knn == nil && !(sort.kind == .Score && fi.scorer_needs(options.scorer_kind, .Normalised))
+	p.scored = options^
+	search_plain_options(options, view, index, parsed, request, sort, knn != nil, p.window)
 	when ODIN_TEST {
-		search_route_note(c, &view, options.scorer_kind, parsed)
+		search_route_note(c, view, options.scorer_kind, parsed)
 	}
-	rows, total, truncated, good := search_collect(c, &view, parsed, options, knn, sort.kind == .Id && knn == nil, &pick if picking else nil)
+	if plan != nil {
+		search_walk_plan_begin(plan, index, &request.query_options)
+		walked := search_collect_options(view, options^)
+		for data, i in indexes {
+			search_walk_plan_add(plan, .Query, i, view, parsed, walked, search_knn_k(data, knn))
+		}
+	}
+	return true
+}
+
+ft_search_finish :: proc(c: ^Conn, p: ^FT_Search_Prepared, walker: ^Search_Walker) {
+	view := &p.view
+	request := &p.request
+	index := p.index
+	knn := p.knn
+	by_id := p.sort.kind == .Id && knn == nil
+	pick := &p.pick if p.picking else nil
+	rows, total, truncated, good := search_collect(c, view, p.parsed, p.options, knn, walker, by_id, pick)
 	if good && view.state.refused {
 		view.state.refused = false
-		pick.source.numbers = nil
+		p.pick.source.numbers = nil
 		search_plain_note(.Redone)
-		rows, total, truncated, good = search_collect(c, &view, parsed, scored, knn, sort.kind == .Id && knn == nil, &pick if picking else nil)
+		rows, total, truncated, good = search_collect(c, view, p.parsed, p.scored, knn, walker, by_id, pick)
 	}
 	if !good {
 		return
@@ -270,11 +326,11 @@ search_run :: proc(c: ^Conn, index: ^Search_Index, reader: ow.Scope, query: stri
 		search_rows_first(ordered, total, &nearest, false)
 		ordered = ordered[:total]
 	}
-	if !picking {
+	if !p.picking {
 		for &row in ordered {
-			row.sort = search_row_sort_value(&row, sort, view.state.now, &pick.source)
+			row.sort = search_row_sort_value(&row, p.sort, view.state.now, &p.pick.source)
 		}
-		search_rows_first(ordered, min(window, len(ordered)), &sort)
+		search_rows_first(ordered, min(p.window, len(ordered)), &p.sort)
 	}
 	begin := min(request.offset, len(ordered))
 	end := begin + min(request.count, len(ordered) - begin)
@@ -285,32 +341,37 @@ search_run :: proc(c: ^Conn, index: ^Search_Index, reader: ow.Scope, query: stri
 		search_execution_error(c, .Timeout, {})
 		return
 	}
-	if capped {
+	if p.capped {
 		total = min(total, request.count)
-		if unsorted && c.resp < RESP3 && search_reads_no_documents(index, request) {
+		if p.unsorted && c.resp < RESP3 && search_reads_no_documents(index, request) {
 			total = min(total, 1)
 		}
 	}
 	if index.uses < max(i64) {
 		index.uses += 1
 	}
-	search_profile_note(c, &parsed.query, end - begin, total, truncated, knn != nil, !request.no_content)
-	search_reply_rows(c, index, request, ordered[begin:end], total, sort, view.state.now, truncated)
+	search_profile_note(c, &p.parsed.query, end - begin, total, truncated, knn != nil, !request.no_content)
+	search_reply_rows(c, index, request, ordered[begin:end], total, p.sort, view.state.now, truncated, &view.state.carry, walker)
 }
 
 search_ranked_window :: proc(sort: ^Search_Sort, knn: bool, scorer: fi.Scorer_Kind) -> bool {
 	return sort.kind == .Score && !knn && !sort.scoped && !sort.desc && !search_order_whole() && !fi.scorer_needs(scorer, .Normalised)
 }
 
-search_collect :: proc(c: ^Conn, view: ^Search_Query_View, parsed: ^fq.Parsed, options: fi.Execute_Options, knn: ^fq.Vector_Query, by_id := false, pick: ^Search_Pick = nil) -> (rows: []Search_Row, total: int, truncated, good: bool) {
+search_collect_options :: #force_inline proc(view: ^Search_Query_View, options: fi.Execute_Options) -> fi.Execute_Options {
 	opts := options
 	opts.view = &view.view
 	opts.builtin_patterns = true
+	return opts
+}
+
+search_collect :: proc(c: ^Conn, view: ^Search_Query_View, parsed: ^fq.Parsed, options: fi.Execute_Options, knn: ^fq.Vector_Query, walker: ^Search_Walker, by_id := false, pick: ^Search_Pick = nil) -> (rows: []Search_Row, total: int, truncated, good: bool) {
+	opts := search_collect_options(view, options)
 	found := make([dynamic]Search_Row, context.temp_allocator)
 	normalised := fi.scorer_needs(opts.scorer_kind, .Normalised)
 	maximum := 0.0
 	for data in view.view.indexes {
-		result, problem, query_error := search_execute_partition(data, parsed, opts, knn)
+		result, problem, query_error := search_execute_partition(walker, view, data, parsed, opts, knn)
 		if problem == .None && search_deadline_reached(&view.state) {
 			problem = .Timeout
 		}
@@ -586,15 +647,30 @@ search_validate_empty_vectors :: proc(parsed: ^fq.Parsed, data: ^fi.Index) -> fq
 	return {}
 }
 
-@(private = "file")
-search_execute_partition :: proc(data: ^fi.Index, parsed: ^fq.Parsed, options: fi.Execute_Options, knn: ^fq.Vector_Query) -> (fi.Result, fi.Error, fq.Error) {
+search_knn_widen :: #force_inline proc(data: ^fi.Index, knn: ^fq.Vector_Query) -> (u64, bool) {
 	if !labels_on || knn == nil || !fi.vector_has(data.definition.fields[knn.field].vector, .Exhaustive) || knn.k == 0 {
-		return fi.execute(data, parsed, options)
+		return 0, false
+	}
+	return max(knn.k, u64(fi.vector_count(data, knn.field))), true
+}
+
+search_knn_k :: proc(data: ^fi.Index, knn: ^fq.Vector_Query) -> u64 {
+	if k, widened := search_knn_widen(data, knn); widened {
+		return k
+	}
+	return knn.k if knn != nil else 0
+}
+
+@(private = "file")
+search_execute_partition :: proc(walker: ^Search_Walker, view: ^Search_Query_View, data: ^fi.Index, parsed: ^fq.Parsed, options: fi.Execute_Options, knn: ^fq.Vector_Query) -> (fi.Result, fi.Error, fq.Error) {
+	k, widened := search_knn_widen(data, knn)
+	if !widened {
+		return search_walk_query(walker, .Query, view, data, parsed, options)
 	}
 	prior := knn.k
-	knn.k = max(knn.k, u64(fi.vector_count(data, knn.field)))
+	knn.k = k
 	defer knn.k = prior
-	return fi.execute(data, parsed, options)
+	return search_walk_query(walker, .Query, view, data, parsed, options)
 }
 
 @(private = "file")

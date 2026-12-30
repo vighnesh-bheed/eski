@@ -1291,7 +1291,6 @@ search_snippets_second_pass_keeps_the_first_deadline :: proc(t: ^testing.T) {
 	order_setup(t, &c, 60)
 	defer order_cleanup(&c)
 	defer search_deadline_seen = {}
-	defer search_deadline_carry = {}
 	search_deadline_seen = {}
 	reply := set_test_call(&c, cmd_ft_search, []string{"FT.SEARCH", "ord", "alpha", "HIGHLIGHT", "LIMIT", "0", "5", "TIMEOUT", "100000"})
 	testing.expectf(t, len(reply) > 0 && reply[0] != '-' && strings.contains(reply, "<b>alpha</b>"), "the highlighted search answered %q", reply)
@@ -1339,13 +1338,13 @@ search_snippets_second_pass_keeps_the_first_deadline :: proc(t: ^testing.T) {
 	}
 	search_query_view_close(&fresh.view)
 	testing.expect(t, answered && c.wlen == 0 && marked > 0)
-	search_deadline_carry = {false, 12345}
-	search_snippet_deadline(&request)
+	carry := Search_Deadline_Carry{false, 12345}
+	search_snippet_deadline(&request, &carry)
 	testing.expect_value(t, request.snippet.deadline, 12345)
-	testing.expect_value(t, search_deadline_carry, Search_Deadline_Carry{})
+	testing.expect_value(t, carry, Search_Deadline_Carry{})
 	request.snippet.started = 7_000_000
-	search_deadline_carry = {true, 0}
-	search_snippet_deadline(&request)
+	carry = {true, 0}
+	search_snippet_deadline(&request, &carry)
 	testing.expect_value(t, request.snippet.deadline, 7_000_000 + 100_000 * 1_000_000)
 	for &row in rows {
 		row.matches = nil
@@ -1356,8 +1355,8 @@ search_snippets_second_pass_keeps_the_first_deadline :: proc(t: ^testing.T) {
 	search_query_view_close(&stale.view)
 	testing.expect(t, !answered && strings.contains(string(c.wbuf[:c.wlen]), "Timeout limit was reached"))
 	request.timeout_ms = 0
-	search_deadline_carry = {false, 12345}
-	search_snippet_deadline(&request)
+	carry = {false, 12345}
+	search_snippet_deadline(&request, &carry)
 	testing.expect_value(t, request.snippet.deadline, 0)
 }
 

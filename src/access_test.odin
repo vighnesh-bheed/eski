@@ -18,7 +18,7 @@ Access_Fixture :: struct {
 fixture_open :: proc(t: ^testing.T, f: ^Access_Fixture) {
 	access_init()
 	lb.config_destroy(&label_scheme)
-	lb.table_destroy(&label_table)
+	label_table_drop()
 	lb.config_init(&label_scheme)
 	for name in ([]string{"U", "C", "S", "TOP SECRET"}) {
 		testing.expect_value(t, lb.config_add_level(&label_scheme, name), lb.Config_Error.None)
@@ -43,6 +43,17 @@ fixture_open :: proc(t: ^testing.T, f: ^Access_Fixture) {
 	f.c.wbuf = cast([^]u8)runtime.heap_alloc(f.c.wcap)
 }
 
+label_table_drop :: proc() {
+	for &slot in access_vis_slots {
+		if slot.live {
+			lb.visibility_destroy(&slot.vis)
+		}
+		slot = {}
+	}
+	clear(&access_vis_where)
+	lb.table_destroy(&label_table)
+}
+
 @(private = "file")
 fixture_close :: proc(f: ^Access_Fixture) {
 	for len(label_contexts) > 0 {
@@ -56,7 +67,7 @@ fixture_close :: proc(f: ^Access_Fixture) {
 	access = {}
 	labels_on = false
 	lb.config_destroy(&label_scheme)
-	lb.table_destroy(&label_table)
+	label_table_drop()
 	lb.config_default(&label_scheme)
 	lb.table_init(&label_table)
 	access_scheme_changed()

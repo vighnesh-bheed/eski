@@ -140,7 +140,7 @@ search_row_distance :: proc(row: ^Search_Row, name: string) -> (f64, bool) {
 	return 0, false
 }
 
-search_reply_rows :: proc(c: ^Conn, index: ^Search_Index, request: ^Search_Request, rows: []Search_Row, total: int, sort: Search_Sort, now: u64, truncated: bool) {
+search_reply_rows :: proc(c: ^Conn, index: ^Search_Index, request: ^Search_Request, rows: []Search_Row, total: int, sort: Search_Sort, now: u64, truncated: bool, carry: ^Search_Deadline_Carry, walker: ^Search_Walker) {
 	n := int(request.with_scores) + int(request.with_sort_keys) + int(!request.no_content) + int(request.with_payloads)
 	matched: ^Search_Page_View
 	defer if matched != nil {
@@ -152,8 +152,8 @@ search_reply_rows :: proc(c: ^Conn, index: ^Search_Index, request: ^Search_Reque
 			reply_error(c, SEARCH_OUT_OF_MEMORY)
 			return
 		}
-		search_snippet_deadline(request)
-		if !search_snippet_matches(c, matched, index, request, rows) {
+		search_snippet_deadline(request, carry)
+		if !search_snippet_matches(c, matched, index, request, rows, walker) {
 			return
 		}
 	}
