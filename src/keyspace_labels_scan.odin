@@ -1,14 +1,18 @@
 package main
 
 import "base:intrinsics"
+import "core:slice"
 import lb "label"
 
 LABEL_SCAN_ALIGN :: u64(1) << 16
 LABEL_SCAN_POS_BITS :: 48
 LABEL_SCAN_POS_MASK :: (u64(1) << LABEL_SCAN_POS_BITS) - 1
+LABEL_SCAN_SPAN :: 8
+LABEL_KEYS_SPAN :: 64
 LABEL_RANDOM_TRIES :: 100
 
 label_visible_parts: [dynamic]^Db
+label_walk_slots: [dynamic]Slot_Rank
 
 label_visible_order :: proc(dbi: int) -> []^Db {
 	clear(&label_visible_parts)
@@ -132,43 +136,17 @@ label_keyspace_line_shared :: proc(dbi: int) -> (keys, expires: int, avg_ttl: i6
 	return
 }
 
-label_keys :: proc(dbi: int, pat: []u8, all: bool) #no_bounds_check {
+label_keys :: proc(dbi: int, pat: []u8, all: bool) {
 	if owner_user() {
 		owner_keys(dbi, pat, all)
 		return
 	}
 	clear(&key_scratch)
-	now := srv.now_ms
 	for p in label_visible_order(dbi) {
-		if db_size_of(p) == 0 {
-			continue
-		}
-		for k in 0 ..< 2 {
-			if k == 1 && p.rehash_idx < 0 {
-				break
-			}
-			t := &p.t[k]
-			for g in 0 ..< t.groups {
-				full := group_full(group_load(t.ctrl, g))
-				for full != 0 {
-					i := int(g << GROUP_SHIFT) + int(intrinsics.count_trailing_zeros(full))
-					full &= full - 1
-					if p.expires > 0 {
-						exp := slot_deadline(p, t, i)
-						if exp != 0 && exp <= now {
-							continue
-						}
-					}
-					kb := key_bytes(&t.slots[i].key, &p.slab)
-					if !all && !glob_match(pat, kb, false) {
-						continue
-					}
-					if label_shadowed(dbi, p, kb) {
-						continue
-					}
-					append(&key_scratch, transmute(string)kb)
-				}
-			}
+		pass := Label_Scan{db = p, dbi = dbi, pattern = pat, filtered = !all, now = srv.now_ms}
+		pos: u64
+		for done := db_size_of(p) == 0; !done; {
+			pos, done = label_scan_round(&pass, pos, LABEL_KEYS_SPAN)
 		}
 	}
 }
@@ -201,7 +179,9 @@ label_scan_offer :: proc(pass: ^Label_Scan, t: ^Table, slot: int, name: []u8) {
 	append(&key_scratch, transmute(string)name)
 }
 
-label_scan_home :: proc(pass: ^Label_Scan, t: ^Table, home: u64, lo: u64, hi: u64, open_end: bool) #no_bounds_check {
+@(private = "file")
+label_walk_home :: proc(db: ^Db, k: int, home: u64, lo: u64, hi: u64, open_end: bool) #no_bounds_check {
+	t := &db.t[k]
 	group := home
 	hop: u64
 	for {
@@ -210,13 +190,10 @@ label_scan_home :: proc(pass: ^Label_Scan, t: ^Table, home: u64, lo: u64, hi: u6
 		for occupied != 0 {
 			slot := int(group << GROUP_SHIFT) + int(intrinsics.count_trailing_zeros(occupied))
 			occupied &= occupied - 1
-			name := key_bytes(&t.slots[slot].key, &pass.db.slab)
-			h := hash_bytes(name)
-			if hash_home(h, t.groups) != home || h < lo || (!open_end && h >= hi) {
-				continue
+			h := hash_bytes(key_bytes(&t.slots[slot].key, &db.slab))
+			if hash_home(h, t.groups) == home && h >= lo && (open_end || h < hi) {
+				append(&label_walk_slots, Slot_Rank{hash = h, at = slot << 1 | k})
 			}
-			pass.examined += 1
-			label_scan_offer(pass, t, slot, name)
 		}
 		if group_empty(ctrl) != 0 {
 			return
@@ -225,36 +202,41 @@ label_scan_home :: proc(pass: ^Label_Scan, t: ^Table, home: u64, lo: u64, hi: u6
 	}
 }
 
-label_scan_range :: proc(pass: ^Label_Scan, t: ^Table, lo: u64, hi: u64, open_end: bool) {
-	if t.groups == 0 || t.live == 0 {
-		return
+label_walk :: proc(db: ^Db, pos: u64, span: int, align: u64) -> (ranks: []Slot_Rank, next: u64, done: bool) {
+	spans := u64(1)
+	for int(spans) * span < db_size_of(db) {
+		spans <<= 1
 	}
-	first := hash_home(lo, t.groups)
-	last := t.groups - 1 if open_end else hash_home(hi - 1, t.groups)
-	for g := first; g <= last; g += 1 {
-		label_scan_home(pass, t, g, lo, hi, open_end)
+	next = group_floor(spans, hash_home(pos, spans) + 1)
+	if next != 0 {
+		next = (next + align - 1) &~ (align - 1)
 	}
-}
-
-label_scan_round :: proc(pass: ^Label_Scan, pos: u64) -> (next: u64, done: bool) {
-	db := pass.db
-	narrow := &db.t[0]
-	if db.rehash_idx >= 0 && db.t[1].groups < narrow.groups {
-		narrow = &db.t[1]
-	}
-	floor := group_floor(narrow.groups, hash_home(pos, narrow.groups) + 1)
-	open_end := floor == 0
-	if !open_end {
-		next = (floor + LABEL_SCAN_ALIGN - 1) &~ (LABEL_SCAN_ALIGN - 1)
-		if next == 0 {
-			open_end = true
+	done = next == 0
+	clear(&label_walk_slots)
+	for k in 0 ..< 2 {
+		t := &db.t[k]
+		if (k == 1 && db.rehash_idx < 0) || t.groups == 0 || t.live == 0 {
+			continue
+		}
+		last := t.groups - 1 if done else hash_home(next - 1, t.groups)
+		for home := hash_home(pos, t.groups); home <= last; home += 1 {
+			label_walk_home(db, k, home, pos, next, done)
 		}
 	}
-	label_scan_range(pass, &db.t[0], pos, next, open_end)
-	if db.rehash_idx >= 0 {
-		label_scan_range(pass, &db.t[1], pos, next, open_end)
+	slice.sort_by_with_data(label_walk_slots[:], slot_rank_before, db)
+	return label_walk_slots[:], next, done
+}
+
+label_scan_round :: proc(pass: ^Label_Scan, pos: u64, span: int) -> (next: u64, done: bool) {
+	ranks: []Slot_Rank
+	ranks, next, done = label_walk(pass.db, pos, span, LABEL_SCAN_ALIGN)
+	for r in ranks {
+		t := &pass.db.t[r.at & 1]
+		slot := r.at >> 1
+		pass.examined += 1
+		label_scan_offer(pass, t, slot, key_bytes(&t.slots[slot].key, &pass.db.slab))
 	}
-	return next, open_end
+	return
 }
 
 label_scan :: proc(dbi: int, cursor: u64, count: i64, pat: []u8, has_pat: bool) -> u64 {
@@ -277,7 +259,7 @@ label_scan :: proc(dbi: int, cursor: u64, count: i64, pat: []u8, has_pat: bool) 
 		pass := Label_Scan{db = p, dbi = dbi, pattern = pat, filtered = has_pat, now = srv.now_ms, own = p == db_cur}
 		finished := db_size_of(p) == 0
 		for !finished && rounds > 0 {
-			next, done := label_scan_round(&pass, pos)
+			next, done := label_scan_round(&pass, pos, LABEL_SCAN_SPAN)
 			rounds -= 1
 			if done {
 				finished = true

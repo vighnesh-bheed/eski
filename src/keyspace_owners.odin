@@ -15,9 +15,6 @@ OWNER_SAMPLE_BUCKETS :: 48
 Owner_Active :: enum u8 {
 	Expire,
 	Field,
-	Hash_Resize,
-	Set_Resize,
-	Zset_Resize,
 	Rehash,
 }
 
@@ -42,9 +39,9 @@ Owner_Ctx :: struct {
 
 OWNER_HEAD_BYTES :: offset_of(Owner_Part, db)
 
-#assert(OWNER_HEAD_BYTES == 48)
+#assert(OWNER_HEAD_BYTES == 32)
 #assert(OWNER_HEAD_BYTES + size_of(Db_Core) == size_of(Owner_Part))
-#assert(size_of(Owner_Part) == 376)
+#assert(size_of(Owner_Part) == 360)
 #assert(offset_of(Db, slab) == size_of(Db_Core))
 #assert(offset_of(Owner_Ctx, hreg) == 0)
 #assert(size_of(Owner_Ctx) == 152)
@@ -761,19 +758,8 @@ owner_enroll :: proc(p: ^Owner_Part) {
 	if d.expires > 0 {
 		owner_active_add(p, .Expire)
 	}
-	if d.hreg != nil {
-		if d.hreg.len > 0 {
-			owner_active_add(p, .Field)
-		}
-		if d.hreg.resize_head != nil {
-			owner_active_add(p, .Hash_Resize)
-		}
-		if d.sctx.resize_head != nil {
-			owner_active_add(p, .Set_Resize)
-		}
-		if d.zctx.resize_head != nil {
-			owner_active_add(p, .Zset_Resize)
-		}
+	if d.hreg != nil && d.hreg.len > 0 {
+		owner_active_add(p, .Field)
 	}
 	if d.rehash_idx >= 0 {
 		owner_active_add(p, .Rehash)
@@ -1385,70 +1371,6 @@ owner_field_tick :: proc(deadline: i64, now: u64) {
 		}
 		owner_touch(d)
 		hash_expire_partition(d, now)
-		owner_settle()
-	}
-}
-
-owner_resize_tick :: proc(k: Owner_Active, deadline: i64) {
-	list := &owner_active[k]
-	budget := len(list)
-	next := &owner_active_next[k]
-	for budget > 0 && len(list) > 0 && now_ns() < deadline {
-		budget -= 1
-		if next^ >= len(list) {
-			next^ = 0
-		}
-		p := list[next^]
-		d := owner_db(p)
-		pending := false
-		if d.hreg != nil {
-			switch k {
-			case .Hash_Resize:
-				pending = d.hreg.resize_head != nil
-			case .Set_Resize:
-				pending = d.sctx.resize_head != nil
-			case .Zset_Resize:
-				pending = d.zctx.resize_head != nil
-			case .Expire, .Field, .Rehash:
-			}
-		}
-		if !pending {
-			owner_active_drop(p, k)
-			continue
-		}
-		next^ += 1
-		owner_touch(d)
-		for _ in 0 ..< 16 {
-			done := false
-			switch k {
-			case .Hash_Resize:
-				h, _ := ht.maintenance_step(d.hreg, ht.RESIZE_WRITE_SCANS, ht.RESIZE_WRITE_MOVES)
-				if h == nil {
-					done = true
-				} else {
-					hash_sync(d, h)
-				}
-			case .Set_Resize:
-				h, _ := st.maintenance_step(d.sctx, st.RESIZE_WRITE_SCANS, st.RESIZE_WRITE_MOVES)
-				if h == nil {
-					done = true
-				} else {
-					set_sync(d, h)
-				}
-			case .Zset_Resize:
-				h, _ := zt.maintenance_step(d.zctx, zt.RESIZE_WRITE_SCANS, zt.RESIZE_WRITE_MOVES)
-				if h == nil {
-					done = true
-				} else {
-					zset_sync(d, h)
-				}
-			case .Expire, .Field, .Rehash:
-				done = true
-			}
-			if done || now_ns() >= deadline {
-				break
-			}
-		}
 		owner_settle()
 	}
 }

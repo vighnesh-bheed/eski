@@ -14,9 +14,9 @@ os.environ.pop('DEBUGINFOD_URLS', None)
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = Path(__file__).resolve().parent
-QUALIFIED_SOURCE = 'ec23839e878778dcf05af6b4254036bee6477628c593512291cfc192c07ae168'
-QUALIFIED_SERVER = '54793f8899e71f64506d8f554ceae11db78c2ec7ed8fc629000190c9aac3fa17'
-QUALIFIED_TSAN_SERVER = 'b19117c00be6fafbb942a958c8a21b930a24faeb651f3332e988cf1b2b4ac443'
+QUALIFIED_SOURCE = 'fad554e919d686d817e00782bbf0576538f644abeaac4096dae53e48e84a1551'
+QUALIFIED_SERVER = '25414c39e6b6e5456ce2280d790945838dc272c4354cf347cea21b6174e67428'
+QUALIFIED_TSAN_SERVER = '1c4b06da2ab82abc9f7734beb0d469bd34ed6b0fb4b3e67722ec29e3b5276f5e'
 INVARIANTS = ['callback_lifetime_requires_join_not_park', 'no_fork_snapshot_with_live_worker_owners',
               'accepted_mutations_and_effects_reconciled_before_snapshot',
               'snapshot_contains_all_accepted_mutations', 'ordinary_libc_fork_runs_registered_hooks',

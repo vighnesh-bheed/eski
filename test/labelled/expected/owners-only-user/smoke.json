@@ -218,9 +218,11 @@
   },
   {
    "id": "idle-maintenance",
-   "reason": "The two 12,288-member dictionaries are still migrating when the command-free two-second window ends. Type maintenance of a user's partition takes at most 16 steps per tick, compared with up to 64 for shared partitions.",
-   "doc": "docs/owners.md#keys",
+   "reason": "A large hash, set or sorted set moves to a new table only with writes to that collection while a label scheme or owner mode is configured, so the order of its members cannot show how much maintenance other scopes needed. Smoke's three idle checks stop writing during such a move and wait for it to end, so they still find two tables after the two-second window.",
+   "doc": "docs/labels.md#keys",
    "entries": [
+    "idle hash member migration",
+    "idle set member migration",
     "idle zset dictionary migration"
    ]
   },

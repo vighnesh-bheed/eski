@@ -6,7 +6,7 @@
   "src/keyspace_object.odin": "0cb57e5369dd74f2f3d18dcd6f024e662d615a099eaf774262305a3dd03e56b8",
   "src/keyspace_snapshot.odin": "514806a9de9eccb52ecbc3150771027ec5999c9c6b03e8ab6fb2e4a7bacd7e83",
   "src/slab.odin": "f52315c0c6d46329b642e8c245a4291b2552a1cbc020d86a7a735198768882bb",
-  "src/store.odin": "3d7fcef4044b9d10512585b1cfd199ee18febd34479f0e51ac2d9d820838c0f0",
+  "src/store.odin": "13d491586882810146b533eac2e4bfb84c11de1ae39c995e462b96dacb9ad402",
   "src/table.odin": "c2564911749aab58f360f5efd3e7169dc2cca77f39bf3a440f6cdf10fbf8cd89",
   "src/value.odin": "636603b03555f5724db5bb2a54b490b5d608739226573eb14a65b03e2acf978c"
 }

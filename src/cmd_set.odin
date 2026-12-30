@@ -1,6 +1,5 @@
 package main
 
-import "base:runtime"
 import st "settype"
 import ht "hashtype"
 
@@ -898,7 +897,7 @@ set_resize_tick :: proc "contextless" () {
 	deadline := now_ns() + 150_000
 	scans, moves, grants := 4096, 256, 64
 	empty, visits := 0, 0
-	finished := false
+	finished := labels_on
 	for grants > 0 && empty < len(db_parts) && visits < 128 && !finished {
 		visits += 1
 		d := db_parts[set_resize_db_next]
@@ -922,10 +921,6 @@ set_resize_tick :: proc "contextless" () {
 				break
 			}
 		}
-	}
-	if owners_on && len(owner_active[.Set_Resize]) > 0 && now_ns() < deadline {
-		context = runtime.default_context()
-		owner_resize_tick(.Set_Resize, deadline)
 	}
 	st.maintenance_release(deadline_ns = now_ns() + 50_000)
 }

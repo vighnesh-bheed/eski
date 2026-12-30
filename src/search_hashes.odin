@@ -583,28 +583,7 @@ search_scan :: proc(index: ^Search_Index) {
 SEARCH_SCAN_SEED :: u64(0x9E3779B97F4A7C15)
 
 @(private = "file")
-Search_Scan_Entry :: struct {
-	hash: u64,
-	at:   int,
-}
-
-#assert(size_of(Search_Scan_Entry) == 16)
-
-@(private = "file")
-search_scan_name :: #force_inline proc "contextless" (db: ^Db, at: int) -> string {
-	return string(key_bytes(&db.t[at & 1].slots[at >> 1].key, &db.slab))
-}
-
-@(private = "file")
-search_scan_before :: proc(a, b: Search_Scan_Entry, data: rawptr) -> bool {
-	if a.hash != b.hash {
-		return a.hash < b.hash
-	}
-	return search_scan_name((^Db)(data), a.at) < search_scan_name((^Db)(data), b.at)
-}
-
-@(private = "file")
-search_scan_collect :: proc(index: ^Search_Index, db: ^Db, now: u64, out: []Search_Scan_Entry) -> int {
+search_scan_collect :: proc(index: ^Search_Index, db: ^Db, now: u64, out: []Slot_Rank) -> int {
 	n := 0
 	for k in 0 ..< 2 {
 		if k == 1 && db.rehash_idx < 0 {
@@ -638,19 +617,19 @@ search_scan_collect :: proc(index: ^Search_Index, db: ^Db, now: u64, out: []Sear
 search_scan_db :: proc(index: ^Search_Index, db: ^Db) {
 	scope := search_db_scope(db)
 	now := hash_now()
-	entries, err := make([]Search_Scan_Entry, search_scan_collect(index, db, now, nil))
+	entries, err := make([]Slot_Rank, search_scan_collect(index, db, now, nil))
 	if err != nil {
 		store_fatal("out of memory")
 	}
 	defer delete(entries)
 	search_scan_collect(index, db, now, entries)
-	slice.sort_by_with_data(entries, search_scan_before, db)
+	slice.sort_by_with_data(entries, slot_rank_before, db)
 	for entry in entries {
 		slot := &db.t[entry.at & 1].slots[entry.at >> 1]
 		view: Object_View
 		value := value_object_read(slot.key.small.tag.val_form, slot.val, &view)
 		if search_document_live(value, index.spec.on_json, now) {
-			search_index_document(index, scope, search_scan_name(db, entry.at), value, now)
+			search_index_document(index, scope, slot_rank_name(db, entry.at), value, now)
 		}
 	}
 }

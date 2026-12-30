@@ -299,7 +299,7 @@ sl_update_score :: proc "contextless" (sl: ^Skiplist, x: ^Node, newscore: f64) {
 	sl_delete_node(sl, x, &update)
 	x.score = newscore
 	sl_insert_node(sl, x)
-	_ = dict_step(sl, RESIZE_WRITE_SCANS, RESIZE_WRITE_MOVES)
+	dict_step_write(sl)
 }
 
 sl_get_rank :: proc "contextless" (sl: ^Skiplist, score: f64, member: []u8) -> u64 {
@@ -514,7 +514,7 @@ dict_add :: proc "contextless" (sl: ^Skiplist, x: ^Node) {
 	}
 	_ = dict_place(sl.slots, u64(sl.cap - 1), x)
 	sl.count += 1
-	_ = dict_step(sl, RESIZE_WRITE_SCANS, RESIZE_WRITE_MOVES)
+	dict_step_write(sl)
 }
 
 dict_remove :: proc "contextless" (sl: ^Skiplist, x: ^Node) {
@@ -560,5 +560,5 @@ dict_after_remove :: proc "contextless" (sl: ^Skiplist) {
 		return
 	}
 	dict_shrink_if_needed(sl)
-	_ = dict_step(sl, RESIZE_WRITE_SCANS, RESIZE_WRITE_MOVES)
+	dict_step_write(sl)
 }

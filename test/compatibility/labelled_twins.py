@@ -716,7 +716,7 @@ class QuotaTwins(Base):
         sl.wait_for(lambda: ll.server_ms(b, mode) > at, what='the server clock to pass the destination deadline')
         sl.wait_for(lambda: lf.info(a, *top, section='stats')['expired_subkeys'] == '1',
                     what='the first twin to empty its destination partition')
-        empty_partition_and_space_bytes = 376 + 128
+        empty_partition_and_space_bytes = 360 + 128
         limit = a.call(*quota)[1] + empty_partition_and_space_bytes
         self.assertGreater(b.call(*quota)[1], limit)
         for c in (a, b):

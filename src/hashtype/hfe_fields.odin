@@ -45,7 +45,7 @@ store_deadline :: proc(h: Hash, field: []u8, deadline: u64) {
 	slot := table_find(h.table, field, hash_field(field))
 	vol_set(h.table, slot.blob, deadline)
 	if h.table.resize != nil {
-		table_step(h.table, RESIZE_WRITE_SCANS, RESIZE_WRITE_MOVES)
+		table_step_write(h.table)
 	}
 	settle(h)
 }

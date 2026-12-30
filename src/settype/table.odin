@@ -215,7 +215,7 @@ table_add :: proc(t: ^Table, m: []u8) -> bool {
 	table_grow_if_needed(t)
 	table_place(t, h, blob_new(t, m))
 	if t.resize != nil {
-		table_step(t, RESIZE_WRITE_SCANS, RESIZE_WRITE_MOVES)
+		table_step_write(t)
 	}
 	return true
 }
@@ -272,7 +272,7 @@ table_delete :: proc(t: ^Table, field: []u8) -> bool {
 		table_empty(t)
 	} else {
 		if t.resize != nil {
-			table_step(t, RESIZE_WRITE_SCANS, RESIZE_WRITE_MOVES)
+			table_step_write(t)
 		}
 		table_shrink_if_needed(t)
 	}

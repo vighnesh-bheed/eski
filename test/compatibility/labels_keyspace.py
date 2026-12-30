@@ -12,7 +12,7 @@ import unittest
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'test/threading'))
-from support import Client, Push, Server, ServerError, info
+from support import KEY_LISTINGS, MEMBER_LISTINGS, Client, Push, Server, ServerError, info
 
 BINARY = ROOT / 'bin/eski'
 KEYSPACE_THREADS = 0
@@ -315,6 +315,41 @@ class Labelled(unittest.TestCase):
             if cursor == 0:
                 break
         self.assertTrue(set(b'base%d' % i for i in range(400)) <= set(names))
+
+    def test_key_listings_ignore_how_far_a_resize_has_come(self):
+        for first in range(1, 6000, 97):
+            fresh = self.at('U', 'EVAL', KEY_LISTINGS, 0, first, first + 96)
+            time.sleep(.01)
+            self.assertEqual(self.at('U', 'EVAL', KEY_LISTINGS, 0, 1, 0), fresh, first)
+        self.assertEqual(sorted(fresh[0]), sorted(b'key:%d' % i for i in range(1, first + 97)))
+        self.assertEqual(scan_all(self.c, 'U', 'COUNT', 10), fresh[0])
+
+    def test_member_listings_keep_their_order_while_nobody_writes(self):
+        fresh = self.at('U', 'EVAL', MEMBER_LISTINGS, 0, 1, 3073)
+        time.sleep(1)
+        self.assertEqual(self.at('U', 'EVAL', MEMBER_LISTINGS, 0, 1, 0), fresh)
+        self.assertEqual(sorted(fresh[2]), sorted(b'm%d' % i for i in range(1, 3074)))
+
+    def test_scan_deletes_expired_names_only_after_a_write_pause(self):
+        c = self.c
+        c.call('DEBUG', 'SET-ACTIVE-EXPIRE', 0)
+        self.addCleanup(c.call, 'DEBUG', 'SET-ACTIVE-EXPIRE', 1)
+        c.call('SET', 'live', 1)
+        c.call('MULTI')
+        c.call('SET', 'due', 1, 'PX', 3)
+        c.call('CLIENT', 'PAUSE', 10000, 'WRITE')
+        c.call('EXEC')
+        self.addCleanup(c.call, 'CLIENT', 'UNPAUSE')
+        time.sleep(.05)
+        before = int(info(c, 'stats')['expired_keys'])
+        for options in ((), ('TYPE', 'string')):
+            self.assertEqual(c.call('SCAN', 0, *options), [b'0', [b'live']])
+        self.assertEqual(c.call('DBSIZE'), 2)
+        self.assertEqual(int(info(c, 'stats')['expired_keys']), before)
+        c.call('CLIENT', 'UNPAUSE')
+        self.assertEqual(c.call('SCAN', 0), [b'0', [b'live']])
+        self.assertEqual(c.call('DBSIZE'), 1)
+        self.assertEqual(int(info(c, 'stats')['expired_keys']), before + 1)
 
     def test_randomkey_finds_a_visible_name_when_most_are_shadowed_or_expired(self):
         for i in range(300):
@@ -922,7 +957,7 @@ class PartitionLimit(unittest.TestCase):
 
 class DeclassifyLeavesNothing(unittest.TestCase):
     def world(self, hidden):
-        server = start_server(('--label-partitions-max', '3'))
+        server = start_server(('--label-partitions-max', '3', '--debug-hash-seed', '11'))
         try:
             c = Client(server.port)
             c.call('ACL', 'SETUSER', 'default', 'clearance:*', 'trust:*')

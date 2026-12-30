@@ -304,58 +304,33 @@ owner_keyspace_line :: proc(dbi: int) -> (keys, expires: int, avg_ttl: i64, sube
 	return
 }
 
-owner_keys :: proc(dbi: int, pat: []u8, all: bool) #no_bounds_check {
+owner_keys :: proc(dbi: int, pat: []u8, all: bool) {
 	clear(&key_scratch)
-	now := srv.now_ms
 	sp := owner_reader_space(dbi)
+	pass := Owner_Scan {
+		base = Label_Scan{dbi = dbi, pattern = pat, filtered = !all, now = srv.now_ms},
+		sp   = sp,
+	}
 	if sp != nil {
 		own := owner_visible_own(sp)
 		ownc := make([]^Db, len(own), context.temp_allocator)
 		copy(ownc, own)
 		for p in ownc {
-			owner_keys_part(p, pat, all, now, dbi, sp, true)
+			owner_keys_part(&pass, p)
 		}
 	}
+	pass.phase = 1
 	for p in label_visible_order(dbi) {
-		owner_keys_part(p, pat, all, now, dbi, sp, false)
+		owner_keys_part(&pass, p)
 	}
 }
 
 @(private = "file")
-owner_keys_part :: proc(p: ^Db, pat: []u8, all: bool, now: i64, dbi: int, sp: ^Owner_Space, own: bool) #no_bounds_check {
-	if db_size_of(p) == 0 {
-		return
-	}
-	for k in 0 ..< 2 {
-		if k == 1 && p.rehash_idx < 0 {
-			break
-		}
-		t := &p.t[k]
-		for g in 0 ..< t.groups {
-			full := group_full(group_load(t.ctrl, g))
-			for full != 0 {
-				i := int(g << GROUP_SHIFT) + int(intrinsics.count_trailing_zeros(full))
-				full &= full - 1
-				if p.expires > 0 {
-					exp := slot_deadline(p, t, i)
-					if exp != 0 && exp <= now {
-						continue
-					}
-				}
-				kb := key_bytes(&t.slots[i].key, &p.slab)
-				if !all && !glob_match(pat, kb, false) {
-					continue
-				}
-				if own {
-					if owner_shadowed(sp, p, kb) {
-						continue
-					}
-				} else if owner_shared_hides(dbi, sp, p, kb) {
-					continue
-				}
-				append(&key_scratch, transmute(string)kb)
-			}
-		}
+owner_keys_part :: proc(pass: ^Owner_Scan, p: ^Db) {
+	pass.db = p
+	pos: u64
+	for done := db_size_of(p) == 0; !done; {
+		pos, done = owner_scan_round(pass, pos, LABEL_KEYS_SPAN)
 	}
 }
 
@@ -390,62 +365,16 @@ owner_scan_offer :: proc(pass: ^Owner_Scan, t: ^Table, slot: int, name: []u8) {
 }
 
 @(private = "file")
-owner_scan_home :: proc(pass: ^Owner_Scan, t: ^Table, home: u64, lo: u64, hi: u64, open_end: bool) #no_bounds_check {
-	group := home
-	hop: u64
-	for {
-		ctrl := group_load(t.ctrl, group)
-		occupied := group_full(ctrl)
-		for occupied != 0 {
-			slot := int(group << GROUP_SHIFT) + int(intrinsics.count_trailing_zeros(occupied))
-			occupied &= occupied - 1
-			name := key_bytes(&t.slots[slot].key, &pass.db.slab)
-			h := hash_bytes(name)
-			if hash_home(h, t.groups) != home || h < lo || (!open_end && h >= hi) {
-				continue
-			}
-			pass.examined += 1
-			owner_scan_offer(pass, t, slot, name)
-		}
-		if group_empty(ctrl) != 0 {
-			return
-		}
-		group = probe_next(t, group, &hop)
+owner_scan_round :: proc(pass: ^Owner_Scan, pos: u64, span: int) -> (next: u64, done: bool) {
+	ranks: []Slot_Rank
+	ranks, next, done = label_walk(pass.db, pos, span, OWNER_SCAN_ALIGN)
+	for r in ranks {
+		t := &pass.db.t[r.at & 1]
+		slot := r.at >> 1
+		pass.examined += 1
+		owner_scan_offer(pass, t, slot, key_bytes(&t.slots[slot].key, &pass.db.slab))
 	}
-}
-
-@(private = "file")
-owner_scan_range :: proc(pass: ^Owner_Scan, t: ^Table, lo: u64, hi: u64, open_end: bool) {
-	if t.groups == 0 || t.live == 0 {
-		return
-	}
-	first := hash_home(lo, t.groups)
-	last := t.groups - 1 if open_end else hash_home(hi - 1, t.groups)
-	for g := first; g <= last; g += 1 {
-		owner_scan_home(pass, t, g, lo, hi, open_end)
-	}
-}
-
-@(private = "file")
-owner_scan_round :: proc(pass: ^Owner_Scan, pos: u64) -> (next: u64, done: bool) {
-	db := pass.db
-	narrow := &db.t[0]
-	if db.rehash_idx >= 0 && db.t[1].groups < narrow.groups {
-		narrow = &db.t[1]
-	}
-	floor := group_floor(narrow.groups, hash_home(pos, narrow.groups) + 1)
-	open_end := floor == 0
-	if !open_end {
-		next = (floor + OWNER_SCAN_ALIGN - 1) &~ (OWNER_SCAN_ALIGN - 1)
-		if next == 0 {
-			open_end = true
-		}
-	}
-	owner_scan_range(pass, &db.t[0], pos, next, open_end)
-	if db.rehash_idx >= 0 {
-		owner_scan_range(pass, &db.t[1], pos, next, open_end)
-	}
-	return next, open_end
+	return
 }
 
 owner_scan :: proc(dbi: int, cursor: u64, count: i64, pat: []u8, has_pat: bool) -> u64 {
@@ -497,7 +426,7 @@ owner_scan :: proc(dbi: int, cursor: u64, count: i64, pat: []u8, has_pat: bool) 
 			}
 		}
 		for !finished && rounds > 0 {
-			next, done := owner_scan_round(&pass, pos)
+			next, done := owner_scan_round(&pass, pos, LABEL_SCAN_SPAN)
 			rounds -= 1
 			if done {
 				finished = true
