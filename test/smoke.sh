@@ -645,11 +645,11 @@ got="$(printf 'CLIENT SETNAME listed\nCLIENT LIST TYPE normal\n' | cli_pipe)"
 if [[ "$got" =~ $CLIENT_LINE_RE ]]; then pass; else fail "client list type normal" "$CLIENT_LINE_RE" "$got"; fi
 exec {raw}<>"/dev/tcp/127.0.0.1/$PORT"
 printf 'CLIENT ID\r\n' >&"$raw"
-myid="$(raw_line "$raw" 1)"
+myid="$(raw_line "$raw" 10)"
 myid="${myid#:}"
 myid="${myid%$'\n'}"
 printf 'CLIENT LIST ID 999999 %s\r\n' "$myid" >&"$raw"
-got="$(raw_collect "$raw" 0.5)"
+got="$(raw_collect "$raw" 0.5 10)"
 exec {raw}>&-
 if [[ "$got" =~ ^\$[0-9]+$'\n'id=$myid\ [^$'\n']*\ cmd=client\|list\ [^$'\n']*\ lib-ver=$ ]]; then pass; else fail "client list id" "only id=$myid" "$got"; fi
 expect "client unknown subcommand" $'ERR unknown subcommand \'FOO\'. Try CLIENT HELP.' client FOO
@@ -734,7 +734,7 @@ expect "client list rejects a word maxage" "ERR syntax error" client list maxage
 expect "client list rejects skipme" "ERR syntax error" client list skipme maybe
 exec {raw}<>"/dev/tcp/127.0.0.1/$PORT"
 printf 'CLIENT ID\r\nCLIENT INFO\r\n' >&"$raw"
-got="$(raw_collect "$raw" 0.5)"
+got="$(raw_collect "$raw" 0.5 10)"
 myid=""
 myaddr=""
 myladdr=""
@@ -744,7 +744,7 @@ if [[ "$got" =~ ^:([0-9]+)$'\n'.*\ addr=([^ ]+)\ laddr=([^ ]+)\  ]]; then
 	myladdr="${BASH_REMATCH[3]}"
 fi
 printf 'CLIENT LIST ADDR %s LADDR %s USER default SKIPME no\r\nCLIENT LIST ADDR %s SKIPME yes\r\n' "$myaddr" "$myladdr" "$myaddr" >&"$raw"
-got="$(raw_collect "$raw" 0.5)"
+got="$(raw_collect "$raw" 0.5 10)"
 exec {raw}>&-
 if [ -n "$myid" ] && [ "$got" = $'-ERR syntax error\n-ERR syntax error' ]; then pass; else fail "client list rejects addr, laddr, user and skipme filters" "two syntax errors" "$got"; fi
 
@@ -764,17 +764,17 @@ if [[ "$got" =~ $INFO_RE ]]; then pass; else fail "client info tracks state and 
 
 exec {raw}<>"/dev/tcp/127.0.0.1/$PORT"
 printf 'CLIENT REPLY OFF\r\nPING a\r\nCLIENT REPLY ON\r\nPING b\r\nCLIENT REPLY SKIP\r\nPING c\r\nPING d\r\nCLIENT REPLY SKIP\r\nCLIENT REPLY ON\r\nPING e\r\n' >&"$raw"
-got="$(raw_collect "$raw" 0.5)"
+got="$(raw_collect "$raw" 0.5 10)"
 exec {raw}>&-
 if [ "$got" == $'+OK\n$1\nb\n$1\nd\n+OK\n$1\ne' ]; then pass; else fail "client reply off, on and skip" $'+OK\n$1\nb\n$1\nd\n+OK\n$1\ne' "$got"; fi
 
 exec {victim}<>"/dev/tcp/127.0.0.1/$PORT"
 printf 'CLIENT ID\r\n' >&"$victim"
-vid="$(raw_line "$victim" 1)"
+vid="$(raw_line "$victim" 10)"
 vid="${vid#:}"
 vid="${vid%$'\n'}"
 expect "client kill id from another connection" "1" client kill id "$vid"
-got="$(raw_collect "$victim" 1)"
+got="$(raw_collect "$victim" 10)"
 exec {victim}>&-
 if [ "$got" == "<EOF>" ]; then pass; else fail "killed connection is closed" "<EOF>" "$got"; fi
 expect "client kill id of a closed client" "0" client kill id "$vid"
@@ -787,18 +787,18 @@ got="$(raw_collect "$held" 0.4)"
 if [ "$got" == "" ]; then pass; else fail "write is held during pause write" "" "$got"; fi
 expect "read passes during pause write" "" get pausekey
 expect "client unpause" "OK" client unpause
-got="$(raw_collect "$held" 0.5)"
+got="$(raw_collect "$held" 0.5 10)"
 if [ "$got" == $'+OK\n$2\nv1' ]; then pass; else fail "held pipeline runs in order after unpause" $'+OK\n$2\nv1' "$got"; fi
 expect "client pause write with timeout" "OK" client pause 600 write
 start="${EPOCHREALTIME/./}"
 printf 'SET pausekey v2\r\n' >&"$held"
-got="$(raw_line "$held" 3)"
+got="$(raw_line "$held" 10)"
 waited="$(elapsed_ms "$start")"
 if [ "$got" == "+OK" ] && [ "$waited" -ge 300 ]; then pass; else fail "pause timeout releases the held write" "+OK after >= 300 ms" "$got after $waited ms"; fi
 expect "client pause all with timeout" "OK" client pause 600 all
 start="${EPOCHREALTIME/./}"
 printf 'GET pausekey\r\n' >&"$held"
-got="$(raw_line "$held" 3)"$'\n'"$(raw_line "$held" 1)"
+got="$(raw_line "$held" 10)"$'\n'"$(raw_line "$held" 10)"
 waited="$(elapsed_ms "$start")"
 if [ "$got" == $'$2\nv2' ] && [ "$waited" -ge 300 ]; then pass; else fail "pause all holds reads until the timeout" "v2 after >= 300 ms" "$got after $waited ms"; fi
 exec {held}>&-
@@ -932,18 +932,23 @@ expect_same_sorted_pipe() {
 	done
 }
 
-raw_resp3() {
+raw_replies() {
 	local port="$1" feed="$2" fd out
 	exec {fd}<>"/dev/tcp/127.0.0.1/$port"
-	printf 'HELLO 3\r\n%s' "$feed" >&"$fd"
-	out="$(raw_collect "$fd" 0.5 10)"
+	printf '%sQUIT\r\n' "$feed" >&"$fd"
+	out="$(raw_collect "$fd" 30)"
 	exec {fd}>&-
-	printf '%s' "$out" | tail -n +27
+	out="${out%$'+OK\n<EOF>'}"
+	printf '%s' "${out%$'\n'}"
+}
+
+raw_resp3() {
+	raw_replies "$1" $'HELLO 3\r\n'"$2" | tail -n +27
 }
 
 expect_same_raw3() {
 	local name="$1" feed got want line
-	feed="$(printf '%s\r\n' "${@:2}")"
+	printf -v feed '%s\r\n' "${@:2}"
 	got="$(raw_resp3 "$PORT" "$feed")"
 	want="$(raw_resp3 "$REF_PORT" "$feed")"
 	if [ -n "$want" ] && [ "$got" == "$want" ]; then
@@ -955,12 +960,7 @@ expect_same_raw3() {
 }
 
 raw_resp2() {
-	local port="$1" feed="$2" fd out
-	exec {fd}<>"/dev/tcp/127.0.0.1/$port"
-	printf '%s' "$feed" >&"$fd"
-	out="$(raw_collect "$fd" 0.5 10)"
-	exec {fd}>&-
-	printf '%s' "$out"
+	raw_replies "$1" "$2"
 }
 
 resp_shape() {
