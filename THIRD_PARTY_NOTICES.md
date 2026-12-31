@@ -1700,3 +1700,5 @@ The client libraries and the MCP server depend on the projects below. Their code
 | Python client | redis-py | MIT |
 | TypeScript client | node-redis | MIT |
 | Go client | go-redis | BSD 2-Clause |
+| Rust client | redis | BSD 3-Clause |
+| Rust client | tokio, futures-util, serde, serde_json | MIT, or MIT or Apache-2.0 |

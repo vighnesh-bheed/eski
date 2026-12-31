@@ -1,0 +1,40 @@
+[package]
+name = "eski"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Rust client for Eski, a Redis-compatible store with private, shared and trust-aware retrieval"
+license = "Apache-2.0"
+repository = "https://github.com/vighnesh-bheed/eski"
+readme = "README.md"
+keywords = ["eski", "redis", "database", "vector", "multi-tenant"]
+categories = ["database", "asynchronous"]
+include = ["src/**/*.rs", "README.md", "LICENSE"]
+
+[features]
+default = []
+tls-native-tls = ["redis/tokio-native-tls-comp"]
+tls-rustls = ["redis/tokio-rustls-comp", "redis/tls-rustls-webpki-roots"]
+
+[dependencies]
+futures-util = { version = "0.3.33", default-features = false }
+redis = { version = "1.8.6", default-features = false, features = ["aio", "tokio-comp", "script", "streams"] }
+serde = "1.0.229"
+serde_json = "1.0.151"
+tokio = { version = "1.55.1", default-features = false, features = ["sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1.55.1", features = ["macros", "net", "io-util", "rt-multi-thread"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+doc_markdown = "allow"
