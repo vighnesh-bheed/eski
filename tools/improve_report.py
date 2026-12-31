@@ -22,13 +22,14 @@ def load(name, path):
 shared = load('eski_reference_run', ROOT / 'bench/reference_run.py')
 Source, number, middle, spread, noise_floor = shared.Source, shared.number, shared.middle, shared.spread, shared.noise_floor
 scorecard = load('eski_access_report', ROOT / 'tools/access_report.py')
+paired = load('eski_paired_steps', ROOT / 'tools/paired_steps.py')
 SCHEMA = 'eski-improve-report-v2'
 REFERENCE_SCHEMA = shared.REFERENCE_SCHEMA
 ESKI = shared.ESKI
 SEARCH_SCHEMAS = ('eski-baseline-search-v1', 'eski-baseline-vector-sets-v1')
 PERSISTENCE_SCHEMA = 'eski-baseline-persistence-v1'
 VECTORDB_SCHEMA = 'eski-baseline-vector-databases-v1'
-UNREACHED = 'never reached recall'
+UNREACHED = paired.UNREACHED
 TRACE_OF = {'stock': 'trace-stock', 'memory': 'trace-stock', 'search-hash': 'trace-search', 'search-json': 'trace-search', 'full-text': 'trace-search',
             'vector-search': 'trace-search', 'hybrid': 'trace-search', 'aggregate': 'trace-search', 'mixed': 'trace-search', 'json': 'trace-json',
             'vector-sets': 'trace-vector-sets', 'persistence': 'trace-persistence'}
@@ -187,11 +188,13 @@ def search_cases(source):
         if match:
             by_step.setdefault(match[1], []).append(name)
     for step, names in sorted(by_step.items()):
-        rows, persistence, tenants, searched = [], [], [], []
+        rows, persistence, tenants, searched, native_steps = [], [], [], [], set()
         for name in names:
             summary = source.json(name)
             if not summary:
                 continue
+            if not summary.get('eski_image'):
+                native_steps.add(summary.get('schema'))
             if summary.get('schema') == PERSISTENCE_SCHEMA:
                 persistence += [row for row in summary.get('rows') or [] if isinstance(row, dict) and row.get('timed', True)]
             elif summary.get('schema') == scorecard.TENANT_SCHEMA:
@@ -201,10 +204,12 @@ def search_cases(source):
                 searched.append(summary)
         area = step_area(source, step)
         if persistence:
-            found += noted(persistence_cases(step, area, persistence), NATIVE_NOTE % 'the persistence comparison starts Eski natively')
+            entries = persistence_cases(step, area, persistence)
+            found += noted(entries, NATIVE_NOTE % 'the persistence comparison starts Eski natively') if PERSISTENCE_SCHEMA in native_steps else entries
         if tenants:
             entries = scorecard.tenant_entries(step, area, tenants)
-            noted([item for item in entries if item.get('against_competitors')], NATIVE_NOTE % 'the tenant comparison starts Eski natively')
+            if scorecard.TENANT_SCHEMA in native_steps:
+                noted([item for item in entries if item.get('against_competitors')], NATIVE_NOTE % 'the tenant comparison starts Eski natively')
             found += entries
         if not rows:
             continue
@@ -307,6 +312,11 @@ def persistence_cases(step, area, rows):
                 cells.setdefault(('snapshot ' + field, 's', False, 'seconds'), {}).setdefault(target, []).append(number(row.get(field)))
             for field in ('file_bytes', 'bytes_per_key'):
                 cells.setdefault(('snapshot ' + field, 'bytes', False, 'bytes'), {}).setdefault(target, []).append(number(row.get(field)))
+        elif row.get('kind') == 'log':
+            for field in ('rewrite_seconds', 'restart_written_seconds', 'restart_rewritten_seconds'):
+                cells.setdefault(('log ' + field, 's', False, 'seconds'), {}).setdefault(target, []).append(number(row.get(field)))
+            for field in ('log_bytes', 'rewritten_log_bytes'):
+                cells.setdefault(('log ' + field, 'bytes', False, 'bytes'), {}).setdefault(target, []).append(number(row.get(field)))
         elif row.get('kind') == 'append':
             seconds, writes = number(row.get('seconds')), number(row.get('writes'))
             rate = writes / seconds if seconds and writes else None
@@ -451,7 +461,7 @@ def trace_tops(source, prefix=''):
 
 
 def gather(source):
-    return stock_cases(source) + fixed_rate_cases(source) + fill_cases(source) + search_cases(source) + vectordb_cases(source)
+    return stock_cases(source) + fixed_rate_cases(source) + fill_cases(source) + search_cases(source) + vectordb_cases(source) + paired.entries(source, step_area)
 
 
 def calibration_of(source):
@@ -545,7 +555,7 @@ def rank(source, traces=None, reference=None):
                 references=[dict(run=name, cpu_model=cpus[name]) for name in by_run],
                 steps_compared_across_runs=sorted(name for name in borrowed if name not in unmatched),
                 competitors_by_step={name: recorded.get('run') for name, recorded in sorted(borrowed.items()) if name not in unmatched},
-                steps_needing_their_reference=dict(sorted(unmatched.items())), calibration=calibration_of(source), access=scorecard.section(source, rows),
+                steps_needing_their_reference=dict(sorted(unmatched.items())), calibration=calibration_of(source), access=scorecard.section(source, rows), shipping=paired.shipping(source),
                 rule='ratio is Eski divided by the best competitor of the same case: the highest throughput, the lowest p99 and the lowest bytes; '
                      'loss is how many times worse Eski is (best over Eski for throughput, Eski over best otherwise), and rows are sorted by '
                      'loss, worst first; a row where Eski or every competitor has no valid measurement has an infinite loss and comes first; '
@@ -613,6 +623,7 @@ def markdown(report):
             row['rank'], row['step'], cell(row['case']), row['quantity'], row['unit'], ', '.join(row['engines']), row['eski'], cell(row['eski_value']),
             row['best'] or '', cell(row['best_value']), cell(row['ratio']), cell(row['loss']), cell(row['noise']),
             '' if row['within_noise'] is None else 'yes' if row['within_noise'] else 'no', '; '.join(notes), cell(top)))
+    lines += paired.shipping_lines(report['shipping']) if report.get('shipping') else []
     lines += scorecard.markdown_lines(report['access']) if report.get('access') else []
     return '\n'.join(lines) + '\n'
 

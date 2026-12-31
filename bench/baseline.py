@@ -91,8 +91,8 @@ ALTERNATED = ('search_repetitions', 'vset_repetitions', 'vdb_repetitions')
 UNCOVERED = {
     'stock: multicore at one server thread': 'Level one of the multicore comparison is stock-exam itself: one server CPU, Eski without '
                                              'keyspace threads and every competitor with one thread on the same four client CPUs.',
-    'stock: compute threads in the stock workloads': 'Eski\'s compute threads serve LCS and vector set searches only, which no stock workload '
-                                                     'sends; vector-sets-threads measures them.',
+    'stock: compute threads in the stock workloads': 'Eski\'s compute threads serve LCS, vector set searches and FT searches, which no stock '
+                                                     'workload sends; vector-sets-threads and search-mixed measure them.',
     'search: FT.SPELLCHECK, FT.SUG*, FT.SYN*, phonetic matching, SVS-VAMANA': 'Eski does not implement them, so there is nothing to compare.',
     'search: FT.PROFILE, highlighting and summaries, DIALECT 4 paging as reply comparisons': 'Their replies differ from the reference by '
                                                                                             'design (docs/search.md); search-by-design times them and checks '
