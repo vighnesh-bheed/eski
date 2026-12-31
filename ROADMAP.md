@@ -1,20 +1,32 @@
 # Roadmap
 
-Eski is becoming a single-node memory engine for AI applications: one binary that holds an application's state, queues, cache, vectors and documents, retrieves from them, and backs each claim with evidence a reader can rerun. The delivered groups below record the evidence for the single-node command surface. Vector sets, search over hashes and JSON, and hybrid retrieval are implemented. Combined search and JSON qualification and durability simulation remain ahead. The order below is the plan; the roadmap promises no dates.
+Eski gives AI applications private memory and shared knowledge in one database: one program on one machine that holds user memory, documents, vectors and shared entries, and enforces which of them a request can retrieve. This page says what is built, what is being prepared and what is not planned. It promises no dates.
 
-## Where Eski is going
+## What is built
 
-Work proceeds bottom-up. The foundations come first as self-contained packages, each proven in isolation before any command uses it, so the command groups above them are mostly wiring.
-
-| Milestone | What it adds | Done when |
+| Part | What it adds | Evidence and what is open |
 | --- | --- | --- |
-| Foundations | Vector storage in full precision, signed 8-bit and binary forms with SIMD distance kernels and random projection; a hierarchical navigable small world index; the filter expression language; text analysis with Unicode word segmentation, case folding and stemming; posting lists with compressed bitmaps, BM25 scoring and rank fusion; a deterministic simulation harness with a virtual clock and fault-injecting disk and network models; a tailable change log with checksummed records. | Every package passes its tests in debug, under the address sanitizer and at speed against scalar references, recorded reference bytes and published conformance data such as Unicode's word-break test file and the Snowball stemmer vocabulary, with [Lean models](proofs/README.md) where an invariant can be stated. |
-| Vector sets | The thirteen commands of the reference server's vector set type, VADD, VSIM, VREM, VCARD, VDIM, VEMB, VLINKS, VINFO, VSETATTR, VGETATTR, VRANDMEMBER, VISMEMBER and VRANGE, with quantisation, filtered similarity search, persistence of the index and threaded queries. | Every captured reply case matches the reference byte for byte in both protocol versions, the reference's own vector set tests run against Eski at run time with their exclusions listed, snapshot and append-only round trips pass, and a committed dataset records recall against throughput and bytes per vector on one server core. |
-| Search, hybrid retrieval and JSON documents | Indexes over hashes and nested JSON, text and vector retrieval with filters, cursors and RRF or LINEAR fusion, and the native JSON command surface. | Targeted wire, client and persistence checks are recorded in the [search guide](docs/search.md) and [JSON guide](docs/json.md). Combined functional qualification and retrieval performance evaluation remain pending. |
-| Simulation testing | The whole server runs inside a deterministic simulator whose disk crashes, tears writes and acknowledges unsynced data, and whose network splits writes and resets connections. | For each fsync policy no acknowledged write is lost across every crash the simulator explores, each failure replays from its seed, and the harness runs in the verification record. |
-| Built-in embedding, exploratory | A small open embedding model run in Odin on the foundation kernels, so text can be stored and searched without an external embedding service. | Embeddings match the model's reference outputs within a stated tolerance. |
+| Command surface | The single-node commands of the data types, transactions, pub/sub, Lua, ACLs and persistence | The groups below and the [conformance record](docs/conformance.md), with skipped tests listed |
+| Vector sets | The vector set type with quantisation, filters and threaded queries | [Guide](docs/vector-sets.md), native comparison and the reference's own tests |
+| JSON and search | JSON documents, and full-text, vector and hybrid search over JSON and hashes | [Search](docs/search.md) and [JSON](docs/json.md) guides with their recorded differences |
+| Access labels | Levels, compartments and trust on every entry, so one server can hold data for readers with different clearances. Hidden data is treated as missing in every reply. | [Guide](docs/labels.md) with the recorded differences and what stays observable. Covers persistence, search and the keyspace workers. |
+| Owners | A private copy of the key space for every user next to shared data, quotas, contexts, signed tokens and forgetting a user | [Guide](docs/owners.md) with the limits of the guarantee: timing, eviction and refusals when the whole server runs out of memory, the shared disk, and copies made before a user was forgotten |
+| Change log | An optional mirror of the append-only log, and a tool that ships it to a second copy, which can be restored to a position, sealed with a key and followed by a read-only standby | [Guide](docs/change-log.md); off by default, set up separately, and switching to the standby is manual |
+| Simulation | Seeded runs over models of disk and network, and native restart checks | [Guide](docs/simulation.md); long runs remain open |
+| Clients and MCP server | Python, TypeScript, Go and Rust clients and a server for agents that carry the user with every request | [Clients](docs/clients.md) and [MCP](docs/mcp.md); not in a public registry yet |
 
-Every milestone follows the method of the delivered groups. Its contract comes from the reference's documentation and from black-box comparison against its container; the reference's source for these groups is not permissively licensed and is never consulted. Algorithms come from published papers, cited in the documentation of each group, and permissively licensed references carry their notices in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Measurements come from the [test bed](docs/benchmarks.md), with the same gates and receipts as the recorded command comparison.
+## What comes next
+
+In this order:
+
+| Step | Done when |
+| --- | --- |
+| 1. Benchmarks of the current engine | A complete run on a dedicated machine is recorded with its method, its raw data, its losses and its exclusions, and replaces the comparison of November 2026. |
+| 2. Website | Visitors can follow the [memory example](examples/memory/README.md) with its recorded replies and read the measurements. |
+| 3. Deployment templates | A server can be set up on a rented machine from a tested description, with logins, TLS and backups. |
+| 4. First public release | Every check passes on the version to be released, and packages, image and archive are published as [Releasing](docs/releasing.md) describes. |
+
+A built-in embedding model is an idea and not a plan. Embeddings come from the application.
 
 ## Delivered command groups
 
@@ -42,18 +54,10 @@ The current implementation resolves the earlier expanded-suite differences in li
 
 ## Efficiency work
 
-The first compute-worker stage offloads eligible large LCS calculations over coordinator-owned snapshots. It has bounded jobs/reservations, per-connection order, synchronous transaction/loading/tracked-source fallback and explicit cancellation/fork/shutdown ownership. That stage was qualified separately at `83024e3`; its [threading checks](docs/threading.md#correctness-checks) include deterministic kernel overlap, independent LCS expectations, external-client lifetime/order regressions, sanitizer coverage and a recorded bounded scaling comparison. Workers are opt-in. The existing benchmark tables describe their historical run.
-
-The expanded keyspace pool now runs eligible commands across all datatype families with atomic multi-key scheduling, ordered effects and explicit coordinator barriers. AOF, WATCH, tracking, notifications, MONITOR and memory policies participate through the ownership contracts in the [threading guide](docs/threading.md#keyspace-workers). Per-key blocked/metadata boundaries and actual memory pressure retain coordinator fallback. Datatype, feature and memory integrations have passed whole-node address/thread sanitizer checks. Managed upstream checks add Lua/Functions, transport and persistence coverage. These establish the exercised paths; documented exclusions and two large JSON resource cases remain outside the passing evidence.
-
-Expanded keyspace performance benchmarking is deferred. Historical LCS measurements and earlier conformance snapshots remain evidence for their recorded source. The separate Rust coordination layer does not supply single-process ownership or atomicity guarantees.
-
-Trace and profile the accepted command path with the benchmark harness first. Use the measurements to choose one coherent improvement at a time, with its workload, allocation/memory effect and expected observable change stated before implementation. Compare each improvement against a clean recorded run under the same resource assignments and report the measured ratio for that workload. Keep negative results, client limits and excluded cases visible.
-
-The dedicated-machine container exam follows measured improvements. Its frozen design, CPU assignments, equal memory caps, idle/temperature/power gates, rotated engine order and receipt-verified collection live under `bench/testbed`. The [benchmark documentation](docs/benchmarks.md) explains how the committed report was obtained and how to prepare another run. The roadmap promises no dates or universal performance target.
+Optional workers run eligible commands and large searches beside the main thread; the [threading guide](docs/threading.md) states their limits and checks. Improvements start from a profile of a recorded workload, are compared with a clean run of the version before them on the same machine, and are reported with their negative results. There is no universal performance target.
 
 ## Scope boundary
 
 Eski remains a single-node engine. Lua 5.1 scripts, executable Function libraries and interactive debugging are included through an embedded C runtime. The vector set, search and JSON command groups are implemented natively in the engine; the module loading interface, network replication, Sentinel and Cluster remain excluded. WAIT-related replies do not create replica durability. Local transactions, blocking operations and persistence remain part of the engine.
 
-Distributed placement, routing, failover and managed operation belong to a separate coordination layer, planned in Rust. That layer is not implemented in this repository; the change log in Eski's own format is the node-side base it will build on. Keeping this boundary explicit lets the engine's tests and measurements describe one node's actual guarantees.
+Distributed placement, routing, failover and managed operation belong to a separate coordination layer. That layer is an idea and has not been started; the change log in Eski's own format is the node-side base it will build on. Keeping this boundary explicit lets the engine's tests and measurements describe one node's actual guarantees.

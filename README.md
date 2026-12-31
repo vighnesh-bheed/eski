@@ -6,82 +6,157 @@
 </p>
 
 <p align="center">
-  <img src="docs/img/conformance.svg" alt="Conformance baseline">
-  <img src="docs/img/benchmark-ratio.svg" alt="Recorded benchmark ratio">
+  <a href="https://github.com/vighnesh-bheed/eski/actions/workflows/checks.yml?query=branch%3Adev"><img src="https://github.com/vighnesh-bheed/eski/actions/workflows/checks.yml/badge.svg?branch=dev&amp;event=push" alt="Checks on dev"></a>
+  <a href="docs/conformance.md"><img src="docs/img/conformance.svg" alt="Conformance baseline"></a>
 </p>
 
-Eski is an in-memory data store for one machine. It speaks RESP, so existing clients, tools and scripts connect to it unchanged, and it implements the single-node command surface: strings, hashes with field expiry, lists, sets, sorted sets, geospatial search, bitmaps, HyperLogLog, streams, pub/sub, transactions, ACLs, RDB and append-only persistence, Lua 5.1.5 scripting with Function libraries and an interactive debugger, plus an optional memcached text endpoint over the same keys. It is written in Odin with a pinned C Lua runtime, licensed under Apache-2.0, and verified against the upstream conformance suite on every change.
+<p align="center"><b>Private memory and shared knowledge for AI applications.</b></p>
 
-Modules, replication, Sentinel and Cluster are outside this repository. Eski is the node; coordination between nodes belongs to a separate layer.
+Eski is an open-source, Redis-compatible database that keeps private user memory, shared knowledge, JSON documents, vectors and hybrid search in one process. Your application binds the signed-in user to each request, and Eski enforces which data that request can retrieve.
 
-## Why Eski
+One binary. Four official SDKs. A native MCP server. Apache-2.0.
 
-- **It is fast where it counts.** On the recorded run below, one server core, Eski serves more requests per second than each of the other three engines in every workload, and its p99 latency is never above theirs. At pipeline 16, where the kernel's share of each request shrinks, the gap widens sharply.
-- **It is lean.** After filling 10,000,000 keys of 64 bytes, Eski holds each key in 113 resident bytes; the fill table below records the numbers for all four engines.
-- **It is honest about measurement.** Every number on this page comes from a committed dataset with its raw per-second series, machine samples and exclusion reasons, generated into this README by a script that refuses to run when the tables are stale. The method is described below and can be repeated on a rented server in an afternoon.
-- **It is compatible by evidence, not by claim.** The reference server's test suite runs against Eski with a protected baseline; the conformance table below is regenerated from that run, and skipped tests are listed rather than counted.
-- **It is one binary with no runtime.** No garbage collector, no virtual machine for the engine itself, no worker threads unless you turn them on. The event loop, the keyspace and the reply path are written in Odin and read top to bottom.
+## Alice and Bob
 
-## Recorded measurements
+Alice has a private refund ticket. The support team has published a refund policy for everybody. Bob has 1,000 private tickets that match a search for "refund lamp" better than anything Alice can see. All of it lies under one search index, and both users come in through one login:
 
-<!-- BEGIN GENERATED BENCHMARKS -->
+| Who asks | What the search finds |
+| --- | --- |
+| Alice, before Bob stores anything | 2 entries: her ticket and the policy |
+| Alice, after Bob stored 1,000 tickets | the same 2 entries, in the same order, with the same scores |
+| Alice, limited to vetted entries | 1 entry: the policy |
+| Bob | 1,001 entries: his tickets and the policy |
+| A request that names nobody | nothing; it is refused |
+| Alice, after the operator removed her data and the server restarted | 1 entry: the policy |
 
-These results come from the committed [cloud-v2 dataset](bench/testbed/runs/cloud-v2/dataset.json). Every engine uses the same server CPU assignment and memory caps, separate client cores, a fresh dataset and a warmup before timing. The run records power, temperature, CPU-idle and load-generator limits. Invalid repetitions retain their reason, and client-limited measurements remain annotated. These measurements describe the recorded machine and workload; they establish no multicore scaling or universal throughput claim.
+A shared index usually needs the right filter in every query, and one forgotten filter shows one user the data of another. Here the user belongs to the request and not to the query, so there is no filter to forget.
 
-<picture>
-<source media="(prefers-color-scheme: dark)" srcset="docs/img/throughput-ratio-dark.svg">
-<img alt="Eski median throughput relative to the Redis median per workload on Intel(R) Xeon(R) E-2288G CPU @ 3.70GHz: GET 64 B, pipeline 1 1.08x; SET 64 B, pipeline 1 1.12x; SET and GET 1:1, 64 B, pipeline 1 1.12x; SET and GET 1:1, 64 B, pipeline 16 1.77x; GET 1024 B, pipeline 1 1.11x; HGET, 16 fields of 64 B, pipeline 1 1.07x; SISMEMBER, 16 members, pipeline 1 1.05x; ZSCORE, 16 members, pipeline 1 1.06x." src="docs/img/throughput-ratio.svg" width="960">
-</picture>
+This is a [recorded demonstration](examples/memory/README.md): a program runs the story against a real server and fails when a reply differs from the [recorded one](examples/memory/verified.json). The Python, TypeScript, Go and Rust clients and the MCP server run it as well.
 
-Recorded medians from `bench/testbed/runs/cloud-v2`, using valid repetitions only. These are measurements from one machine, not a claim about every workload or deployment.
+## What it holds
 
-| Workload | Eski ops/s | Redis ops/s | Valkey ops/s | Dragonfly ops/s |
-| --- | ---: | ---: | ---: | ---: |
-| GET 64 B, pipeline 1 | 285,885 | 263,891 | 259,754 | 146,333 |
-| SET 64 B, pipeline 1 | 287,436 | 255,839 | 250,447 | 139,667 |
-| SET and GET 1:1, 64 B, pipeline 1 | 286,969 | 257,182 | 253,437 | 140,526 |
-| SET and GET 1:1, 64 B, pipeline 16 | 2,619,156 | 1,482,209 | 1,461,018 | 811,474 |
-| GET 1024 B, pipeline 1 | 265,856 | 239,516 | 238,146 | 134,335 |
-| HGET, 16 fields of 64 B, pipeline 1 | 258,774 | 241,966 | 240,959 | 141,464 |
-| SISMEMBER, 16 members, pipeline 1 | 267,274 | 255,664 | 254,425 | 155,152 |
-| ZSCORE, 16 members, pipeline 1 | 268,848 | 253,793 | 251,743 | 148,986 |
+- **Private and shared data in one search.** Each entry belongs to one owner or to everybody.
+- **Trust as a property of the data.** An agent can be limited to approved entries, and what it writes itself never counts as approved.
+- **Text, vectors and JSON together.** Full-text, vector and hybrid search over JSON documents and hashes, and vector sets.
+- **Ordinary Redis commands as well.** Strings, hashes, lists, sets, sorted sets, streams, pub/sub, transactions, Lua scripts, ACLs and persistence.
+- **Checked in public.** Conformance results, models and measurements are in this repository with the commands that reproduce them.
 
-No included repetition was client limited. The observed GET 64 B pipeline 1 median throughput ratio is **1.08x Eski / Redis**. Excluded repetitions receive no inferred score. [Method, ranges, images and exclusions](docs/benchmarks.md).
+Eski is version 0.1.0. No package and no image has been published yet, so everything below starts from a clone and builds on your machine.
 
-Read the [benchmark method and tables](docs/benchmarks.md), the [self-contained report](bench/testbed/runs/cloud-v2/report.html) and the [recorded charts](bench/testbed/runs/cloud-v2/charts/throughput.svg).
+## Quickstart
 
-<!-- END GENERATED BENCHMARKS -->
-
-Reproduce the tables and badges from the committed inputs, or measure again on a machine of your own:
+With Docker, this builds the server, creates random passwords and starts it on this machine only:
 
 ```sh
-python3 -I test/readme_tables.py
-python3 -I test/readme_tables.py --check
+git clone https://github.com/vighnesh-bheed/eski.git && cd eski
+docker build -t eski:local .
+bash docker/prepare.sh --scoped
+docker compose -f docker/compose.yaml -f docker/compose.scoped.yaml up --wait
 ```
 
-[Run the comparison on a new machine](docs/benchmarks.md#run-the-comparison-on-a-new-machine) lists the ten commands that take a clone of this repository to a committed run directory.
-
-## Try it
-
-Build on Linux with Odin, clang, OpenSSL 3 and libunwind development libraries, GNU ar, sha256sum, flock and Python available. The compiler release used by the container build is pinned by checksum in the [Dockerfile](Dockerfile); Lua sources and patches are vendored for offline builds.
+Then store something for two users through one login. The client needs Python 3.11 or newer; Debian and Ubuntu keep `venv` in the package `python3-venv`:
 
 ```sh
-./build.sh check
-./build.sh
-./bin/eski --bind 127.0.0.1 --port 6399
+python3 -m venv .venv && . .venv/bin/activate
+pip install ./sdk/python
 ```
 
-In another terminal, use any RESP client:
+```python
+from pathlib import Path
+from eski import Eski, scope
 
-```sh
-redis-cli -p 6399 SET demo:message hello
-redis-cli -p 6399 GET demo:message
-redis-cli -p 6399 HSET demo:user name Ada
-redis-cli -p 6399 HGETALL demo:user
-redis-cli -p 6399 EVAL 'return redis.call("INCR",KEYS[1])' 1 demo:counter
+password = Path("docker/private/app.password").read_text().strip()
+db = Eski("127.0.0.1", 6399, username="app", password=password, decode_responses=True)
+
+with scope(label="INTERNAL", owner="alice"):
+    db.set("note", "refund the lamp")
+
+with scope(label="INTERNAL", owner="bob"):
+    print(db.get("note"))
 ```
 
-The example binds to loopback on purpose. Configure network access and [ACLs](docs/acl.md) before exposing a listener. Authentication and append-only persistence are opt-in; scheduled snapshots use the standard default save rules. [Build, run and test](docs/build-run-test.md) covers compiler discovery, configuration files, containers, durability and every verification layer.
+It prints `None`: Bob does not see the note, and a request without a scope is refused. `alice` and `bob` stand for the user your application has signed in.
+
+To use Eski as a plain Redis-compatible server, leave out `--scoped` and the second compose file and connect with any client as the user `app`. To build without Docker you need Linux on x86-64, the Odin release pinned in the [Dockerfile](Dockerfile), clang, OpenSSL 3 and libunwind; `./build.sh` leaves the program in `bin/eski`. [Build, run and test](docs/build-run-test.md) has the details.
+
+## Private memory, shared knowledge
+
+| Idea | What it does | Guide |
+| --- | --- | --- |
+| Owner | gives every user a private copy of the key space; data without an owner is shared | [Owners](docs/owners.md) |
+| Label | a level such as `INTERNAL`; a reader sees its own level and those below | [Labels](docs/labels.md) |
+| Trust | says how far a text was checked, such as `VETTED`; a reader can refuse everything below a level | [Labels](docs/labels.md) |
+| Context | a handle or signed token that carries owner, label and trust, for a session or an agent | [Owners](docs/owners.md#contexts-and-signed-tokens) |
+| Forget | removes one user's own data, on the order of the operator | [Owners](docs/owners.md#forget) |
+
+The rule behind them is that hidden means missing: counts, orders, scores and statistics of a reply are the same as if the hidden data did not exist.
+
+**Where the rule ends.** Users share one machine. How long a request takes can depend on what others store. When the whole server reaches `maxmemory`, eviction can remove keys of any user and a write of any user can be refused; quotas for every user are the way to keep them apart. The disk is shared too, and a failed save can stop the writes of everybody. The [full list](docs/owners.md#what-stays-observable) is part of the guide.
+
+**Who the user is.** Eski checks logins of applications, not of people. Your application signs the user in and sets the owner from that session, never from user input or from the output of a model. A login that serves many owners is trusted to name the right one, so a mistake or a break-in there reaches all of them. Where that is too much trust, give a process a [login tied to one owner](docs/clients.md#three-ways-to-log-in) or a [signed token](docs/owners.md#contexts-and-signed-tokens).
+
+**What forgetting covers.** `OWNERS FORGET` removes the user's keys, documents, vectors and index entries from the live server at once. Eski then rewrites its own snapshot and append-only log, and [`INFO persistence`](docs/owners.md#persistence-and-forgetting) shows when both no longer hold the user. Backups, copies outside the server, what your application kept elsewhere and what the user published as shared data are not covered and need their own handling.
+
+## Search
+
+An index is defined once, by a login that may do so, for everybody:
+
+```python
+from eski import Field
+
+secret = Path("docker/private/curator.password").read_text().strip()
+curator = Eski("127.0.0.1", 6399, username="curator", password=secret, decode_responses=True)
+
+with scope(label="PUBLIC", trust="VETTED"):
+    curator.index("memories").create("mem:", [
+        Field(name="text", type="text"),
+        Field(name="embedding", type="vector", dimensions=2),
+    ])
+
+with scope(label="INTERNAL", owner="alice"):
+    db.documents.put("mem:1", {"text": "refund ticket for a lamp", "embedding": [1.0, 0.0]})
+    found = db.index("memories").hybrid("refund lamp", "embedding", [1.0, 0.0], count=5)
+    print([hit.key for hit in found.hits])
+```
+
+An index covers JSON documents or hashes and holds text, tags, numbers and vectors. Hybrid search ranks words and vectors together. Embeddings come from your application; Eski contains no model. See [search](docs/search.md), [JSON documents](docs/json.md) and [vector sets](docs/vector-sets.md). RedisVL and LangChain run on the Python client.
+
+## Clients
+
+All four clients are thin layers over an established Redis client. The user comes from a scope that your code sets, never from the arguments of a call, so neither a forgotten parameter nor a language model can choose another one.
+
+Python, with redis-py:
+
+```python
+with scope(label="INTERNAL", owner="alice"):
+    db.set("note", "refund the lamp")
+```
+
+TypeScript, with node-redis:
+
+```ts
+await runInScope({ label: "INTERNAL", owner: "alice" }, () => db.set("note", "refund the lamp"));
+```
+
+Go, with go-redis:
+
+```go
+alice, err := eski.WithScope(ctx, eski.Scope{Label: "INTERNAL", Owner: "alice"})
+db.Set(alice, "note", "refund the lamp", 0)
+```
+
+Rust, with the redis crate:
+
+```rust
+let mut alice = client.scope(Scope::owner("alice").label("INTERNAL"))?;
+let () = alice.set("note", "refund the lamp").await?;
+```
+
+One set of cases runs through all of them against a real server. See [client libraries](docs/clients.md).
+
+## Agents
+
+The [MCP server](docs/mcp.md) gives an agent private memory, private documents and approved knowledge over standard input and output. The operator sets the user and the trust level outside the model's reach, no tool has an argument for either, and forgetting a user is not a tool. It needs no paid service. It lowers the risk of a planted instruction by marking what was approved; it does not remove that risk.
 
 ## How it works
 
@@ -92,50 +167,19 @@ The example binds to loopback on purpose. Configure network access and [ACLs](do
   </picture>
 </p>
 
-**One loop, one owner.** The coordinator runs on a single event-loop thread. Linux epoll reports ready sockets, each connection keeps its own input and output buffers, and the parser keeps an incomplete request until more bytes arrive. Complete arguments reach a command registry whose entries carry the handler, arity, flags, key specifications and argument metadata. Handlers operate on the selected database and write typed RESP replies straight into the connection's output buffer. Pipelining preserves each connection's command order. One request is one read and one write; the loop reads the clock through the vDSO and never enters the kernel just to look at the time.
+One thread owns the data. It reads complete requests from the network, runs them in order and writes the replies, so a command never sees another one half done. The label and owner of a request are settled before its handler runs. Data of different owners lives in separate partitions, and an index keeps the statistics of each reader's view apart, which is why a score does not shift when somebody else writes.
 
-**Two allocation lifetimes.** Each event-loop iteration has a scratch allocator that is reset when the iteration ends. Parsing, argument handling and reply formatting live there. Anything that must outlive the iteration, a stored value, a queued operation, a blocked client, uses owned storage. This one rule separates transient work from the keyspace and is the reason memory accounting in Eski is a matter of reading the code rather than guessing what a collector will do.
+Optional worker threads can take over large searches and eligible commands; they are off by default. Lua scripts run inside the same rules as the command that called them. The engine is written in Odin with an embedded Lua 5.1.5 runtime. See [architecture](docs/architecture.md) and [threading](docs/threading.md).
 
-**A keyspace built for the cache.** The database table is open-addressed with a structure-of-arrays layout: compact control bytes identify candidate slots before any full key comparison, and slot metadata carries expiry and access information. Short keys and short string values fit in their own handles with no separate allocation. Larger payloads use slab or heap storage, and collection values point at type-specific objects. Growth is incremental, so no operation rehashes the whole database at once; hash, set and sorted-set member tables migrate in bounded steps during quiet periods.
+## Persistence and recovery
 
-**Expiry without surprises.** Expiry combines checks on access with periodic maintenance that walks metadata inside a work budget. Hash fields have their own deadline registry. Keyspace notifications, watched-key invalidation, client tracking and the persistence feed are tied to mutations, so they all observe the same change in the same order. Memory limits add eviction and client-buffer policies; they do not pretend that a configured limit is an operating-system RSS cap.
+Snapshots and an append-only log work as Redis users expect, and both carry owners and labels. Both compose setups turn the append-only log on and keep it in a volume.
 
-**Optional workers, explicit boundaries.** A default-disabled keyspace pool executes eligible commands across every data type, including atomic multi-key work and TTL options, with coordinator publication of effects in accepted order. AOF, WATCH, tracking, notifications, MONITOR and memory pressure keep their coordinator boundaries, and the [threading guide](docs/threading.md) states exactly which commands cross which barrier. Separate compute workers can take large LCS calculations over owned snapshots, and vector set searches and the search half of `VADD ... CAS` over pinned sets. Both are off by default; the recorded measurements above run the single-threaded configuration.
+The [change log](docs/change-log.md) is a separate option that neither compose setup turns on. It mirrors the append-only log into checksummed files. A companion tool, started on its own, ships them to a second directory that can be restored to a position, sealed with a key and followed by a read-only standby. The standby is a copy to switch to by hand; there is no automatic failover. See [persistence](docs/persistence.md).
 
-**Lua behind a wall.** [Scripts and Functions](docs/scripting.md) run on the coordinator in persistent Lua 5.1.5 engines behind a protected C ABI. EVAL and Function libraries use separate engines, builtin tables are read-only, and every invocation uses the caller's ACL and command-effect hooks. Successful writes survive a later script error and reach the AOF; the engine boundary keeps a Lua error from unwinding into Odin frames.
+## What is checked
 
-**Local change log.** The opt-in [change log](docs/change-log.md) mirrors canonical AOF writes into checksummed segments with resumable local cursors.
-
-The source is organized by command group. Files such as `src/cmd_string.odin`, `src/cmd_hash.odin` and `src/cmd_stream.odin` register handlers, with storage packages underneath and shared dispatch, reply, ACL and persistence services around them. The [architecture page](docs/architecture.md) and the [documentation index](docs/README.md) go deeper.
-
-## Why Odin
-
-Eski is about 110,000 lines of Odin in one `src` tree, built by one shell script with one pinned compiler release. The language was chosen for what it leaves out as much as for what it offers.
-
-- **Allocators are part of the call, not of the runtime.** Odin passes an allocator in its implicit context, so the per-iteration scratch lifetime described above is a single line at the top of the loop rather than a discipline every contributor has to remember. Owned storage is equally explicit. There is no garbage collector to schedule, tune or wait for, which is why the latency table is flat across workloads.
-- **No hidden control flow.** No exceptions, no destructors, no operator overloading, no silent conversions between distinct types. A request path that is one read, one dispatch and one write in the source is that in the binary. When something costs a microsecond, it is in the code you are looking at.
-- **Data layout is yours.** Value types, slices, explicit struct layout and first-class structure-of-arrays support make the control-byte table, the inline handles and the slab storage ordinary Odin rather than a fight with the type system.
-- **C is a foreign import away.** The Lua 5.1.5 runtime, OpenSSL 3 for TLS and libunwind for native diagnostics are bound with a handful of foreign import blocks and no glue generator. The C library's vDSO clock is one of them.
-- **The compiler is the linter.** The check step runs `odin check` with `-vet` and `-strict-style` before every build, locally and in the container, so unused values, shadowing and style drift fail the build rather than a review. The Dockerfile pins the compiler release by sha256 and the image build checks the binary, the version, the licence and the source tree it contains.
-
-The trade-off is a smaller ecosystem. The engine was written for Eski; the functions ported from Valkey and from BSD-licensed upstream files, the Lua runtime and the transport libraries are listed with their notices in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-
-## How we measure
-
-The numbers on this page are produced by a test bed that treats a benchmark as an experiment with a protocol, not as a script that prints a number. The [benchmark page](docs/benchmarks.md) has the full method; this is the shape of it.
-
-- **Four engines, one core.** Eski and the three engines named in the tables run one at a time in fresh containers pinned by image digest, with the same server CPU, the same 8 GiB memory cap and the same 6 GiB maxmemory, persistence off, host loopback networking. Dragonfly runs one proactor thread on that core. The load generator runs on separate physical cores, the controller on another, and CPU 0 belongs to the kernel. Simultaneous multithreading is off, so a CPU number is a physical core.
-- **Eight workloads, four repetitions.** GET, SET and a 1:1 mix at 64 bytes and pipeline 1; the mix at pipeline 16; GET at 1024 bytes; HGET, SISMEMBER and ZSCORE over 16-element values. Each case preloads 100,000 keys, warms up for 10 seconds and times 60 seconds over 32 connections. Engine order rotates so every engine takes every position once per workload.
-- **Gates before, rules during.** A case starts only when the package is at or below 55 C, the role CPUs are at least 95 percent idle, 30 seconds have passed since the last case and the readings have been stable for 10 seconds. During the case, a process from outside the run on any core, a thermal throttle count, a frequency policy change, a kernel thread bound to the server core, or a single second below half the run's median rate invalidates the case with a named reason. Invalid cases are published with that reason and never averaged in.
-- **The raw evidence is kept.** Every case keeps its resolved plan, the raw memtier output with its per-second series, machine samples with the eight CPU time fields and softirq counters of every core, and the ownership events of every process the run started. The dataset, receipts, charts and report are committed together, and the README tables are generated from the dataset by a script whose check mode fails when they drift.
-- **Memory is measured by filling.** A separate fill stores 10,000,000 keys of 64 bytes per engine on the same core and cap, waits for used memory to settle and the keyspace to finish rehashing, and reports resident bytes per key.
-- **Changes to Eski are measured against Eski first.** A relative harness runs the candidate and its parent build at the same time on symmetric cores, swaps lanes every round and reports server CPU time per command with a recorded A/A noise floor. A change inside the floor is reported as no measurable change.
-
-What these numbers are not: a multicore scaling result, a claim about your workload, or a ranking. They are the throughput, latency and memory of four engines on one recorded machine, with the exclusions visible.
-
-## Compatibility and verification
-
-The reference server's test suite is downloaded with a checksum, run against Eski, and compared with a protected baseline of recorded passes. The gate fails on any regression. The expanded run below counts every unit's passes, failures and skips; a skipped test establishes nothing and is listed so that it cannot be mistaken for coverage. Separate managed fixtures exercise server restarts, Lua and Functions, networking and persistence, and the smoke test diffs replies and persistence behaviour against reference containers. The [verification record](docs/build-run-test.md#verification) describes every check, the allocator and storage-representation differences, and the unqualified resource cases.
+The reference server's own test suite runs against Eski with a protected baseline, and a skipped test is listed instead of counted.
 
 <!-- BEGIN GENERATED CONFORMANCE -->
 
@@ -190,18 +234,59 @@ The recorded gate preserves **1504 / 1504 baseline passes** across 28 compared u
 
 <!-- END GENERATED CONFORMANCE -->
 
+Nine projects in [Lean](proofs/README.md) model parts of the engine, among them visibility, table resizing, parsers, persistence and ranking, and compare the models with the compiled code. They cover the parts they name and not the whole server. Package tests run in debug, release and sanitizer builds, a crash test kills the server at 127 points and checks what comes back, and twin servers that differ only in hidden data have to answer the same.
+
 ```sh
 bash test/run_packages.sh
 ./test/conformance/run.sh --suite redis --baseline test/conformance/baseline-redis.json
 bash test/smoke.sh
-python3 -I test/readme_tables.py --check
+python3 -I proofs/verify.py
 ```
 
-The package runner exercises debug, sanitizer and release builds. Conformance downloads a checksum-verified test suite; fetching it before smoke enables the fixture-dependent corrupt-payload comparisons. The [conformance page](docs/conformance.md) records the suite results and reproduction commands, and the [scripting](docs/scripting.md#verification) and [threading](docs/threading.md#keyspace-correctness-checks) guides describe their dedicated checks. Optional [formal verification projects](proofs/README.md) model selected storage, command-state, parser, codec and arithmetic properties in Lean and compare them against the Odin implementation.
+## Recorded measurements
 
-## Command groups
+These are historical numbers. They were recorded on 5 November 2026 for commit [3ed9bd3](https://github.com/vighnesh-bheed/eski/commit/3ed9bd32dd3595187f9f307e4ce248cbb459488b), engine binary SHA-256 `29483534cbdaa189c1fccc2194c3c4dfcb23aaad5fdf95911deb9b8e3aabde09`, against the [servers of that time](docs/benchmarks.md#engine-identities), with one server core, persistence off and no owners or labels. Owners, labels, JSON, search and the clients did not exist in that build. The engine has changed a great deal since then and no newer comparison has been published, so nothing here describes the version in this repository. A new comparison is the next step on the [roadmap](ROADMAP.md).
 
-The inventory below is generated from the running server's `COMMAND DOCS` metadata and cross-checked against `COMMAND LIST`. Compatibility stubs and behavioural limits are explained in the group pages and the [complete command reference](docs/commands.md).
+<!-- BEGIN GENERATED BENCHMARKS -->
+
+These results come from the committed [cloud-v2 dataset](bench/testbed/runs/cloud-v2/dataset.json). Every engine uses the same server CPU assignment and memory caps, separate client cores, a fresh dataset and a warmup before timing. The run records power, temperature, CPU-idle and load-generator limits. Invalid repetitions retain their reason, and client-limited measurements remain annotated. These measurements describe the recorded machine and workload; they establish no multicore scaling or universal throughput claim.
+
+<picture>
+<source media="(prefers-color-scheme: dark)" srcset="docs/img/throughput-ratio-dark.svg">
+<img alt="Eski median throughput relative to the Redis median per workload on Intel(R) Xeon(R) E-2288G CPU @ 3.70GHz: GET 64 B, pipeline 1 1.08x; SET 64 B, pipeline 1 1.12x; SET and GET 1:1, 64 B, pipeline 1 1.12x; SET and GET 1:1, 64 B, pipeline 16 1.77x; GET 1024 B, pipeline 1 1.11x; HGET, 16 fields of 64 B, pipeline 1 1.07x; SISMEMBER, 16 members, pipeline 1 1.05x; ZSCORE, 16 members, pipeline 1 1.06x." src="docs/img/throughput-ratio.svg" width="960">
+</picture>
+
+Recorded medians from `bench/testbed/runs/cloud-v2`, using valid repetitions only. These are measurements from one machine, not a claim about every workload or deployment.
+
+| Workload | Eski ops/s | Redis ops/s | Valkey ops/s | Dragonfly ops/s |
+| --- | ---: | ---: | ---: | ---: |
+| GET 64 B, pipeline 1 | 285,885 | 263,891 | 259,754 | 146,333 |
+| SET 64 B, pipeline 1 | 287,436 | 255,839 | 250,447 | 139,667 |
+| SET and GET 1:1, 64 B, pipeline 1 | 286,969 | 257,182 | 253,437 | 140,526 |
+| SET and GET 1:1, 64 B, pipeline 16 | 2,619,156 | 1,482,209 | 1,461,018 | 811,474 |
+| GET 1024 B, pipeline 1 | 265,856 | 239,516 | 238,146 | 134,335 |
+| HGET, 16 fields of 64 B, pipeline 1 | 258,774 | 241,966 | 240,959 | 141,464 |
+| SISMEMBER, 16 members, pipeline 1 | 267,274 | 255,664 | 254,425 | 155,152 |
+| ZSCORE, 16 members, pipeline 1 | 268,848 | 253,793 | 251,743 | 148,986 |
+
+No included repetition was client limited. The observed GET 64 B pipeline 1 median throughput ratio is **1.08x Eski / Redis**. Excluded repetitions receive no inferred score. [Method, ranges, images and exclusions](docs/benchmarks.md).
+
+Read the [benchmark method and tables](docs/benchmarks.md), the [self-contained report](bench/testbed/runs/cloud-v2/report.html) and the [recorded charts](bench/testbed/runs/cloud-v2/charts/throughput.svg).
+
+<!-- END GENERATED BENCHMARKS -->
+
+`python3 -I test/readme_tables.py --check` confirms that the tables match the recorded files.
+
+## Compatibility and limits
+
+- One node. Replication in the Redis protocol, Sentinel, Cluster and loadable modules are not part of Eski.
+- Linux on x86-64. The program needs glibc 2.38 or newer, OpenSSL 3, libunwind 8 and liblzma 5.
+- Owners and labels are set when the server starts. Without them Eski is a plain Redis-compatible server.
+- All data has to fit in memory.
+- The [conformance page](docs/conformance.md) lists the differences and the skipped tests.
+
+<details>
+<summary>All commands</summary>
 
 <!-- BEGIN GENERATED COMMANDS -->
 
@@ -228,10 +313,20 @@ The running executable registers **297 top-level commands** and **424 commands i
 
 <!-- END GENERATED COMMANDS -->
 
-## Direction and licence
+</details>
 
-Eski provides [vector sets](docs/vector-sets.md), [JSON documents](docs/json.md) and [full-text, vector and hybrid search](docs/search.md) over hashes and JSON. The search guide describes the tested redisvl, LangChain Redis and LlamaIndex Redis flows and how to rerun them. The [simulation runner](docs/simulation.md) exercises deterministic I/O and runs native AOF restart checks. Combined search and JSON qualification and long simulation runs remain ahead. Distributed management belongs to a separate layer. [Roadmap](ROADMAP.md)
+## Deployment and security
 
-Eski is licensed under [Apache-2.0](LICENSE). Third-party components retain their own terms, recorded in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+A server started without configuration has no password, so keep it on 127.0.0.1 until logins exist. The compose files do that: they create random passwords, publish the port to this machine only, run without root rights on a read-only file system and count as ready after an authenticated check. For a network, add TLS and give each application its own login with the [ACL](docs/acl.md) rights it needs. Keep the operator's login out of applications and agents.
+
+Report a vulnerability in private, as [SECURITY.md](SECURITY.md) describes.
+
+## Contributing
+
+[CONTRIBUTING.md](CONTRIBUTING.md) explains how to build, test and propose a change. The [roadmap](ROADMAP.md) says what comes next, and the [documentation index](docs/README.md) leads to everything else.
+
+## Licence
+
+Eski is licensed under [Apache-2.0](LICENSE). Third-party components keep their own terms, recorded in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 Eski is an independent project, not affiliated with, endorsed or certified by Redis Ltd. Redis is a registered trademark of Redis Ltd.; any rights therein are reserved to Redis Ltd.
