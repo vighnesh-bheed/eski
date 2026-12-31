@@ -550,7 +550,7 @@ class PlanTests(unittest.TestCase):
         self.assertIn('stock-multicore-2', names)
         self.assertNotIn('stock-multicore-4', names)
         found = baseline.findings(dict(context('full'), server_cpus='1', client_cpus='2-5', control_cpus='6'))
-        self.assertEqual([row['steps'] for row in found], [['stock-multicore-4'], ['search-mixed']])
+        self.assertEqual([row['steps'] for row in found], [['stock-multicore-4'], ['search-mixed'], ['change-log-append']])
         wide = [row['name'] for row in baseline.steps(dict(context('full'), server_cpus='0', client_cpus='1-8', control_cpus='9'))]
         self.assertIn('stock-multicore-4', wide)
         command = next(row['command'] for row in rows if row['name'] == 'stock-multicore-2')
