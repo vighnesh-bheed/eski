@@ -1,0 +1,30 @@
+{
+  "name": "eski",
+  "version": "0.1.0",
+  "description": "Node.js client for Eski, a Redis-compatible store with private, shared and trust-aware retrieval",
+  "license": "Apache-2.0",
+  "author": "Vighnesh Bheed",
+  "homepage": "https://github.com/vighnesh-bheed/eski/tree/main/sdk/typescript#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/vighnesh-bheed/eski.git",
+    "directory": "sdk/typescript"
+  },
+  "bugs": "https://github.com/vighnesh-bheed/eski/issues",
+  "keywords": ["eski", "redis", "vector-search", "multi-tenant", "memory"],
+  "type": "module",
+  "engines": { "node": ">=20.19" },
+  "sideEffects": false,
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" }
+  },
+  "types": "./dist/index.d.ts",
+  "files": ["dist"],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "check": "tsc -p tsconfig.json",
+    "test": "node --test --test-concurrency=1 --test-force-exit \"test/*.test.ts\""
+  },
+  "dependencies": { "redis": "~6.4.0" },
+  "devDependencies": { "@types/node": "26.1.1", "typescript": "7.1.2" }
+}
