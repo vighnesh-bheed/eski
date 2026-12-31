@@ -20,10 +20,10 @@ No credential is needed. Everything else is downloaded on the server by `tools/h
 | --- | --- | --- |
 | Distribution packages | the distribution's archive | the distribution's signatures |
 | The Odin release named in the [Dockerfile](../Dockerfile) | GitHub | SHA-256 |
-| uv 0.12.19, CPython 3.12.14 and the packages of both client environments | PyPI and the uv Python builds | versions pinned by the lock files, compared after installation |
+| uv 0.12.19, CPython 3.12.14 and the packages of both client environments and of the two vector benchmark environments | PyPI and the uv Python builds | versions pinned by the lock files, compared after installation |
 | Every image the run uses, by digest (`python3 -IB tools/rented_run.py images`) | Docker Hub and the GitHub container registry | digest |
 | The Redis 7.4.11 test suite and the vector set unit, and the pinned redis client for that unit | GitHub and PyPI | SHA-256 of each archive |
-| The archives the baseline plan reads (`python3 -IB tools/rented_run.py downloads`): today the Redis benchmarks specification v0.3.46 | GitHub | SHA-256 |
+| The archives the baseline plan reads (`python3 -IB tools/rented_run.py downloads`): the Redis benchmarks specification v0.3.46, the data of the `vector-databases` step, and the ann-benchmarks harness with its two datasets, about 800 MB | GitHub, Hugging Face and ann-benchmarks.com | SHA-256 |
 
 The run itself downloads nothing when these caches are in place; the only exception is the specification step, which downloads its archive into its own directory when the cache is missing. Rehearse on a development machine before renting (see [rehearsal](#rehearsal)).
 
