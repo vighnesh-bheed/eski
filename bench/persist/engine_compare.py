@@ -11,7 +11,7 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from harness import Conn, Container, Server, ServerError, encode, parse_info, process_status
+from harness import Conn, Container, Server, ServerError, encode, parse_info, process_status, server_image
 import reference_run
 
 SCHEMA = 'eski-baseline-persistence-v1'
@@ -231,18 +231,68 @@ def append_check(args, target, root, fsync):
     return row
 
 
+def wait_rewrite(conn, limit=3600):
+    started = time.perf_counter()
+    while time.perf_counter() - started < limit:
+        info = parse_info(conn.call('INFO', 'persistence'))
+        if info.get('aof_rewrite_in_progress', '').strip() == '0' and info.get('aof_rewrite_scheduled', '').strip() == '0':
+            return time.perf_counter() - started, info.get('aof_last_bgrewrite_status', '').strip()
+        time.sleep(0.001)
+    raise RuntimeError('the log rewrite did not finish within %d s' % limit)
+
+
+def log_bytes(folder):
+    return sum(path.stat().st_size for path in Path(folder).glob('appendonlydir/*'))
+
+
+def rewrite(args, target, rep, root, frames, count, checks, timed=True):
+    folder = root / ('%s-%s-log' % ('rep-%d' % rep if timed else 'verify', target))
+    engine = Engine(target, args, args.port, folder / 'data', 'log')
+    extra = ['--appendonly', 'yes', '--appendfsync', 'everysec', '--auto-aof-rewrite-percentage', '0']
+    row, times = dict(kind='log', target=target, rep=rep, keys=count, fsync='everysec', timed=timed), {}
+    conn = engine.start(extra, folder / 'server-1')
+    try:
+        replies = [reply for _ in range(2) for reply in conn.pipeline(frames, window=256)]
+        row['load_errors'] = sum(isinstance(reply, ServerError) for reply in replies)
+        row['before'] = [canonical(conn.call(*argv)) for argv in checks]
+        conn.close()
+    finally:
+        engine.stop()
+    row['log_bytes'] = log_bytes(folder / 'data')
+    for name in ('written', 'rewritten'):
+        started = time.perf_counter()
+        conn = engine.start(extra, folder / ('server-' + name))
+        try:
+            times['restart_%s_seconds' % name] = time.perf_counter() - started
+            row['%s_equal' % name] = conn.call('DBSIZE') == count and [canonical(conn.call(*argv)) for argv in checks] == row['before']
+            if name == 'written':
+                started = time.perf_counter()
+                row['rewrite_reply'] = str(conn.call('BGREWRITEAOF'))
+                _, row['rewrite_status'] = wait_rewrite(conn)
+                times['rewrite_seconds'] = time.perf_counter() - started
+            conn.close()
+        finally:
+            engine.stop()
+        if name == 'written':
+            row['rewritten_log_bytes'] = log_bytes(folder / 'data')
+    row['log_equal'] = bool(row['written_equal'] and row['rewritten_equal'] and row['rewrite_status'] == 'ok' and not row['load_errors']
+                            and 0 < row['rewritten_log_bytes'] < row['log_bytes'])
+    return dict(row, **times) if timed else row
+
+
 def verify_only(args, frames, count, checks, summary):
     expected = expected_digest(count // 4)
     for target in TARGETS:
         summary['rows'].append(snapshot_check(args, target, args.out, frames, count, checks, expected))
         for fsync in args.fsync.split(','):
             summary['rows'].append(append_check(args, target, args.out, fsync))
+        summary['rows'].append(rewrite(args, target, 1, args.out, frames, count, checks, timed=False))
     first = next(row for row in summary['rows'] if row['kind'] == 'snapshot')
     for row in summary['rows']:
         if row['kind'] == 'snapshot':
             row['same_data_as_first_engine'] = row['before'] == first['before'] and row['digest_after_restart'] == first['digest_after_restart']
     bad = [row for row in summary['rows'] if (row['kind'] == 'snapshot' and (not row['restored_equal'] or not row['same_data_as_first_engine'] or row['load_errors']))
-           or (row['kind'] == 'append' and not row['replayed_equal'])]
+           or (row['kind'] == 'append' and not row['replayed_equal']) or (row['kind'] == 'log' and not row['log_equal'])]
     summary['failed_rows'] = [dict(kind=row['kind'], target=row['target'], fsync=row.get('fsync')) for row in bad]
     return int(bool(bad))
 
@@ -270,7 +320,7 @@ def append(args, target, rep, root, fsync):
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Snapshot save, background save, restart load and append-only writes on Eski, Redis 8.12.0 and Valkey '
+    parser = argparse.ArgumentParser(description='Snapshot save, background save, restart load, append-only writes, log rewrites and restarts from the log on Eski, Redis 8.12.0 and Valkey '
                                      '9.2.1 with the same mixed dataset and the same writes: every engine writes to a directory on the host disk, '
                                      'the restored dataset is compared with the saved one on every engine, the engine order rotates by repetition, '
                                      'and every repetition keeps times, file sizes and memory.')
@@ -303,7 +353,7 @@ def main():
     checks = samples(max(1, args.keys // 4))
     summary = dict(schema=SCHEMA, keys=count, writes=args.writes, pipeline=args.pipeline, repetitions=1 if args.verify_only else args.repetitions,
                    fsync=args.fsync.split(','), images=args.image, server=str(args.server), server_cpus=args.server_cpus,
-                   client_cpus=sorted(os.sched_getaffinity(0)), timed=not args.verify_only, rows=[], exit_code=1)
+                   client_cpus=sorted(os.sched_getaffinity(0)), timed=not args.verify_only, eski_image=server_image(args.server), rows=[], exit_code=1)
     report = args.out / 'summary.json'
     try:
         if args.verify_only:
@@ -318,6 +368,7 @@ def main():
                 summary['rows'].append(dict(snapshot(args, target, rep, args.out, frames, count, checks), order=list(order)))
                 for fsync in args.fsync.split(','):
                     summary['rows'].append(dict(append(args, target, rep, args.out, fsync), order=list(order)))
+                summary['rows'].append(dict(rewrite(args, target, rep, args.out, frames, count, checks), order=list(order)))
                 report.write_text(json.dumps(summary, indent=1, default=repr) + '\n')
         reference = {}
         for row in summary['rows']:
@@ -325,7 +376,7 @@ def main():
                 reference.setdefault(row['rep'], row['before'])
                 row['same_data_as_first_engine'] = row['before'] == reference[row['rep']]
         bad = [row for row in summary['rows'] if (row['kind'] == 'snapshot' and (not row['restored_equal'] or not row['same_data_as_first_engine'] or row['load_errors']))
-               or (row['kind'] == 'append' and (row['failed_writes'] or row['aof_bytes'] <= 0))]
+               or (row['kind'] == 'append' and (row['failed_writes'] or row['aof_bytes'] <= 0)) or (row['kind'] == 'log' and not row['log_equal'])]
         summary['failed_rows'] = [dict(kind=row['kind'], target=row['target'], rep=row['rep']) for row in bad]
         summary['exit_code'] = int(bool(bad))
     except KeyboardInterrupt:
