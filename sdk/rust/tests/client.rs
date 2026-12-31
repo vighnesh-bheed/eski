@@ -196,7 +196,7 @@ async fn a_silent_connection_is_replaced() {
     let config = Config::new(format!("redis://{address}"))
         .unwrap()
         .credentials("pooled", text(&SETTINGS["logins"]["pooled"]))
-        .response_timeout(Duration::from_millis(200));
+        .response_timeout(Duration::from_secs(4));
     let mut alice = Client::new(config).unwrap().scope(own("alice")).unwrap();
     let () = alice.set("k", "mine").await.unwrap();
     silent.store(true, Ordering::Release);
