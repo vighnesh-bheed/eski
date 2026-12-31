@@ -1,0 +1,19 @@
+services:
+  eski:
+    command:
+      - --bind
+      - 0.0.0.0
+      - --port
+      - "6399"
+      - --dir
+      - /data
+      - --appendonly
+      - "yes"
+      - --aclfile
+      - /run/eski/users.acl
+      - --label-levels
+      - PUBLIC,INTERNAL
+      - --label-trust-levels
+      - UNVETTED,VETTED
+      - --owners
+      - "yes"

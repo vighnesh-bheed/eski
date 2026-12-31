@@ -97,6 +97,7 @@ ARG ESKI_VERSION=unknown
 ARG ESKI_LICENSE=Apache-2.0
 LABEL org.opencontainers.image.title="eski" \
       org.opencontainers.image.description="Eski, an independent single-node in-memory data store that speaks RESP" \
+      org.opencontainers.image.source="https://github.com/vighnesh-bheed/eski" \
       org.opencontainers.image.version="${ESKI_VERSION}" \
       org.opencontainers.image.licenses="${ESKI_LICENSE}" \
       org.opencontainers.image.revision="${SOURCE_REVISION}" \
@@ -106,6 +107,7 @@ RUN groupadd --gid 10001 eski && \
     mkdir /data && \
     chown 10001:10001 /data
 COPY --from=build /out/eski /usr/local/bin/eski
+COPY --chmod=0755 docker/ready.sh /usr/local/bin/eski-ready
 COPY --from=build /usr/lib/x86_64-linux-gnu/libssl.so.3 /usr/lib/x86_64-linux-gnu/libssl.so.3
 COPY --from=build /usr/lib/x86_64-linux-gnu/libcrypto.so.3 /usr/lib/x86_64-linux-gnu/libcrypto.so.3
 COPY --from=build /out/lib/ /usr/lib/x86_64-linux-gnu/

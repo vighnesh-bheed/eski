@@ -10,3 +10,5 @@
 !tools/build_lua.sh
 !tools/build_diagnostics.sh
 !tools/source_digest.sh
+!docker/
+!docker/ready.sh
