@@ -1,0 +1,101 @@
+name: Release candidate
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: candidate-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    name: Build and record
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: "24"
+      - name: Build every package
+        run: bash tools/candidate.sh "$RUNNER_TEMP/candidate"
+      - name: Check the image
+        run: |
+          python3 -I test/container/check.py --image eski:candidate
+          python3 -I test/container/compose.py --image eski:candidate simple
+          python3 -I test/container/compose.py --image eski:candidate scoped
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: packages
+          path: ${{ runner.temp }}/candidate/packages
+          retention-days: 7
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: image
+          path: ${{ runner.temp }}/candidate/image
+          retention-days: 7
+          if-no-files-found: error
+  packages:
+    name: Clean install of ${{ matrix.kind }}
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [python, mcp, typescript, go, rust]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: packages
+          path: candidate
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        if: matrix.kind == 'go'
+        with:
+          go-version-file: sdk/go/go.mod
+          cache: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        if: matrix.kind == 'typescript'
+        with:
+          node-version: "24"
+      - name: Verify and test
+        env:
+          KIND: ${{ matrix.kind }}
+        run: |
+          python3 -I tools/release.py verify --revision "$GITHUB_SHA" candidate
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends libunwind8 liblzma5 libssl3t64
+          mkdir server
+          tar -xzf candidate/eski-*-linux-amd64.tar.gz -C server --strip-components=1
+          bash test/release/packages.sh "$KIND" candidate server/bin/eski
+  archive:
+    name: Archive on ${{ matrix.system }}
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        system: ["ubuntu:24.04", "debian:13", "fedora:45"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: packages
+          path: candidate
+      - name: Install and start
+        env:
+          SYSTEM: ${{ matrix.system }}
+        run: |
+          archive=$(basename candidate/eski-*-linux-amd64.tar.gz)
+          docker run --rm -v "$PWD:/work:ro" "$SYSTEM" bash /work/test/release/install.sh "/work/candidate/$archive"
