@@ -1690,3 +1690,11 @@ ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
 WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
 ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR
 IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+## Libraries the client packages install
+
+The client libraries and the MCP server depend on the projects below. Their code is not part of this repository, of the packages built from it or of the container image; the package manager of each language downloads them with their own licence files. The software inventory of a release lists the exact versions, including those they depend on in turn.
+
+| Package | Depends on | Licence |
+| --- | --- | --- |
+| Python client | redis-py | MIT |
