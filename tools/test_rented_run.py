@@ -162,6 +162,32 @@ class RunStages(unittest.TestCase):
                 self.assertEqual('functional' in called, not code)
                 self.assertNotEqual(rented_run.identity(state), rented_run.identity(ready(rehearsal=True)))
 
+    def test_a_step_with_an_earlier_engine_brings_the_image_of_that_engine(self):
+        class Later(StubRun):
+            def plan_steps(self):
+                rows = super().plan_steps()
+                for row in rows:
+                    if row['name'] == 'one':
+                        row['environment'] = {'ESKI_BENCH_SERVER_IMAGES': '%s/stock-image/result.json:%s/earlier-a/result.json' % (self.out, self.out)}
+                return rows
+        plan = plan_module([plan_row('stock-image'), plan_row('earlier-a'), plan_row('earlier-b'), plan_row('one')])
+        with mock.patch.object(sys.modules[__name__], 'StubRun', Later):
+            run, code, called = self.run_once(arguments(self.out, only=['one']), plan)
+        self.assertEqual([name for name in called if name in ('stock-image', 'earlier-a', 'earlier-b', 'one')], ['stock-image', 'earlier-a', 'one'])
+
+    def test_earlier_engines_reach_the_plan_and_the_identity_of_the_run(self):
+        self.assertEqual(rented_run.earlier_engine('scoped-log=/srv/a=b'), ('scoped-log', '/srv/a=b'))
+        for wrong in ('scoped-log', '=/srv/a', 'scoped-log='):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                rented_run.earlier_engine(wrong)
+        self.assertEqual(rented_run.earlier_engines(arguments(self.out)), {})
+        for given in ([('scoped-log', '/srv/a')], [['scoped-log', '/srv/a']]):
+            args = arguments(self.out, earlier=given)
+            context = rented_run.plan_context(args, self.out, self.out, {}, {}, dict(first_seed=1, seeds=1, steps=1))
+            self.assertEqual(context['earlier'], {'scoped-log': '/srv/a'})
+        self.assertNotEqual(rented_run.identity(dict(ready(), earlier={'scoped-log': {'binary_sha256': 'a'}})),
+                            rented_run.identity(dict(ready(), earlier={'scoped-log': {'binary_sha256': 'b'}})))
+
     def test_a_step_in_a_container_brings_the_image_step_with_it(self):
         contained = dict(plan_row('one'), environment={'ESKI_BENCH_SERVER_IMAGES': '/x'})
         plan = plan_module([plan_row('stock-image'), contained, plan_row('two')])

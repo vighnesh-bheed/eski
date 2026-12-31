@@ -56,7 +56,7 @@ VIRTUAL_TIMEOUT = 90
 FUNCTIONAL_ALLOWANCE = 2 * GIB
 FIELDS = ('revision', 'server_cpus', 'client_cpus', 'control_cpus', 'capture', 'observed', 'expected', 'modern_python',
           'llama_python', 'input_sums', 'port_base', 'min_free_gib', 'first_seed', 'seeds', 'steps', 'cycles', 'transactions',
-          'plan_profile', 'rehearsal', 'reference', 'spare_cpus', 'stock_native', 'timing_first', 'candidate')
+          'plan_profile', 'rehearsal', 'reference', 'spare_cpus', 'stock_native', 'timing_first', 'candidate', 'earlier')
 ORDER = ('builds', 'correctness (functional, virtual, native, the probes)', 'verify outcomes', 'baseline steps', 'summary and bundle')
 TIMING_FIRST_ORDER = ('builds', 'baseline steps', 'correctness (functional, virtual, native, the probes)', 'verify outcomes', 'summary and bundle')
 DURATIONS = 'tools/recorded_durations.json'
@@ -268,10 +268,27 @@ def plan_findings(module, context):
     return rows
 
 
-def candidate_record(folder):
+def stock_image():
     spec = importlib.util.spec_from_file_location('eski_stock_image', ROOT / STOCK_IMAGE)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    return module
+
+
+def earlier_engine(text):
+    name, _, folder = text.partition('=')
+    if not name or not folder:
+        raise argparse.ArgumentTypeError('give an earlier engine as NAME=DIR')
+    return name, str(Path(folder).resolve())
+
+
+def earlier_engines(args):
+    value = getattr(args, 'earlier', None) or {}
+    return dict(value)
+
+
+def candidate_record(folder):
+    module = stock_image()
     record = module.candidate(folder)
     local = module.local_image(record['image_ids'])
     if local is None:
@@ -450,7 +467,7 @@ def plan_context(args, out, binaries, images, limits, sizes):
             'seeds': {'first': sizes['first_seed'], 'count': sizes['seeds'], 'steps': sizes['steps']},
             'reference': [str(path) for path in references(args)], 'spare_cpus': getattr(args, 'spare_cpus', None) or '',
             'stock_native': bool(getattr(args, 'stock_native', False)),
-            'candidate': str(getattr(args, 'candidate', None) or '')}
+            'candidate': str(getattr(args, 'candidate', None) or ''), 'earlier': earlier_engines(args)}
 
 
 def references(args):
@@ -635,6 +652,7 @@ def preflight(args):
         if ready['candidate']:
             local = ready['candidate']['local_image_id']
             ready['images']['eski-candidate'] = {'name': local, 'id': local}
+    ready['earlier'] = {name: inspect(f'earlier engine {name}', lambda: stock_image().exported(folder)) for name, folder in earlier_engines(args).items()}
     ready['host'] = host_fingerprint(server | client, args.out)
     ready['quiet_findings'], ready['timing_refusals'] = quiet_findings(ready['host'], shared, args.out)
     plan_out = args.out / 'run-preflight'
@@ -843,6 +861,7 @@ def identity(data):
                            if key != 'expected'}
     keep['sizes'] = data.get('sizes')
     keep['candidate'] = (data.get('candidate') or {}).get('binary_sha256')
+    keep['earlier'] = {name: (record or {}).get('binary_sha256') for name, record in (data.get('earlier') or {}).items()}
     return keep
 
 
@@ -1330,9 +1349,9 @@ class Run:
             return
         chosen = [step for step in steps if self.selected(step) and not self.passed(step['name'])
                   and (not self.measured(step['name']) or step['name'] in (self.args.only or ()))]
-        image = next((step for step in steps if step['name'] == IMAGE_STEP and not self.passed(IMAGE_STEP)), None)
-        if image and image not in chosen and any(step['environment'] for step in chosen):
-            chosen.insert(0, image)
+        used = {path for step in chosen for value in step['environment'].values() for path in value.split(os.pathsep)}
+        chosen[:0] = [step for step in steps if step not in chosen and not self.passed(step['name'])
+                      and (used if step['name'] == IMAGE_STEP else str(self.out / step['name'] / 'result.json') in used)]
         for step in chosen:
             self.step(step['name'], step['command'], step['timeout'], step['artifact'], dict(step['environment']),
                       kind='baseline')
@@ -1612,6 +1631,9 @@ def parser():
     result.add_argument('--candidate', type=lambda path: Path(path).resolve(),
                         help='directory written by tools/candidate.sh: qualify and measure the binary and the image of this release candidate '
                              'instead of a build of this checkout, whose engine sources must be the same')
+    result.add_argument('--earlier', type=earlier_engine, action='append', metavar='NAME=DIR',
+                        help='an engine of an earlier commit, written by tools/earlier_engine.sh, that the steps comparing before and after a '
+                             'change measure as well; search-workers is the engine for the mixed searches and scoped-log the one for the change log')
     result.add_argument('--only', type=names, help='comma-separated baseline steps or areas to run')
     result.add_argument('--skip', type=names, help='comma-separated baseline steps or areas to leave out')
     result.add_argument('--allow-unqualified', action='store_true',

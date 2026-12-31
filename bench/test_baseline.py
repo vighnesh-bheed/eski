@@ -338,6 +338,39 @@ class PlanTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             baseline.steps(dict(context('full'), candidate='candidate'))
 
+    def test_an_earlier_engine_gets_its_own_checked_image_and_a_row_beside_the_present_one(self):
+        plain = {row['name']: row for row in self.plans['full']}
+        self.assertNotIn('--before', plain['search-mixed']['command'])
+        self.assertFalse([name for name in plain if name.startswith('earlier-')])
+        self.assertIn('--earlier search-workers=DIR', ' '.join(row['finding'] for row in baseline.findings(context('full'))))
+        given = dict(context('full'), earlier={'search-workers': '/srv/earlier/a', 'scoped-log': '/srv/earlier/b'})
+        self.assertNotIn('--earlier search-workers=DIR', ' '.join(row['finding'] for row in baseline.findings(given)))
+        rows = {row['name']: row for row in baseline.steps(given)}
+        self.assertEqual(rows['earlier-search-workers']['command'][-2:], ['--earlier', '/srv/earlier/a'])
+        self.assertEqual(rows['earlier-scoped-log']['area'], 'change-log')
+        self.assertLess(list(rows).index('earlier-search-workers'), list(rows).index('search-mixed'))
+        mixed = rows['search-mixed']
+        self.assertEqual(mixed['command'][mixed['command'].index('--before') + 1], '/srv/run/run-1/earlier-search-workers/eski')
+        self.assertEqual(mixed['environment'][baseline.SERVER_IMAGES],
+                         '/srv/run/run-1/stock-image/result.json:/srv/run/run-1/earlier-search-workers/result.json')
+        self.assertEqual(rows['search-hash']['environment'][baseline.SERVER_IMAGES], '/srv/run/run-1/stock-image/result.json')
+        self.assertGreater(mixed['estimate_seconds'], plain['search-mixed']['estimate_seconds'])
+        for wrong in ({'unknown': '/x'}, {'scoped-log': 'relative'}, ['search-workers']):
+            with self.assertRaises(ValueError):
+                baseline.steps(dict(context('full'), earlier=wrong))
+
+    def test_the_mixed_step_gives_every_engine_two_cpus_and_leaves_two_to_the_clients(self):
+        command = next(row for row in self.plans['full'] if row['name'] == 'search-mixed')['command']
+        driver = command[command.index('--') + 1:]
+        server, client = (baseline.cpu_set(driver[driver.index(flag) + 1]) for flag in ('--server-cpus', '--client-cpus'))
+        self.assertEqual(len(server), 2)
+        self.assertGreaterEqual(len(client), 2)
+        self.assertFalse(server & client)
+        self.assertFalse((server | client) & {3})
+        narrow = dict(context('full'), client_cpus='4-5')
+        self.assertNotIn('search-mixed', [row['name'] for row in baseline.steps(narrow)])
+        self.assertIn(['stock-multicore-2', 'search-mixed'], [row['steps'] for row in baseline.findings(narrow)])
+
     def test_the_moved_measurements_are_present(self):
         names = {row['name'] for row in self.plans['full']}
         for name in MOVED:
@@ -399,13 +432,13 @@ class PlanTests(unittest.TestCase):
         full = baseline.steps(dict(context('full'), **wide))
         self.assertIn('stock-multicore-4', [row['name'] for row in full])
         self.assertEqual([row['name'] for row in rehearsal if row['name'].startswith('stock-multicore')], ['stock-multicore-2'])
-        self.assertLess(sum(row['estimate_seconds'] for row in rehearsal), 1800)
+        self.assertLess(sum(row['estimate_seconds'] for row in rehearsal), 3600)
 
     def test_rehearsal_is_smaller_than_full(self):
         full = sum(row['estimate_seconds'] for row in self.plans['full'])
         rehearsal = sum(row['estimate_seconds'] for row in self.plans['rehearsal'])
         self.assertLess(rehearsal * 10, full)
-        self.assertLess(rehearsal, 1800)
+        self.assertLess(rehearsal, 3600)
 
     def test_calling_steps_has_no_side_effects(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -512,7 +545,7 @@ class PlanTests(unittest.TestCase):
         self.assertIn('stock-multicore-2', names)
         self.assertNotIn('stock-multicore-4', names)
         found = baseline.findings(dict(context('full'), server_cpus='1', client_cpus='2-5', control_cpus='6'))
-        self.assertEqual([row['steps'] for row in found], [['stock-multicore-4']])
+        self.assertEqual([row['steps'] for row in found], [['stock-multicore-4'], ['search-mixed']])
         wide = [row['name'] for row in baseline.steps(dict(context('full'), server_cpus='0', client_cpus='1-8', control_cpus='9'))]
         self.assertIn('stock-multicore-4', wide)
         command = next(row['command'] for row in rows if row['name'] == 'stock-multicore-2')

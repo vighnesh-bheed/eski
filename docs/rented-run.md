@@ -10,6 +10,7 @@ Stage these, and nothing else, where the server can fetch them:
 | --- | --- |
 | The revision to qualify | A full commit id of this repository, pushed where the server can clone it. |
 | A release candidate | Optional. The directory that `tools/candidate.sh` wrote, passed as `--candidate`, when the run has to qualify and measure a finished image instead of a build made on the server. Load its image with `docker load --input DIR/image/NAME.tar` before preflight. |
+| Earlier engines | Optional. Directories that `tools/earlier_engine.sh` wrote, passed as `--earlier search-workers=DIR` and `--earlier scoped-log=DIR`, for the steps that compare an engine before and after a change. Preflight checks each archive against its record; the run loads the images itself. |
 | The private search capture | The executable capture program, its recorded `observed.json` and their `SHA256SUMS`. Transfer them over a private channel; they never enter the repository. The capture is executable test input and must come from a trusted source. |
 | A reviewed expected-difference file | Optional, and private like the capture, because it names capture cases. It lists the capture cases whose difference is reviewed and documented, each with the SHA-256 pair of both normalized replies (see [the search comparison](build-run-test.md#search-and-json-comparison)); without it every such difference fails `search-capture`. Stage it outside the checkout and pass it as `--expected`, so that a later change to it reruns only the capture comparison. |
 

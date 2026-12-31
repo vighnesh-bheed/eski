@@ -1,11 +1,12 @@
 import importlib.util
 import json
 import math
+import os
 import re
 from pathlib import Path
 
-AREAS = ('stock', 'memory', 'search-hash', 'search-json', 'full-text', 'vector-search', 'hybrid', 'aggregate', 'json',
-         'vector-sets', 'vector-databases', 'persistence', 'change-log', 'access', 'internal', 'simulation', 'trace')
+AREAS = ('stock', 'memory', 'search-hash', 'search-json', 'full-text', 'vector-search', 'hybrid', 'aggregate', 'mixed',
+         'json', 'vector-sets', 'vector-databases', 'persistence', 'change-log', 'access', 'internal', 'simulation', 'trace')
 PROFILES = ('full', 'rehearsal', 'match')
 CONTEXT_KEYS = ('profile', 'out', 'binaries', 'server_cpus', 'client_cpus', 'control_cpus', 'ports', 'images', 'limits', 'python', 'seeds')
 BINARY_KEYS = ('eski', 'eski-debug', 'eski-simulation', 'eski-change-log')
@@ -14,6 +15,7 @@ NAME = re.compile(r'[a-z0-9]+(?:-[a-z0-9]+)*$')
 CPU_LIST = re.compile(r'\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*$')
 SPEC_ARCHIVE = '.build/downloads/redis-benchmarks-specification-0.3.46.tar.gz'
 IMAGE_STEP = 'stock-image'
+EARLIER = {'search-workers': 'mixed', 'scoped-log': 'change-log'}
 SERVER_IMAGES = 'ESKI_BENCH_SERVER_IMAGES'
 SERVER_MEMORY = 'ESKI_BENCH_SERVER_MEMORY'
 VECTORDB_STEP = 'vector-databases'
@@ -124,7 +126,7 @@ SIZES = {
         floor_rounds=8, floor_seconds=20, floor_warmup=5, floor_workloads=7,
         simulation_repetitions=3, trace_seconds=30, trace_scale=1, multicore_repetitions=4, calibration_repetitions=3,
         fixed_rate_repetitions=2, fixed_rate_seconds=20, fixed_rate_warmup=5, fixed_rate_workloads=8, multicore_fixed_rate_repetitions=2,
-        search_sustained_seconds=60),
+        search_sustained_seconds=60, mixed_documents=50000, mixed_requests=300, mixed_seconds=20, mixed_warmup=3, mixed_page_seconds=5, mixed_repetitions=3),
     'rehearsal': dict(
         exam_repetitions=1, exam_test_seconds=2, exam_warmup_seconds=1, exam_keys=2000, exam_idle_watch=3, exam_case_overhead=8,
         exam_workloads=2, spec_repetitions=1, spec_test_seconds=2, spec_case_limit=1, spec_groups=2, spec_max_groups=2,
@@ -145,7 +147,7 @@ SIZES = {
         floor_rounds=2, floor_seconds=2, floor_warmup=1, floor_workloads=2,
         simulation_repetitions=2, trace_seconds=5, trace_scale=0, multicore_repetitions=1, calibration_repetitions=1,
         fixed_rate_repetitions=1, fixed_rate_seconds=1, fixed_rate_warmup=1, fixed_rate_workloads=1, multicore_fixed_rate_repetitions=0,
-        search_sustained_seconds=1),
+        search_sustained_seconds=1, mixed_documents=1500, mixed_requests=30, mixed_seconds=1, mixed_warmup=1, mixed_page_seconds=0.2, mixed_repetitions=1),
 }
 
 PLANNING = dict(server_start=2, container_start=3, odin_package_build=60, odin_tree_build=150, search_request=0.002, json_request=0.0005,
@@ -206,6 +208,9 @@ def validate(context):
     candidate = context.get('candidate')
     if candidate not in (None, '') and not (isinstance(candidate, str) and candidate.startswith('/')):
         raise ValueError('candidate must be an absolute path')
+    earlier = context.get('earlier') or {}
+    if not isinstance(earlier, dict) or set(earlier) - set(EARLIER) or not all(isinstance(path, str) and path.startswith('/') for path in earlier.values()):
+        raise ValueError('earlier must give the absolute path of an engine for some of ' + ', '.join(EARLIER))
     if not isinstance(context['out'], str) or not context['out'].startswith('/'):
         raise ValueError('out must be an absolute path')
     for key in BINARY_KEYS:
@@ -267,6 +272,21 @@ def multicore_roles(server_cpus, client_cpus, level, spare_cpus=''):
 
 def eski_keyspace_workers(level):
     return level - 1
+
+
+MIXED_ENGINES = {'off': (3, 2), 'labelled': (3, 0), 'owners': (3, 0)}
+MIXED_WINDOWS = 4
+MIXED_QUICK_KEYS = 100000
+MIXED_PAGE_KINDS = 4
+
+
+def mixed_estimate(s, before):
+    cases = sum(own - (not before) + other for own, other in MIXED_ENGINES.values())
+    load = PLANNING['container_start'] + 1.5 * s['mixed_documents'] * PLANNING['load_per_document'] + MIXED_QUICK_KEYS * PLANNING['write']
+    replies = 2 * s['mixed_requests'] * PLANNING['search_request'] * 10
+    window = s['mixed_warmup'] + s['mixed_seconds'] + 2
+    timed = load + MIXED_WINDOWS * window + MIXED_PAGE_KINDS * s['mixed_page_seconds']
+    return cases * (2 * load + replies + window + s['mixed_repetitions'] * timed)
 
 
 def fixed_rate_estimate(s, engines, repetitions):
@@ -385,19 +405,43 @@ class Plan:
         self.client = context['client_cpus']
         self.control = context['control_cpus']
         self.bin = context['binaries']
+        self.earlier = {name: 'earlier-' + name for name in EARLIER if (context.get('earlier') or {}).get(name)}
         self.images = context['images']
         self.rows = []
 
     def add(self, name, area, command, timeout, estimate, needs=(), artifact=None):
         environment = {}
         if name != IMAGE_STEP and self.bin['eski'] in command:
-            environment = {SERVER_IMAGES: self.eski_image, SERVER_MEMORY: self.c['limits']['server_memory']}
+            images = [self.eski_image] + ['%s/%s/result.json' % (self.out, step) for step in self.earlier.values() if self.earlier_binary(step) in command]
+            environment = {SERVER_IMAGES: os.pathsep.join(images), SERVER_MEMORY: self.c['limits']['server_memory']}
         row = dict(name=name, area=area, command=[str(part) for part in command], artifact=artifact or name + '/result.json',
                    timeout=int(timeout), environment=environment, needs=list(needs), estimate_seconds=int(estimate))
         if name in METHOD_VERSIONS:
             row['method_version'] = METHOD_VERSIONS[name]
             row['competitors'] = self.competitors(name)
         self.rows.append(row)
+
+    def earlier_binary(self, step):
+        return '%s/%s/eski' % (self.out, step)
+
+    def earlier_images(self):
+        build = PLANNING['image_build']
+        for name, step in self.earlier.items():
+            self.add(step, EARLIER[name], [*self.py, 'bench/stock_image.py', '--profile', self.tool_profile, '--out', '%s/%s' % (self.out, step),
+                                           '--earlier', self.c['earlier'][name]], max(900, 4 * build), build)
+
+    def mixed(self):
+        s = self.s
+        roles, _ = multicore_roles(self.server, self.client, 2, self.spare)
+        if roles is None:
+            return
+        server, client = (','.join(map(str, roles[key])) for key in ('server', 'client'))
+        before = ['--before', self.earlier_binary(self.earlier['search-workers'])] if 'search-workers' in self.earlier else []
+        driver = [*self.py, 'bench/search_mixed.py', '--server', self.bin['eski'], *before, '--image', self.images['redis-search'],
+                  '--server-cpus', server, '--client-cpus', client, '--port', self.port, '--out', '{dir}/run', '--documents', s['mixed_documents'],
+                  '--requests', s['mixed_requests'], '--seconds', s['mixed_seconds'], '--warmup', s['mixed_warmup'], '--page-seconds', s['mixed_page_seconds'],
+                  '--repetitions', s['mixed_repetitions'], '--maxmemory', self.c['limits']['maxmemory']]
+        self.wrapped('search-mixed', 'mixed', driver, mixed_estimate(s, before), collect=('run/summary.json',), needs=('redis-search',), pin=False)
 
     def holding(self, name):
         reader = shared_reader()
@@ -746,7 +790,9 @@ class Plan:
             self.tenants()
             return [row for row in self.rows if row['name'] in MATCH_STEPS or row['name'] == CALIBRATION_STEP]
         self.stock()
+        self.earlier_images()
         self.search()
+        self.mixed()
         self.vector_sets()
         self.vector_databases()
         self.persistence()
@@ -768,7 +814,12 @@ def findings(context):
     for level in MULTICORE_LEVELS:
         roles, reason = multicore_roles(context['server_cpus'], context['client_cpus'], level, context.get('spare_cpus') or '')
         if roles is None:
-            found.append(dict(steps=['stock-multicore-%d' % level], finding=reason))
+            found.append(dict(steps=['stock-multicore-%d' % level] + (['search-mixed'] if level == 2 else []), finding=reason))
+    given = context.get('earlier') or {}
+    if context['profile'] != 'match':
+        for name, step in (('search-workers', 'search-mixed'),):
+            if name not in given:
+                found.append(dict(steps=[step], finding='no engine from before the change was given with --earlier %s=DIR, so the step has no row for it' % name))
     if reference_paths(context):
         plan = Plan(context)
         several = len(plan.references) > 1
