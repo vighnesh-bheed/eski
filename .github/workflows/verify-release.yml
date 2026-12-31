@@ -1,0 +1,63 @@
+name: Verify a published release
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Published version, such as 1.2.3
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  packages:
+    name: Published ${{ matrix.kind }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [python, mcp, typescript, go, rust]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: v${{ inputs.version }}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: sdk/go/go.mod
+          cache: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: "24"
+      - name: Download, compare and test
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          KIND: ${{ matrix.kind }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends libunwind8 liblzma5 libssl3t64
+          bash test/release/published.sh "$VERSION" published
+          mkdir server
+          tar -xzf published/eski-*-linux-amd64.tar.gz -C server --strip-components=1
+          bash test/release/packages.sh "$KIND" published server/bin/eski
+  image:
+    name: Published image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: v${{ inputs.version }}
+      - name: Pull and check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          image="ghcr.io/$GITHUB_REPOSITORY:$VERSION"
+          docker pull "$image"
+          gh attestation verify "oci://$image" --repo "$GITHUB_REPOSITORY"
+          python3 -I test/container/check.py --image "$image"
+          python3 -I test/container/compose.py --image "$image" simple
+          python3 -I test/container/compose.py --image "$image" scoped

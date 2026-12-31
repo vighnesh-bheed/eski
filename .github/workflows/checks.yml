@@ -23,6 +23,7 @@ jobs:
           python3 -I .github/scripts/workflow_policy.py
           python3 -I .github/tests/test_workflow_policy.py
           python3 -I .github/tests/test_repository_policy.py
+          python3 -I .github/tests/test_authorize_release.py
           python3 -I test/container/test_check.py
           python3 -I test/release/test_release.py
           python3 -I sdk/contract/generate.py --check
