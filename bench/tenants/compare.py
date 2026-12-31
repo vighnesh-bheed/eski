@@ -21,7 +21,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 import exam_metrics as metrics
 import reference_run
-from harness import Conn, Container, Server, ServerError, cgroup_memory, encode, parse_info, process_status
+from harness import Conn, Container, Server, ServerError, cgroup_memory, encode, parse_info, process_status, server_image
 
 SCHEMA = 'eski-baseline-tenants-v1'
 OWN = ('eski', 'eski-owners', 'eski-labelled')
@@ -1066,7 +1066,7 @@ def main():
     summary = dict(schema=SCHEMA, method=METHOD, tenant_counts=counts, keys=args.keys, data_size=DATA_SIZE, workloads=[row[0] for row in WORKLOADS],
                    connections=args.connections, client_workers=args.client_workers, test_seconds=args.test_seconds, warmup_seconds=args.warmup_seconds,
                    auth_samples=args.auth_samples, server_memory=args.server_memory, maxmemory=args.maxmemory, rules_version=RULES_VERSION,
-                   repetitions=args.repetitions, seed=args.seed, images=args.image, server=str(args.server), server_cpus=args.server_cpu,
+                   repetitions=args.repetitions, seed=args.seed, images=args.image, server=str(args.server), eski_image=server_image(args.server), server_cpus=args.server_cpu,
                    client_cpus=args.client_cpus, targets=list(TARGETS), own=list(OWN), competitors=list(COMPETITORS),
                    rules={target: shown_rules(target, 0) for target in TARGETS}, operator=OPERATOR,
                    labels=dict(levels=LEVELS, compartments=COMPARTMENTS, tenant_level=TENANT_LEVEL),

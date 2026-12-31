@@ -37,6 +37,7 @@ def load_algorithm():
 
 run = load('eski_ann_run', HERE / 'ann/run.py')
 baseline = load('eski_ann_plan', HERE / 'baseline.py')
+paired = load('eski_paired_steps', HERE.parent / 'tools/paired_steps.py')
 algorithm = load_algorithm()
 GIVEN = ['--eski-image-result', 'image.json', '--image', 'redis', '--server-cpus', '1', '--client-cpus', '2', '--port', '18439']
 TIMES = {'seconds', 'vectors_per_s', 'queries_per_s', 'started_at', 'finished_at', 'insertion', 'p50_ms', 'p95_ms', 'p99_ms', 'p999_ms',
@@ -296,6 +297,9 @@ class RunTests(unittest.TestCase):
         self.assertEqual(summary['rows'][0]['bytes_per_vector'], dict(resident=1.0, used_memory=0.0))
         self.assertEqual(summary['rows'][0]['insertion'], dict(seconds=7.0, vectors_per_s=1000 / 7))
         self.assertEqual(len(summary['rows'][1]['raw']), 2)
+        report = {(row['case'], row['quantity']): row['values'] for row in paired.ann('ann-benchmarks', 'vector-sets', [summary])}
+        self.assertEqual(report[('glove-100-angular Q8 at recall 0.95', 'throughput')]['redis']['median'], 2)
+        self.assertEqual(report[('glove-100-angular Q8', 'build')]['eski']['median'], 7)
         self.assertTrue(all((self.root / 'out' / path).is_file() for row in summary['rows'] for path in row['raw']))
         self.assertFalse(list((self.root / 'out').rglob('old.png')) + list((self.root / 'out').glob('harness')))
 
@@ -306,6 +310,8 @@ class RunTests(unittest.TestCase):
         self.assertEqual([(row['engine'], row['quantisation']) for row in summary['exclusions']], [('redis', 'Q8')])
         self.assertIn('left no result for ef [10, 20]: Trying to instantiate x\nTraceback: the worker died', summary['exclusions'][0]['reason'])
         self.assertIn('excluded: glove-100-angular Q8 redis repetition 1', errors)
+        [lost] = [row for row in paired.ann('ann-benchmarks', 'vector-sets', [summary]) if row['case'] == 'glove-100-angular Q8 at recall 0.9']
+        self.assertEqual((lost['values']['redis']['valid'], lost['values']['redis']['reasons']), (0, [summary['exclusions'][0]['reason']]))
 
     def test_verification_writes_no_time_and_keeps_no_timed_file(self):
         code, summary, _ = self.measure('--verify-only', '--repetitions', '4')

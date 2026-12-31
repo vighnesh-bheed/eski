@@ -9,8 +9,9 @@ from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.dont_write_bytecode = True
-sys.path[:0] = [str(HERE), str(HERE / 'tenants')]
+sys.path[:0] = [str(HERE), str(HERE / 'tenants'), str(HERE.parent / 'tools')]
 import baseline
+import paired_steps
 import retrieval
 from harness import Conn
 from test_ship import step
@@ -39,7 +40,7 @@ class FakeEngine:
         self.hidden = target
 
     def used_memory(self):
-        return {}
+        return dict(rss_bytes=1000)
 
     def stop(self):
         self.conn.close()
@@ -116,6 +117,14 @@ class LevelTests(unittest.TestCase):
             table = retrieval.medians([dict(row, valid=True) for row in summary['rows']])
             self.assertEqual({(row['hidden'], row['fraction']) for row in table}, {(0, None), (0, 0.5), (20, None), (20, 0.5)})
             self.assertTrue(all(row['knn_p99_ms'] > 0 for row in table))
+            offered = {('exact', 0): 40, ('exact', 20): 80}
+            retrieval.one_run(args, memory, requests, 'eski-filter', 'exact', Path(folder), exact, summary, 1, offered)
+            for row in summary['rows']:
+                row['valid'] = True
+            report = paired_steps.retrieval('access-retrieval', 'access', [summary])
+            self.assertEqual({row['quantity'] for row in report}, {'throughput', 'p99', 'bytes'})
+            self.assertEqual(len(report), 2 * (2 + len(retrieval.KINDS)))
+            self.assertTrue(all(value['valid'] == 1 for row in report for value in row['values'].values()))
             json.dumps(summary)
             stub.shutdown()
 

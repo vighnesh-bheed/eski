@@ -11,9 +11,10 @@ from pathlib import Path
 from unittest import mock
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
+sys.path[:0] = [str(HERE), str(HERE.parent / 'tools')]
 sys.dont_write_bytecode = True
 import open_loop
+import paired_steps
 import search_mixed
 from harness import Conn, encode
 
@@ -171,6 +172,13 @@ class MixedTests(unittest.TestCase):
             table = search_mixed.medians(summary)
             self.assertEqual({row['fraction'] for row in table}, {0, 0.5, 'saturated'})
             self.assertTrue(all(row['get_p99.9_ms'] > 0 for row in table))
+            report = {(row['case'], row['quantity']): row['values'] for row in paired_steps.mixed('search-mixed', 'mixed', [summary])}
+            self.assertEqual({case.split(', ')[0] for case, _ in report}, {'Eski without compute threads'})
+            for case in ('get beside labels and owners off, no searches', 'searches, labels and owners off, half of the slowest search rate',
+                         'deep-page alone, labels and owners off'):
+                values = report[('Eski without compute threads, ' + case, 'p99')]
+                self.assertEqual([(name, value['valid']) for name, value in sorted(values.items())], [('eski', 2), ('redis', 2)], case)
+            self.assertIn(('Eski without compute threads, labels and owners off, searches as fast as they go', 'throughput'), report)
             json.dumps(summary)
             stub.shutdown()
 
