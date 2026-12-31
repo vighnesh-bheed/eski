@@ -1,0 +1,216 @@
+{
+  "version": 1,
+  "cases": [
+    {"name": "ordinary connection sends commands unchanged", "steps": [
+      {"do": "open", "as": "db", "login": null, "mode": "ordinary", "server": "plain"},
+      {"do": "command", "on": "db", "args": ["SET", "k", "v"], "expect": "OK"},
+      {"do": "command", "on": "db", "args": ["GET", "k"], "expect": "v"},
+      {"do": "command", "on": "db", "args": ["GET", "missing"], "expect": null},
+      {"do": "enter", "scope": {"label": "INTERNAL", "owner": "alice"}, "steps": [{"do": "command", "on": "db", "args": ["GET", "k"], "error": "scope_conflict"}]}
+    ]},
+    {"name": "a scoped client refuses a command without a scope", "steps": [
+      {"do": "open", "as": "db", "login": "pooled", "mode": "scoped"},
+      {"do": "command", "on": "db", "args": ["PING"], "expect": "PONG"},
+      {"do": "command", "on": "db", "args": ["GET", "k"], "error": "scope_missing"},
+      {"do": "command", "on": "db", "args": ["SET", "k", "v"], "error": "scope_missing"},
+      {"do": "pipeline", "on": "db", "commands": [["GET", "k"]], "error": "scope_missing"},
+      {"do": "transaction", "on": "db", "commands": [["GET", "k"]], "error": "scope_missing"},
+      {"do": "enter", "scope": {"label": "INTERNAL", "owner": "alice"}, "steps": [{"do": "command", "on": "db", "args": ["SET", "k", "v"], "expect": "OK"}]},
+      {"do": "command", "on": "db", "args": ["GET", "k"], "error": "scope_missing"}
+    ]},
+    {"name": "the server refuses a missing scope as well", "steps": [
+      {"do": "open", "as": "raw", "login": "pooled", "mode": "ordinary"},
+      {"do": "command", "on": "raw", "args": ["GET", "k"], "error": "scope_missing"},
+      {"do": "command", "on": "raw", "args": ["SET", "k", "v"], "error": "scope_missing"}
+    ]},
+    {"name": "owners do not see each other", "steps": [
+      {"do": "open", "as": "db", "login": "pooled", "mode": "scoped"},
+      {"do": "enter", "scope": {"label": "INTERNAL", "owner": "alice"}, "steps": [{"do": "command", "on": "db", "args": ["SET", "note", "from alice"], "expect": "OK"}]},
+      {"do": "enter", "scope": {"label": "INTERNAL", "owner": "bob"}, "steps": [{"do": "command", "on": "db", "args": ["GET", "note"], "expect": null}, {"do": "command", "on": "db", "args": ["EXISTS", "note"], "expect": 0}, {"do": "command", "on": "db", "args": ["DBSIZE"], "expect": 0}, {"do": "command", "on": "db", "args": ["SET", "note", "from bob"], "expect": "OK"}, {"do": "command", "on": "db", "args": ["DEL", "note"], "expect": 1}]},
+      {"do": "enter", "scope": {"label": "INTERNAL", "owner": "alice"}, "steps": [{"do": "command", "on": "db", "args": ["GET", "note"], "expect": "from alice"}, {"do": "command", "on": "db", "args": ["DBSIZE"], "expect": 1}]}
+    ]},
+    {"name": "a bound client keeps its scope", "steps": [
+      {"do": "open", "as": "db", "login": "pooled", "mode": "scoped"},
+      {"do": "bind", "as": "alice", "on": "db", "scope": {"label": "INTERNAL", "owner": "alice"}},
+      {"do": "bind", "as": "bob", "on": "db", "scope": {"label": "INTERNAL", "owner": "bob"}},
+      {"do": "command", "on": "alice", "args": ["SET", "k", "1"], "expect": "OK"},
+      {"do": "command", "on": "bob", "args": ["GET", "k"], "expect": null},
+      {"do": "command", "on": "alice", "args": ["GET", "k"], "expect": "1"},
+      {"do": "enter", "scope": {"label": "INTERNAL", "owner": "alice"}, "steps": [{"do": "command", "on": "alice", "args": ["GET", "k"], "expect": "1"}, {"do": "command", "on": "bob", "args": ["GET", "k"], "error": "scope_conflict"}]}
+    ]},
+    {"name": "nested scopes keep the owner", "steps": [
+      {"do": "open", "as": "db", "login": "pooled", "mode": "scoped"},
+      {"do": "enter", "scope": {"label": "INTERNAL", "owner": "alice"}, "steps": [{"do": "command", "on": "db", "args": ["SET", "k", "low"], "expect": "OK"}, {"do": "enter", "scope": {"label": "INTERNAL", "trust": "VETTED", "owner": "alice"}, "steps": [{"do": "command", "on": "db", "args": ["GET", "k"], "expect": null}]}, {"do": "command", "on": "db", "args": ["GET", "k"], "expect": "low"}, {"do": "enter", "scope": {"label": "INTERNAL", "owner": "bob"}, "steps": [], "error": "scope_conflict"}, {"do": "enter", "scope": {"label": "INTERNAL", "shared": true}, "steps": [], "error": "scope_conflict"}, {"do": "enter", "scope": {"label": "INTERNAL"}, "steps": [], "error": "scope_conflict"}, {"do": "command", "on": "db", "args": ["GET", "k"], "expect": "low"}]}
+    ]},
+    {"name": "shared data is visible to every owner and private copies stay private", "steps": [
+      {"do": "open", "as": "curator", "login": "curator", "mode": "scoped"},
+      {"do": "open", "as": "db", "login": "pooled", "mode": "scoped"},
+      {"do": "enter", "scope": {"label": "INTERNAL", "trust": "VETTED"}, "steps": [{"do": "command", "on": "curator", "args": ["SET", "policy", "refund in 30 days"], "expect": "OK"}]},
+      {"do": "enter", "scope": {"label": "INTERNAL", "owner": "alice"}, "steps": [{"do": "command", "on": "db", "args": ["GET", "policy"], "expect": "refund in 30 days"}, {"do": "command", "on": "db", "args": ["SET", "policy", "my copy"], "error": "name_in_use"}]},
+      {"do": "enter", "scope": {"label": "INTERNAL", "owner": "bob"}, "steps": [{"do": "command", "on": "db", "args": ["GET", "policy"], "expect": "refund in 30 days"}]},
+      {"do": "enter", "scope": {"label": "INTERNAL", "shared": true}, "steps": [{"do": "command", "on": "db", "args": ["GET", "policy"], "error": "scope_rejected"}, {"do": "command", "on": "curator", "args": ["GET", "policy"], "expect": "refund in 30 days"}]}
+    ]},
+    {"name": "trust limits what a reader accepts", "steps": [
+      {"do": "open", "as": "curator", "login": "curator", "mode": "scoped"},
+      {"do": "open", "as": "db", "login": "pooled", "mode": "scoped"},
+      {"do": "enter", "scope": {"label": "INTERNAL", "trust": "VETTED"}, "steps": [{"do": "command", "on": "curator", "args": ["SET", "vetted", "v"], "expect": "OK"}]},
+      {"do": "enter", "scope": {"label": "INTERNAL", "trust": "UNVETTED"}, "steps": [{"do": "command", "on": "curator", "args": ["SET", "rumour", "r"], "expect": "OK"}]},
+      {"do": "enter", "scope": {"label": "INTERNAL", "owner": "alice"}, "steps": [{"do": "command", "on": "db", "args": ["MGET", "vetted", "rumour"], "expect": ["v", "r"]}]},
+      {"do": "enter", "scope": {"label": "INTERNAL", "trust": "VETTED", "owner": "alice"}, "steps": [{"do": "command", "on": "db", "args": ["MGET", "vetted", "rumour"], "expect": ["v", null]}]},
+      {"do": "enter", "scope": {"label": "PUBLIC", "owner": "alice"}, "steps": [{"do": "command", "on": "db", "args": ["MGET", "vetted", "rumour"], "expect": [null, null]}]}
+    ]},
+    {"name": "malformed scopes are refused before anything is sent", "steps": [
+      {"do": "open", "as": "db", "login": "pooled", "mode": "scoped"},
+      {"do": "bind", "as": "x", "on": "db", "scope": {}, "error": "scope_invalid"},
+      {"do": "bind", "as": "x", "on": "db", "scope": {"owner": ""}, "error": "scope_invalid"},
+      {"do": "bind", "as": "x", "on": "db", "scope": {"owner": "*", "label": "INTERNAL"}, "error": "scope_invalid"},
+      {"do": "bind", "as": "x", "on": "db", "scope": {"owner": "a b", "label": "INTERNAL"}, "error": "scope_invalid"},
+      {"do": "bind", "as": "x", "on": "db", "scope": {"owner": "a\nb"}, "error": "scope_invalid"},
+      {"do": "bind", "as": "x", "on": "db", "scope": {"owner": "alice", "shared": true}, "error": "scope_invalid"},
+      {"do": "bind", "as": "x", "on": "db", "scope": {"trust": "VETTED", "owner": "alice"}, "error": "scope_invalid"},
+      {"do": "bind", "as": "x", "on": "db", "scope": {"label": "INTERNAL;VETTED", "owner": "alice"}, "error": "scope_invalid"},
+      {"do": "bind", "as": "x", "on": "db", "scope": {"label": "OWNER", "owner": "alice"}, "error": "scope_invalid"},
+      {"do": "bind", "as": "x", "on": "db", "scope": {"label": "INTERNAL OWNER bob\r\n", "owner": "alice"}, "error": "scope_invalid"},
+      {"do": "bind", "as": "x", "on": "db", "scope": {"label": ""}, "error": "scope_invalid"},
+      {"do": "bind", "as": "x", "on": "db", "scope": {"context": "xyz"}, "error": "scope_invalid"},
+      {"do": "bind", "as": "x", "on": "db", "scope": {"context": "00000000000000000000000000000000", "label": "INTERNAL"}, "error": "scope_invalid"},
+      {"do": "bind", "as": "x", "on": "db", "scope": {"token": "zz.zz"}, "error": "scope_invalid"},
+      {"do": "bind", "as": "x", "on": "db", "scope": {"owner": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}, "error": "scope_invalid"}
+    ]},
+    {"name": "the server refuses labels outside the clearance", "steps": [
+      {"do": "open", "as": "db", "login": "public", "mode": "scoped"},
+      {"do": "enter", "scope": {"label": "INTERNAL", "owner": "alice"}, "steps": [{"do": "command", "on": "db", "args": ["GET", "k"], "error": "scope_rejected"}]},
+      {"do": "enter", "scope": {"label": "NOWHERE", "owner": "alice"}, "steps": [{"do": "command", "on": "db", "args": ["GET", "k"], "error": "scope_rejected"}]},
+      {"do": "enter", "scope": {"label": "PUBLIC", "owner": "alice"}, "steps": [{"do": "command", "on": "db", "args": ["GET", "k"], "expect": null}]}
+    ]},
+    {"name": "commands that change identity or administer the server are refused locally", "steps": [
+      {"do": "open", "as": "db", "login": "pooled", "mode": "scoped"},
+      {"do": "enter", "scope": {"label": "INTERNAL", "owner": "alice"}, "steps": [{"do": "command", "on": "db", "args": ["LABEL", "AS", "OWNER", "bob", "GET", "k"], "error": "command_refused"}, {"do": "command", "on": "db", "args": ["label", "as", "owner", "bob", "get", "k"], "error": "command_refused"}, {"do": "command", "on": "db", "args": ["LABEL SESSION", "INTERNAL"], "error": "command_refused"}, {"do": "command", "on": "db", "args": ["LABEL SESSION INTERNAL"], "error": "command_refused"}, {"do": "command", "on": "db", "args": ["AUTH", "bob", "x"], "error": "command_refused"}, {"do": "command", "on": "db", "args": ["HELLO", "3"], "error": "command_refused"}, {"do": "command", "on": "db", "args": ["RESET"], "error": "command_refused"}, {"do": "command", "on": "db", "args": ["", "GET", "k"], "error": "command_refused"}, {"do": "command", "on": "db", "args": ["  ", "AUTH", "bob", "x"], "error": "command_refused"}, {"do": "command", "on": "db", "args": ["QUIT"], "error": "command_refused"}, {"do": "command", "on": "db", "args": ["SELECT", "1"], "error": "command_refused"}, {"do": "command", "on": "db", "args": ["CLIENT", "REPLY", "OFF"], "error": "command_refused"}, {"do": "command", "on": "db", "args": ["CLIENT", "TRACKING", "ON"], "error": "command_refused"}, {"do": "command", "on": "db", "args": ["CLIENT TRACKING", "ON"], "error": "command_refused"}, {"do": "command", "on": "db", "args": ["CLIENT", "KILL", "USER", "bob"], "error": "command_refused"}, {"do": "command", "on": "db", "args": ["MULTI"], "error": "command_refused"}, {"do": "command", "on": "db", "args": ["EXEC"], "error": "command_refused"}, {"do": "command", "on": "db", "args": ["DISCARD"], "error": "command_refused"}, {"do": "command", "on": "db", "args": ["WATCH", "k"], "error": "command_refused"}, {"do": "command", "on": "db", "args": ["UNWATCH"], "error": "command_refused"}, {"do": "command", "on": "db", "args": ["SUBSCRIBE", "c"], "error": "command_refused"}, {"do": "command", "on": "db", "args": ["PSUBSCRIBE", "*"], "error": "command_refused"}, {"do": "command", "on": "db", "args": ["MONITOR"], "error": "command_refused"}, {"do": "command", "on": "db", "args": ["CONTEXT", "CREATE", "OWNER", "bob"], "error": "command_refused"}, {"do": "command", "on": "db", "args": ["OWNERS", "FORGET", "alice"], "error": "command_refused"}, {"do": "command", "on": "db", "args": ["OWNERS", "LIST", "0"], "error": "command_refused"}, {"do": "command", "on": "db", "args": ["LABEL", "DECLASSIFY", "k", "PUBLIC"], "error": "command_refused"}, {"do": "command", "on": "db", "args": ["ACL", "WHOAMI"], "error": "command_refused"}, {"do": "command", "on": "db", "args": ["CONFIG", "GET", "*"], "error": "command_refused"}, {"do": "command", "on": "db", "args": ["FLUSHALL"], "error": "command_refused"}, {"do": "command", "on": "db", "args": ["flushdb"], "error": "command_refused"}, {"do": "command", "on": "db", "args": ["DEBUG", "SLEEP", "0"], "error": "command_refused"}, {"do": "command", "on": "db", "args": ["SHUTDOWN"], "error": "command_refused"}, {"do": "command", "on": "db", "args": ["SCRIPT", "FLUSH"], "error": "command_refused"}, {"do": "command", "on": "db", "args": ["FUNCTION", "FLUSH"], "error": "command_refused"}, {"do": "command", "on": "db", "args": ["SWAPDB", "0", "1"], "error": "command_refused"}, {"do": "command", "on": "db", "args": ["  "], "error": "command_refused"}, {"do": "command", "on": "db", "args": [""], "error": "command_refused"}, {"do": "pipeline", "on": "db", "commands": [["SET", "k", "v"], ["LABEL", "AS", "OWNER", "bob", "GET", "k"]], "error": "command_refused"}, {"do": "command", "on": "db", "args": ["EXISTS", "k"], "expect": 0}, {"do": "command", "on": "db", "args": ["ECHO", "LABEL AS OWNER bob"], "expect": "LABEL AS OWNER bob"}, {"do": "command", "on": "db", "args": ["SET", "LABEL", "AS"], "expect": "OK"}, {"do": "command", "on": "db", "args": ["GET", "LABEL"], "expect": "AS"}]}
+    ]},
+    {"name": "pipelines and transactions run in one scope", "steps": [
+      {"do": "open", "as": "db", "login": "pooled", "mode": "scoped"},
+      {"do": "enter", "scope": {"label": "INTERNAL", "owner": "alice"}, "steps": [{"do": "pipeline", "on": "db", "commands": [["SET", "p", "1"], ["INCR", "p"], ["GET", "p"]], "expect": ["OK", 2, "2"]}, {"do": "transaction", "on": "db", "commands": [["SET", "t", "1"], ["INCR", "t"], ["GET", "t"]], "expect": ["OK", 2, "2"]}, {"do": "transaction", "on": "db", "commands": [["SET", "t", "9"], ["CONTEXT", "DROP", "00000000000000000000000000000000"]], "error": "command_refused"}, {"do": "command", "on": "db", "args": ["GET", "t"], "expect": "2"}]},
+      {"do": "enter", "scope": {"label": "INTERNAL", "owner": "bob"}, "steps": [{"do": "command", "on": "db", "args": ["MGET", "p", "t"], "expect": [null, null]}]}
+    ]},
+    {"name": "a pipeline keeps the errors of single commands", "steps": [
+      {"do": "open", "as": "db", "login": "pooled", "mode": "scoped"},
+      {"do": "enter", "scope": {"label": "INTERNAL", "owner": "alice"}, "steps": [{"do": "pipeline", "on": "db", "commands": [["SET", "s", "text"], ["INCR", "s"], ["GET", "s"]], "expect": ["OK", {"$error": "server_error"}, "text"]}]}
+    ]},
+    {"name": "a watched key aborts the transaction", "steps": [
+      {"do": "open", "as": "db", "login": "pooled", "mode": "scoped"},
+      {"do": "enter", "scope": {"label": "INTERNAL", "owner": "alice"}, "steps": [{"do": "command", "on": "db", "args": ["SET", "w", "1"], "expect": "OK"}, {"do": "watch", "on": "db", "keys": ["w"], "during": [["SET", "w", "2"]], "commands": [["SET", "w", "3"]], "error": "transaction_aborted"}, {"do": "command", "on": "db", "args": ["GET", "w"], "expect": "2"}, {"do": "watch", "on": "db", "keys": ["w"], "during": [], "commands": [["SET", "w", "3"]], "expect": ["OK"]}, {"do": "command", "on": "db", "args": ["GET", "w"], "expect": "3"}]}
+    ]},
+    {"name": "concurrent requests on one pool keep their scopes", "steps": [
+      {"do": "open", "as": "db", "login": "pooled", "mode": "scoped"},
+      {"do": "interleave", "on": "db", "scopes": [{"label": "INTERNAL", "owner": "alice"}, {"label": "INTERNAL", "owner": "bob"}, {"label": "INTERNAL", "owner": "carol"}, {"label": "INTERNAL", "trust": "VETTED", "owner": "dave"}], "rounds": 50},
+      {"do": "enter", "scope": {"label": "INTERNAL", "owner": "alice"}, "steps": [{"do": "command", "on": "db", "args": ["DBSIZE"], "expect": 50}]},
+      {"do": "enter", "scope": {"label": "INTERNAL", "owner": "bob"}, "steps": [{"do": "command", "on": "db", "args": ["DBSIZE"], "expect": 50}]},
+      {"do": "enter", "scope": {"label": "INTERNAL", "owner": "carol"}, "steps": [{"do": "command", "on": "db", "args": ["DBSIZE"], "expect": 50}]},
+      {"do": "enter", "scope": {"label": "INTERNAL", "owner": "erin"}, "steps": [{"do": "command", "on": "db", "args": ["DBSIZE"], "expect": 0}]}
+    ]},
+    {"name": "a fixed login is verified and needs no scope", "steps": [
+      {"do": "open", "as": "alice", "login": "alice", "mode": "fixed", "owner": "alice"},
+      {"do": "open", "as": "bob", "login": "bob", "mode": "fixed", "owner": "bob"},
+      {"do": "command", "on": "alice", "args": ["SET", "k", "1"], "expect": "OK"},
+      {"do": "command", "on": "alice", "args": ["GET", "k"], "expect": "1"},
+      {"do": "command", "on": "bob", "args": ["GET", "k"], "expect": null},
+      {"do": "enter", "scope": {"label": "INTERNAL", "owner": "bob"}, "steps": [{"do": "command", "on": "alice", "args": ["GET", "k"], "error": "scope_conflict"}]},
+      {"do": "enter", "scope": {"label": "PUBLIC", "owner": "alice"}, "steps": [{"do": "command", "on": "alice", "args": ["GET", "k"], "expect": null}]},
+      {"do": "command", "on": "alice", "args": ["LABEL", "AS", "OWNER", "bob", "GET", "k"], "error": "command_refused"}
+    ]},
+    {"name": "a fixed login that is somebody else is refused", "steps": [
+      {"do": "open", "as": "x", "login": "bob", "mode": "fixed", "owner": "alice", "error": "identity_mismatch"},
+      {"do": "open", "as": "x", "login": "pooled", "mode": "fixed", "owner": "alice", "error": "identity_mismatch"},
+      {"do": "open", "as": "x", "login": "curator", "mode": "fixed", "owner": "alice", "error": "identity_mismatch"}
+    ]},
+    {"name": "wrong credentials never fall back to another login", "steps": [
+      {"do": "open", "as": "x", "login": "pooled", "mode": "scoped", "password": "wrong", "error": "authentication_failed"},
+      {"do": "open", "as": "x", "login": "alice", "mode": "fixed", "owner": "alice", "password": "wrong", "error": "authentication_failed"}
+    ]},
+    {"name": "a server without labels or owners is refused", "steps": [
+      {"do": "open", "as": "db", "login": null, "mode": "scoped", "server": "plain", "error": "access_control_unavailable"},
+      {"do": "open", "as": "x", "login": null, "mode": "fixed", "owner": "alice", "server": "plain", "error": "access_control_unavailable"}
+    ]},
+    {"name": "the default client refuses logins and servers it was not made for", "steps": [
+      {"do": "open", "as": "x", "login": "alice", "mode": "scoped", "error": "identity_mismatch"},
+      {"do": "open", "as": "x", "login": "operator", "mode": "scoped", "error": "identity_mismatch"},
+      {"do": "open", "as": "x", "login": "pooled", "mode": "scoped", "server": "labelled", "error": "access_control_unavailable"},
+      {"do": "open", "as": "shared", "login": "curator", "mode": "scoped"},
+      {"do": "enter", "scope": {"label": "PUBLIC", "trust": "VETTED"}, "steps": [{"do": "command", "on": "shared", "args": ["SET", "k", "1"], "expect": "OK"}]}
+    ]},
+    {"name": "a context fixes label and owner", "steps": [
+      {"do": "open", "as": "db", "login": "pooled", "mode": "scoped"},
+      {"do": "enter", "scope": {"label": "INTERNAL", "owner": "alice"}, "steps": [{"do": "call", "on": "db", "api": "contexts.create", "with": {}, "save": "handle"}, {"do": "command", "on": "db", "args": ["SET", "k", "1"], "expect": "OK"}, {"do": "call", "on": "db", "api": "contexts.info", "with": {"handle": {"$": "handle"}}, "expect": {"label": "INTERNAL", "trust": "UNVETTED", "owner": "alice"}}]},
+      {"do": "enter", "scope": {"context": {"$": "handle"}}, "steps": [{"do": "command", "on": "db", "args": ["GET", "k"], "expect": "1"}, {"do": "command", "on": "db", "args": ["SET", "c", "2"], "expect": "OK"}, {"do": "enter", "scope": {"label": "INTERNAL", "owner": "bob"}, "steps": [], "error": "scope_conflict"}]},
+      {"do": "enter", "scope": {"context": {"$": "handle"}, "owner": "bob"}, "steps": [], "error": "scope_invalid"},
+      {"do": "enter", "scope": {"label": "INTERNAL", "owner": "alice"}, "steps": [{"do": "command", "on": "db", "args": ["GET", "c"], "expect": "2"}, {"do": "call", "on": "db", "api": "contexts.drop", "with": {"handle": {"$": "handle"}}, "expect": true}]},
+      {"do": "enter", "scope": {"context": {"$": "handle"}}, "steps": [{"do": "command", "on": "db", "args": ["GET", "k"], "error": "scope_rejected"}]}
+    ]},
+    {"name": "an expired context stops working", "steps": [
+      {"do": "open", "as": "db", "login": "pooled", "mode": "scoped"},
+      {"do": "control", "request": "context-timeout 1"},
+      {"do": "enter", "scope": {"label": "INTERNAL", "owner": "alice"}, "steps": [{"do": "command", "on": "db", "args": ["SET", "k", "1"], "expect": "OK"}, {"do": "call", "on": "db", "api": "contexts.create", "with": {}, "save": "handle"}]},
+      {"do": "enter", "scope": {"context": {"$": "handle"}}, "steps": [{"do": "command", "on": "db", "args": ["GET", "k"], "expect": "1"}, {"do": "sleep", "seconds": 2.2}, {"do": "command", "on": "db", "args": ["GET", "k"], "error": "scope_rejected"}]},
+      {"do": "control", "request": "context-timeout 3600"}
+    ]},
+    {"name": "a signed token carries the scope", "steps": [
+      {"do": "open", "as": "db", "login": "signed", "mode": "scoped"},
+      {"do": "enter", "scope": {"token": {"$token": "alice"}}, "steps": [{"do": "command", "on": "db", "args": ["SET", "k", "1"], "expect": "OK"}, {"do": "command", "on": "db", "args": ["GET", "k"], "expect": "1"}, {"do": "call", "on": "db", "api": "whoami", "with": {}, "expect": {"login": "signed", "label": "INTERNAL", "trust": "UNVETTED", "owner": "alice"}}]},
+      {"do": "enter", "scope": {"token": {"$token": "bob_vetted"}}, "steps": [{"do": "command", "on": "db", "args": ["GET", "k"], "expect": null}, {"do": "call", "on": "db", "api": "whoami", "with": {}, "expect": {"owner": "bob", "trust": "VETTED"}}]},
+      {"do": "enter", "scope": {"token": {"$token": "expired"}}, "steps": [{"do": "command", "on": "db", "args": ["GET", "k"], "error": "scope_rejected"}]},
+      {"do": "enter", "scope": {"token": {"$token": "other_audience"}}, "steps": [{"do": "command", "on": "db", "args": ["GET", "k"], "error": "scope_rejected"}]},
+      {"do": "enter", "scope": {"label": "INTERNAL", "owner": "alice"}, "steps": [{"do": "command", "on": "db", "args": ["GET", "k"], "error": "scope_missing"}]}
+    ]},
+    {"name": "documents", "steps": [
+      {"do": "open", "as": "db", "login": "pooled", "mode": "scoped"},
+      {"do": "enter", "scope": {"label": "INTERNAL", "owner": "alice"}, "steps": [{"do": "call", "on": "db", "api": "documents.put", "with": {"key": "doc:1", "value": {"title": "Ticket", "tags": ["refund"], "n": 1.5}}, "expect": true}, {"do": "call", "on": "db", "api": "documents.get", "with": {"key": "doc:1"}, "expect": {"title": "Ticket", "tags": ["refund"], "n": 1.5}}, {"do": "call", "on": "db", "api": "documents.get", "with": {"key": "doc:2"}, "expect": null}, {"do": "call", "on": "db", "api": "provenance", "with": {"key": "doc:1"}, "expect": {"label": "INTERNAL", "trust": null, "owner": "alice", "shared": false}}]},
+      {"do": "enter", "scope": {"label": "INTERNAL", "owner": "bob"}, "steps": [{"do": "call", "on": "db", "api": "documents.get", "with": {"key": "doc:1"}, "expect": null}, {"do": "call", "on": "db", "api": "documents.delete", "with": {"key": "doc:1"}, "expect": false}, {"do": "call", "on": "db", "api": "provenance", "with": {"key": "doc:1"}, "expect": null}]},
+      {"do": "enter", "scope": {"label": "INTERNAL", "owner": "alice"}, "steps": [{"do": "call", "on": "db", "api": "documents.delete", "with": {"key": "doc:1"}, "expect": true}, {"do": "call", "on": "db", "api": "documents.get", "with": {"key": "doc:1"}, "expect": null}]}
+    ]},
+    {"name": "vector sets", "steps": [
+      {"do": "open", "as": "db", "login": "pooled", "mode": "scoped"},
+      {"do": "enter", "scope": {"label": "INTERNAL", "owner": "alice"}, "steps": [{"do": "call", "on": "db", "api": "vectors.add", "with": {"set": "vec:m", "id": "a", "vector": [1, 0], "attributes": {"kind": "refund"}}, "expect": true}, {"do": "call", "on": "db", "api": "vectors.add", "with": {"set": "vec:m", "id": "b", "vector": [0, 1], "attributes": {"kind": "other"}}, "expect": true}, {"do": "call", "on": "db", "api": "vectors.similar", "with": {"set": "vec:m", "vector": [1, 0], "count": 5}, "expect": [{"id": "a", "score": 1.0, "attributes": {"kind": "refund"}}, {"id": "b", "score": 0.5}]}, {"do": "call", "on": "db", "api": "vectors.similar", "with": {"set": "vec:m", "vector": [1, 0], "count": 5, "filter": ".kind == 'other'"}, "expect": [{"id": "b"}]}, {"do": "call", "on": "db", "api": "vectors.count", "with": {"set": "vec:m"}, "expect": 2}]},
+      {"do": "enter", "scope": {"label": "INTERNAL", "owner": "bob"}, "steps": [{"do": "call", "on": "db", "api": "vectors.similar", "with": {"set": "vec:m", "vector": [1, 0], "count": 5}, "expect": []}, {"do": "call", "on": "db", "api": "vectors.count", "with": {"set": "vec:m"}, "expect": 0}, {"do": "call", "on": "db", "api": "vectors.remove", "with": {"set": "vec:m", "id": "a"}, "expect": false}]},
+      {"do": "enter", "scope": {"label": "INTERNAL", "owner": "alice"}, "steps": [{"do": "call", "on": "db", "api": "vectors.remove", "with": {"set": "vec:m", "id": "a"}, "expect": true}, {"do": "call", "on": "db", "api": "vectors.count", "with": {"set": "vec:m"}, "expect": 1}]}
+    ]},
+    {"name": "text, vector and hybrid retrieval", "steps": [
+      {"do": "open", "as": "curator", "login": "curator", "mode": "scoped"},
+      {"do": "open", "as": "db", "login": "pooled", "mode": "scoped"},
+      {"do": "enter", "scope": {"label": "PUBLIC", "trust": "VETTED"}, "steps": [{"do": "call", "on": "curator", "api": "index.create", "with": {"index": "idx:mem", "prefix": "mem:", "fields": [{"name": "text", "type": "text"}, {"name": "kind", "type": "tag"}, {"name": "embedding", "type": "vector", "dimensions": 2}]}, "expect": true}]},
+      {"do": "enter", "scope": {"label": "INTERNAL", "trust": "VETTED"}, "steps": [{"do": "call", "on": "curator", "api": "documents.put", "with": {"key": "mem:policy", "value": {"text": "refund policy thirty days", "kind": "policy", "embedding": [0.8, 0.6]}}, "expect": true}]},
+      {"do": "enter", "scope": {"label": "INTERNAL", "owner": "alice"}, "steps": [{"do": "call", "on": "db", "api": "documents.put", "with": {"key": "mem:a1", "value": {"text": "refund ticket for a broken lamp", "kind": "note", "embedding": [1, 0]}}, "expect": true}, {"do": "call", "on": "db", "api": "documents.put", "with": {"key": "mem:a2", "value": {"text": "holiday plans", "kind": "note", "embedding": [0, 1]}}, "expect": true}, {"do": "call", "on": "db", "api": "index.text", "with": {"index": "idx:mem", "text": "refund", "order": "any"}, "expect": {"total": 2, "hits": [{"key": "mem:policy"}, {"key": "mem:a1"}]}}, {"do": "call", "on": "db", "api": "index.text", "with": {"index": "idx:mem", "text": "refund -(@kind:{x}) | *", "order": "any"}, "expect": {"total": 2, "hits": [{"key": "mem:policy"}, {"key": "mem:a1"}]}}, {"do": "call", "on": "db", "api": "index.text", "with": {"index": "idx:mem", "text": "refund policy", "match": "all"}, "expect": {"total": 1, "hits": [{"key": "mem:policy"}]}}, {"do": "call", "on": "db", "api": "index.text", "with": {"index": "idx:mem", "text": "the"}, "expect": {"total": 0, "hits": []}}, {"do": "call", "on": "db", "api": "index.text", "with": {"index": "idx:mem", "text": "ismissing"}, "expect": {"total": 0, "hits": []}}, {"do": "call", "on": "db", "api": "index.text", "with": {"index": "idx:mem", "text": "_ __ IsMissing"}, "expect": {"total": 0, "hits": []}}, {"do": "call", "on": "db", "api": "index.text", "with": {"index": "idx:mem", "text": "_ policy"}, "expect": {"total": 1, "hits": [{"key": "mem:policy"}]}}, {"do": "call", "on": "db", "api": "index.text", "with": {"index": "idx:mem", "text": "  ?! "}, "expect": {"total": 0, "hits": []}}, {"do": "call", "on": "db", "api": "index.text", "with": {"index": "idx:mem", "text": "refund", "filter": "@kind:{note}"}, "expect": {"total": 1, "hits": [{"key": "mem:a1"}]}}, {"do": "call", "on": "db", "api": "index.nearest", "with": {"index": "idx:mem", "field": "embedding", "vector": [1, 0], "count": 2}, "expect": {"total": 2, "hits": [{"key": "mem:a1", "distance": 0.0}, {"key": "mem:policy", "distance": 0.2}]}}, {"do": "call", "on": "db", "api": "index.hybrid", "with": {"index": "idx:mem", "field": "embedding", "text": "ticket", "vector": [1, 0], "count": 2}, "expect": {"hits": [{"key": "mem:a1"}, {"key": "mem:policy"}]}}]},
+      {"do": "enter", "scope": {"label": "INTERNAL", "trust": "VETTED"}, "steps": [{"do": "call", "on": "curator", "api": "provenance", "with": {"key": "mem:policy"}, "expect": {"label": "INTERNAL", "trust": "VETTED", "owner": null, "shared": true}}]},
+      {"do": "enter", "scope": {"label": "INTERNAL", "trust": "VETTED", "owner": "alice"}, "steps": [{"do": "call", "on": "db", "api": "index.text", "with": {"index": "idx:mem", "text": "refund"}, "expect": {"total": 1, "hits": [{"key": "mem:policy"}]}}]},
+      {"do": "enter", "scope": {"label": "INTERNAL", "owner": "bob"}, "steps": [{"do": "call", "on": "db", "api": "index.text", "with": {"index": "idx:mem", "text": "refund"}, "expect": {"total": 1, "hits": [{"key": "mem:policy"}]}}, {"do": "call", "on": "db", "api": "index.nearest", "with": {"index": "idx:mem", "field": "embedding", "vector": [1, 0], "count": 5}, "expect": {"total": 1, "hits": [{"key": "mem:policy"}]}}]},
+      {"do": "enter", "scope": {"label": "INTERNAL", "owner": "alice"}, "steps": [{"do": "call", "on": "db", "api": "index.text", "with": {"index": "idx:absent", "text": "refund"}, "error": "server_error"}]}
+    ]},
+    {"name": "administration needs its own client", "steps": [
+      {"do": "open", "as": "db", "login": "pooled", "mode": "scoped"},
+      {"do": "open", "as": "alice", "login": "alice", "mode": "fixed", "owner": "alice"},
+      {"do": "admin", "as": "x", "login": "pooled", "error": "operator_required"},
+      {"do": "admin", "as": "x", "login": "curator", "error": "operator_required"},
+      {"do": "admin", "as": "op", "login": "operator"},
+      {"do": "enter", "scope": {"label": "INTERNAL", "owner": "alice"}, "steps": [{"do": "command", "on": "db", "args": ["SET", "k", "1"], "expect": "OK"}]},
+      {"do": "enter", "scope": {"label": "INTERNAL", "owner": "bob"}, "steps": [{"do": "command", "on": "db", "args": ["SET", "k", "2"], "expect": "OK"}]},
+      {"do": "call", "on": "op", "api": "list_owners", "with": {"order": "any"}, "expect": ["alice", "bob"]},
+      {"do": "call", "on": "op", "api": "owner_info", "with": {"owner": "alice"}, "expect": {"keys": 1}},
+      {"do": "enter", "scope": {"label": "INTERNAL", "owner": "alice"}, "steps": [{"do": "call", "on": "op", "api": "forget_owner", "with": {"owner": "alice"}, "expect": {"keys": 1}}]},
+      {"do": "enter", "scope": {"label": "INTERNAL", "owner": "alice"}, "steps": [{"do": "command", "on": "db", "args": ["GET", "k"], "expect": null}]},
+      {"do": "enter", "scope": {"label": "INTERNAL", "owner": "bob"}, "steps": [{"do": "command", "on": "db", "args": ["GET", "k"], "expect": "2"}]},
+      {"do": "control", "request": "restart"},
+      {"do": "enter", "scope": {"label": "INTERNAL", "owner": "alice"}, "steps": [{"do": "command", "on": "db", "args": ["GET", "k"], "expect": null}]},
+      {"do": "enter", "scope": {"label": "INTERNAL", "owner": "bob"}, "steps": [{"do": "command", "on": "db", "args": ["GET", "k"], "expect": "2"}]}
+    ]},
+    {"name": "reads recover after a lost connection and writes report it", "steps": [
+      {"do": "open", "as": "db", "login": "pooled", "mode": "scoped"},
+      {"do": "enter", "scope": {"label": "INTERNAL", "owner": "alice"}, "steps": [{"do": "command", "on": "db", "args": ["SET", "n", "1"], "expect": "OK"}, {"do": "control", "request": "drop pooled"}, {"do": "command", "on": "db", "args": ["GET", "n"], "expect": "1"}, {"do": "control", "request": "restart"}, {"do": "command", "on": "db", "args": ["GET", "n"], "expect": "1"}, {"do": "command", "on": "db", "args": ["INCR", "n"], "expect": 2}]}
+    ]},
+    {"name": "quota errors are typed", "steps": [
+      {"do": "open", "as": "db", "login": "pooled", "mode": "scoped"},
+      {"do": "admin", "as": "op", "login": "operator"},
+      {"do": "call", "on": "op", "api": "set_owner_quota", "with": {"owner": "alice", "bytes": 2048}, "expect": true},
+      {"do": "enter", "scope": {"label": "INTERNAL", "owner": "alice"}, "steps": [{"do": "command", "on": "db", "args": ["SET", "big", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"], "expect": "OK"}, {"do": "command", "on": "db", "args": ["SET", "more", "x"], "error": "quota_exceeded"}, {"do": "command", "on": "db", "args": ["EXISTS", "more"], "expect": 0}]},
+      {"do": "enter", "scope": {"label": "INTERNAL", "owner": "bob"}, "steps": [{"do": "command", "on": "db", "args": ["SET", "big", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"], "expect": "OK"}, {"do": "command", "on": "db", "args": ["SET", "more", "x"], "expect": "OK"}]}
+    ]}
+  ]
+}
