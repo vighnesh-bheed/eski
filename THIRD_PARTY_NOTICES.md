@@ -1698,3 +1698,4 @@ The client libraries and the MCP server depend on the projects below. Their code
 | Package | Depends on | Licence |
 | --- | --- | --- |
 | Python client | redis-py | MIT |
+| TypeScript client | node-redis | MIT |
