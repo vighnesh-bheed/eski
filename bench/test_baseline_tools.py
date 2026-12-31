@@ -1,4 +1,5 @@
 import argparse
+import io
 import itertools
 import json
 import os
@@ -8,6 +9,7 @@ import socketserver
 import statistics
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -19,8 +21,10 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.dont_write_bytecode = True
 import ab_floor_run
+import baseline
 import baseline_run
 import guard
+import harness
 import match_calibration
 import search_bench
 import stock_exam
@@ -989,6 +993,94 @@ class CalibrationTests(unittest.TestCase):
             self.assertIn('build failed', stock_image.usable(path)[1])
             path.write_text(json.dumps(dict(exit_code=0, image_id='eski:local')))
             self.assertIsNone(stock_image.usable(path)[0])
+
+    def candidate(self, folder, **changes):
+        root = Path(folder)
+        for name in ('packages', 'image'):
+            (root / name).mkdir(parents=True)
+        value = dict(dict(image='sha256:' + 'a' * 64, config='b' * 64, binary='c' * 64, source='d' * 64, commit='e' * 40, release_binary='c' * 64), **changes)
+        with tarfile.open(root / 'image/eski.tar', 'w') as archive:
+            for name, body in (('index.json', dict(manifests=[dict(digest=value['image'])])),
+                               ('manifest.json', [dict(Config='blobs/sha256/' + value['config'])])):
+                data = json.dumps(body).encode()
+                entry = tarfile.TarInfo(name)
+                entry.size = len(data)
+                archive.addfile(entry, io.BytesIO(data))
+        (root / 'image/image.json').write_text(json.dumps(dict(
+            image_id=value.get('named', value['image']), source_sha256=value['source'], source_revision=value['commit'], build={}, image_size_bytes=1,
+            binary=dict(sha256=value['binary'], version='v'), archive=dict(path='/elsewhere/eski.tar', sha256=stock_image.sha(root / 'image/eski.tar')))))
+        (root / 'packages/candidate.json').write_text(json.dumps(dict(revision=value['commit'], engine=dict(
+            image_id=value.get('named', value['image']), binary_sha256=value['release_binary'], source_sha256=value['source']))))
+        (root / 'packages/SHA256SUMS').write_text('%s  candidate.json\n' % stock_image.sha(root / 'packages/candidate.json'))
+        return root
+
+    def test_a_candidate_is_used_only_when_all_its_records_agree(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(stock_image, 'source_digest', lambda: 'd' * 64):
+            base = Path(folder)
+            record = stock_image.candidate(self.candidate(base / 'good'))
+            self.assertEqual(record['image_ids'], ['sha256:' + 'a' * 64, 'sha256:' + 'b' * 64])
+            self.assertEqual((record['binary_sha256'], record['revision']), ('c' * 64, 'e' * 40))
+            for name, changes, message in (('binary', dict(release_binary='f' * 64), 'two values for its binary'),
+                                           ('image', dict(named='sha256:' + 'f' * 64), 'another image'),
+                                           ('source', dict(source='f' * 64), 'engine sources of this checkout')):
+                with self.subTest(name), self.assertRaisesRegex(ValueError, message):
+                    stock_image.candidate(self.candidate(base / name, **changes))
+            changed = self.candidate(base / 'changed')
+            with (changed / 'image/eski.tar').open('ab') as out:
+                out.write(b'x')
+            with self.assertRaisesRegex(ValueError, 'differs from the hash'):
+                stock_image.candidate(changed)
+            (base / 'good/packages/candidate.json').write_text('{}')
+            with self.assertRaisesRegex(ValueError, 'differs from the checksums'):
+                stock_image.candidate(base / 'good')
+
+    def test_a_measured_server_starts_only_from_an_image_that_holds_its_binary(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            (base / 'eski').write_bytes(b'one')
+            (base / 'other').write_bytes(b'two')
+            for name, binary in (('first', 'eski'), ('second', 'other')):
+                (base / name).write_text(json.dumps(dict(exit_code=0, same_binary=True, native_sha256=stock_image.sha(base / binary), image_id='sha256:' + name)))
+            both = os.pathsep.join([str(base / 'first'), str(base / 'second')])
+            with mock.patch.dict(os.environ, {harness.SERVER_IMAGES: both}):
+                self.assertEqual([harness.server_image(base / name) for name in ('eski', 'other')], ['sha256:first', 'sha256:second'])
+            with mock.patch.dict(os.environ, {harness.SERVER_IMAGES: str(base / 'first')}), self.assertRaisesRegex(SystemExit, 'holds the binary'):
+                harness.server_image(base / 'other')
+            with mock.patch.dict(os.environ, {harness.SERVER_IMAGES: str(base / 'absent')}), self.assertRaisesRegex(SystemExit, 'not readable'):
+                harness.server_image(base / 'eski')
+            with mock.patch.dict(os.environ):
+                os.environ.pop(harness.SERVER_IMAGES, None)
+                self.assertIsNone(harness.server_image(base / 'eski'))
+
+    def test_a_missing_container_is_refused_where_every_server_must_run_in_one(self):
+        with tempfile.TemporaryDirectory() as folder:
+            binary = Path(folder) / 'eski'
+            binary.write_bytes(b'one')
+            image = Path(folder) / 'result.json'
+            image.write_text(json.dumps(dict(exit_code=0, same_binary=True, native_sha256='0' * 64, image_id='sha256:' + 'a' * 64)))
+            args = argparse.Namespace(eski_rows='container', eski_image_result=image, eski=binary)
+            with mock.patch.dict(os.environ, {harness.SERVER_IMAGES: str(image)}), self.assertRaisesRegex(stock_exam.Refused, 'holds the binary'):
+                stock_exam.eski_docker(args, {})
+            with mock.patch.dict(os.environ):
+                os.environ.pop(harness.SERVER_IMAGES, None)
+                result = {}
+                self.assertEqual(stock_exam.eski_docker(args, result), ['eski'])
+                self.assertIn('native_instead', result['eski_docker'])
+
+    def test_a_server_container_gets_the_limits_the_user_and_every_path_it_is_given(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {harness.SERVER_MEMORY: '8g'}):
+            base = Path(folder)
+            (base / 'key').write_text('k')
+            (base / 'data').mkdir()
+            command = harness.container_command('n', 'sha256:x', base / 'data', ['--dir', str(base / 'data'), '--file', str(base / 'key'),
+                                                                                '--log', str(base / 'absent/later')], '2', dict(os.environ, LANG='x'))
+            self.assertEqual(command[-7:], ['sha256:x', '--dir', str(base / 'data'), '--file', str(base / 'key'), '--log', str(base / 'absent/later')])
+            text = ' '.join(command)
+            for part in ('--name n', '--network host', '--cpuset-cpus 2', '--memory 8g --memory-swap 8g', '--user %d:%d' % (os.getuid(), os.getgid()), '-e LANG=x'):
+                self.assertIn(part, text)
+            mounts = [part.split(':')[0] for flag, part in itertools.pairwise(command) if flag == '-v']
+            self.assertEqual(mounts, sorted([str(base / 'data'), str(base / 'key'), str(base / 'absent')]))
+            self.assertEqual((baseline.SERVER_IMAGES, baseline.SERVER_MEMORY), (harness.SERVER_IMAGES, harness.SERVER_MEMORY))
 
 
 class ReferenceExamTests(unittest.TestCase):

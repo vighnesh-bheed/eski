@@ -332,6 +332,12 @@ class PlanTests(unittest.TestCase):
         self.assertTrue(all(reason for reason in baseline.UNCOVERED.values()))
         self.assertTrue(listed)
 
+    def test_the_candidate_reaches_the_image_step_only(self):
+        rows = baseline.steps(dict(context('full'), candidate='/srv/candidate'))
+        self.assertEqual([row['name'] for row in rows if '/srv/candidate' in row['command']], ['stock-image'])
+        with self.assertRaises(ValueError):
+            baseline.steps(dict(context('full'), candidate='candidate'))
+
     def test_the_moved_measurements_are_present(self):
         names = {row['name'] for row in self.plans['full']}
         for name in MOVED:
@@ -484,7 +490,9 @@ class PlanTests(unittest.TestCase):
             self.assertNotIn('--advisory-gates', command, row['name'])
             self.assertFalse(any('rehearsal' in part for part in command), row['name'])
             self.assertEqual(command[command.index('--profile') + 1], 'full', row['name'])
-            self.assertFalse(any(key.startswith(('BENCH_', 'ESKI_')) for key in row['environment']), row['name'])
+            starts_eski = '/srv/run/bin/eski' in command and row['name'] != 'stock-image'
+            self.assertEqual(row['environment'], {'ESKI_BENCH_SERVER_IMAGES': '/srv/run/run-1/stock-image/result.json',
+                                                  'ESKI_BENCH_SERVER_MEMORY': '8g'} if starts_eski else {}, row['name'])
         for row in self.plans['rehearsal']:
             self.assertEqual(row['command'][row['command'].index('--profile') + 1], 'rehearsal', row['name'])
 

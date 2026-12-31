@@ -87,9 +87,8 @@ METHOD = ('One ACL user per tenant on every engine, each tenant with its own key
           'partition is refused, the script cache and client tracking follow the owner, and function libraries can be changed by the '
           'operator only while every user may list and call them; and with labels on, the same line as with access off and a clearance, '
           'measured against Eski with access off because no competitor has multi-level security. Labels do not separate tenants at one '
-          'level, so there the line alone isolates them. Every engine runs on the same server CPU: the competitors in a fresh container '
-          'per tenant count with the memory cap, maxmemory and persistence off of the stock exam and host loopback networking, Eski natively '
-          'with the same maxmemory and persistence off. The client is this step\'s own, because memtier authenticates every connection as the '
+          'level, so there the line alone isolates them. Every engine runs on the same server CPU in a fresh container '
+          'per tenant count with the memory cap, maxmemory and persistence off of the stock exam and host loopback networking. The client is this step\'s own, because memtier authenticates every connection as the '
           'same user: one client process per client CPU drives its share of the connections in a closed loop, checks every reply byte for '
           'byte and records the round trip of each batch. The keys of a tenant, repeated to at least %d entries, are put in one seeded '
           'shuffled order before the window; every batch is the pipeline depth of consecutive entries of that order from a position the '
@@ -737,14 +736,15 @@ class Engine:
     def __init__(self, target, args, folder):
         self.target = target
         self.port = args.port
-        self.native = target in OWN
-        if self.native:
+        self.own = target in OWN
+        if self.own:
             self.handle = Server(args.server, args.port, folder, eski_args(target, args.maxmemory), cpus=args.server_cpu)
         else:
             self.handle = Container('eski-tenants-%s-%d-%d' % (target, args.port, os.getpid()), args.image[target],
                                     container_argv(target, args.port, args.maxmemory), args.port, folder, cpus=args.server_cpu,
                                     memory=args.server_memory, tmpfs='/data:rw,mode=1777', options=container_options(target))
         self.pid = self.handle.pid
+        self.native = self.own and self.handle.image is None
 
     def operator(self):
         conn = Conn(self.port, timeout=600)
@@ -854,7 +854,7 @@ def stopped(engine, row):
         row['server_exit'] = engine.stop()
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         row.update(error=row['error'] or 'the server did not stop cleanly: %s' % error, failure=row['failure'] or 'error')
-    if engine.native:
+    if engine.own:
         fatal = engine.handle.fatal_lines()
         if fatal:
             row['fatal_log_lines'] = fatal[:20]

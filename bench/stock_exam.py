@@ -22,6 +22,7 @@ sys.path.insert(0, str(HERE / 'testbed'))
 import baseline
 import exam_metrics as metrics
 import exam_workflow
+import harness
 import plans
 import reference_run
 import stock_image
@@ -630,7 +631,9 @@ def write_plans(base, design, corrupt=False, server_args=None):
 
 def inspect(base, root, design, targets):
     found = {}
-    for phase in plans.PHASES + ((FIXED_RATE_PHASE,) if (base / 'plans' / FIXED_RATE_PHASE / 'plan.json').exists() else ()):
+    for phase in plans.PHASES + (FIXED_RATE_PHASE,):
+        if not (base / 'plans' / phase / 'plan.json').exists():
+            continue
         argv = scheduler_argv(base, root, phase, design, targets, True)
         argv[argv.index('run')] = 'inspect'
         done = subprocess.run(argv, capture_output=True, text=True, cwd=str(root))
@@ -649,6 +652,11 @@ def eski_docker(args, result):
     if 'eski-docker' not in wanted and not args.eski_image_result:
         return wanted
     found, reason = stock_image.usable(args.eski_image_result) if args.eski_image_result else (None, 'no --eski-image-result was given')
+    if found is not None and found.get('native_sha256') != sha(args.eski):
+        reason = 'the image holds the binary %s and this step was given %s' % (found.get('native_sha256'), sha(args.eski))
+        found = None
+    if found is None and wanted == ['eski-docker'] and os.environ.get(harness.SERVER_IMAGES):
+        raise Refused('every measured server runs in a container and the image of Eski is unusable: %s' % reason)
     if found is None:
         result['eski_docker'] = dict(left_out=reason)
         if wanted == ['eski-docker']:
@@ -656,9 +664,6 @@ def eski_docker(args, result):
                                                        'and its rows compare a native engine with containerised competitors')
             return ['eski']
         return [target for target in wanted if target != 'eski-docker']
-    if found.get('native_sha256') != sha(args.eski):
-        result['eski_docker'] = dict(left_out='the image holds the binary %s and this step was given %s' % (found.get('native_sha256'), sha(args.eski)))
-        return ['eski'] if wanted == ['eski-docker'] else [target for target in wanted if target != 'eski-docker']
     args.eski_docker_image = found['image_id']
     result['eski_docker'] = dict(image_id=found['image_id'], image_binary_sha256=found.get('image_binary_sha256'), native_sha256=found.get('native_sha256'),
                                  same_binary=found.get('same_binary'), differs=found.get('differs'), result=str(args.eski_image_result))
@@ -919,6 +924,7 @@ def exclusions(phases, advisory):
 
 
 def spec(args, root, result):
+    own = eski_docker(args, result)
     setup = prepare(args, root)
     design, base = setup['design'], setup['base']
     result.update(design=design, roles=setup['roles'], ports=setup['ports'], eski_sha256=setup['digest'], advisory_gates=setup['advisory'],
@@ -971,6 +977,9 @@ def spec(args, root, result):
     spec_design['repetitions'] = args.spec_repetitions
     write(base / 'plans/benchmark/plan.json', dict(schema=plans.PLAN_SCHEMA, items=chosen['items']))
     profile_for(base, args, setup['ports'], setup['digest'])
+    if args.inspect_only:
+        result['inspect'] = inspect(base, root, spec_design, own + list(COMPETITORS))
+        return int(any(row['exit'] for row in result['inspect'].values()))
     result['idle_watch'] = idle(root, design, args.profile)
     if not result['idle_watch']['passed'] and not setup['advisory']:
         raise Refused('idle watch held the run: %s' % result['idle_watch']['reason'])
@@ -984,7 +993,7 @@ def spec(args, root, result):
             return 'the reference chose other specification cases or test times'
         return reference_run.stock_cover(source.json(args.reference_step + '/result.json'), design, [])
     reused = reference_step(args, result, cases=chosen_keys, check=spec_cover)
-    argv = scheduler_argv(base, root, 'benchmark', spec_design, ['eski'] + ([] if reused else list(COMPETITORS)), setup['advisory'])
+    argv = scheduler_argv(base, root, 'benchmark', spec_design, own + ([] if reused else list(COMPETITORS)), setup['advisory'])
     code, state = run_scheduler(argv, root, 'benchmark', root / 'benchmark.log')
     result['phases'] = dict(benchmark=dict(phase_summary(root, 'benchmark', state), scheduler_exit=code, argv=argv))
     return measured_verdict(result, setup['advisory'])
@@ -1124,9 +1133,9 @@ def main():
     parser.add_argument('--threads', type=int, help='multicore: the server thread level; every engine gets this many server CPUs by '
                         'bench/baseline.py multicore_roles, Eski this many keyspace threads, the others this many I/O or proactor threads')
     parser.add_argument('--repetitions', type=int, help='repetitions of the benchmark phase instead of the design\'s')
-    parser.add_argument('--eski-image-result', type=Path, help='exam, multicore and fill: the result of bench/stock_image.py; when it holds an '
+    parser.add_argument('--eski-image-result', type=Path, help='exam, multicore, spec and fill: the result of bench/stock_image.py; when it holds an '
                         'image of the given binary, the eski-docker target runs, and otherwise the result records why it was left out')
-    parser.add_argument('--eski-rows', choices=sorted(ESKI_ROWS), default='native', help='exam, multicore and fill: Eski natively, in the '
+    parser.add_argument('--eski-rows', choices=sorted(ESKI_ROWS), default='native', help='exam, multicore, spec and fill: Eski natively, in the '
                         'container of --eski-image-result, or both; when the container is asked for alone and its image is unusable, native '
                         'Eski runs instead and the result says so')
     parser.add_argument('--spare-cpus', help='multicore: CPUs outside every role that may serve as extra client CPUs (bench/baseline.py multicore_roles)')
@@ -1136,7 +1145,7 @@ def main():
     parser.add_argument('--reference-step', help='the name of this step in the reference run')
     parser.add_argument('--targets', help='exam, multicore and calibrate: a comma separated subset of %s' % ','.join(TARGETS))
     parser.add_argument('--inspect-only', action='store_true', help='write the design, plans and profile and let the exam scheduler validate them '
-                        'without starting a server, a container or the idle watch')
+                        'without the idle watch or a measurement; spec starts Eski and Redis once to list the commands they know')
     parser.add_argument('--workloads', help='exam and multicore: a comma separated subset of the design\'s workload keys to measure, every engine '
                         'through the same calibration, gates, maximum-rate and fixed-rate phases; the calibration workload still runs')
     parser.add_argument('--fixed-rate-repetitions', type=int, help='exam and multicore: repetitions of the fixed-rate phase, 2 by default '
@@ -1158,8 +1167,8 @@ def main():
     if (args.fixed_rate_repetitions is not None and args.fixed_rate_repetitions < 0) or (args.fixed_rate_seconds is not None and args.fixed_rate_seconds < 1) \
             or (args.fixed_rate_workloads is not None and args.fixed_rate_workloads < 1):
         parser.error('--fixed-rate-repetitions must not be negative and --fixed-rate-seconds and --fixed-rate-workloads must be positive')
-    if args.inspect_only and args.mode not in ('exam', 'multicore', 'calibrate'):
-        parser.error('--inspect-only applies to exam, multicore and calibrate')
+    if args.inspect_only and args.mode == 'fill':
+        parser.error('--inspect-only applies to every mode but fill')
     if args.targets is not None and (args.mode not in ('exam', 'multicore', 'calibrate') or not args.targets.split(',')
                                      or not set(args.targets.split(',')) <= set(TARGETS) or len(set(args.targets.split(','))) != len(args.targets.split(','))):
         parser.error('--targets takes distinct names among %s, for exam, multicore and calibrate' % ','.join(TARGETS))
@@ -1168,8 +1177,8 @@ def main():
     first, _, last = args.ports.partition('-')
     if not (first.isdigit() and last.isdigit() and int(last) - int(first) >= 3):
         parser.error('--ports needs a range of at least four ports')
-    if args.eski_image_result is not None and (args.mode not in ('exam', 'multicore', 'fill') or int(last) - int(first) < 4):
-        parser.error('--eski-image-result applies to exam, multicore and fill with a range of at least five ports')
+    if args.eski_image_result is not None and (args.mode not in ('exam', 'multicore', 'spec', 'fill') or int(last) - int(first) < 4):
+        parser.error('--eski-image-result applies to exam, multicore, spec and fill with a range of at least five ports')
     if (args.reference_run is None) != (args.reference_step is None) or (args.reference_run is not None and args.mode == 'calibrate'):
         parser.error('--reference-run and --reference-step go together, for exam, multicore, spec and fill')
     if args.reference_run is not None and args.targets:

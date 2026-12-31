@@ -16,6 +16,8 @@ import time
 from pathlib import Path
 
 sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import harness
 
 SCHEMA = 'eski-local-ab-v2'
 MEMTIER = 'sha256:389090e9ef13701f36f5ac97485742618e648adbf76c008418383594a05c1659'
@@ -355,15 +357,25 @@ def wait_ready(port, deadline=30):
 def start_server(binary, extra, cpus, port, out_dir):
     data = out_dir / 'data'
     data.mkdir(parents=True, exist_ok=True)
-    argv = ['taskset', '-c', cpus, 'nice', '-n', '10', binary, '--bind', '127.0.0.1', '--port', str(port), '--save', '',
-            '--appendonly', 'no', '--maxmemory', MAXMEMORY, '--dir', str(data)] + extra
+    data = data.resolve()
+    argv = ['--bind', '127.0.0.1', '--port', str(port), '--save', '', '--appendonly', 'no', '--maxmemory', MAXMEMORY, '--dir', str(data)] + extra
+    image = harness.server_image(binary)
+    cname = 'eski-ab-%d-%d' % (port, os.getpid()) if image else None
+    if image:
+        argv = harness.container_command(cname, image, data, argv, cpus)
+        guard(cname, True)
+        ACTIVE_CONTAINERS.add(cname)
+    else:
+        argv = ['taskset', '-c', cpus, 'nice', '-n', '10', binary] + argv
     log = open(out_dir / 'server.log', 'w')
     proc = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT)
-    (out_dir / 'server.pid').write_text('%d\n' % proc.pid)
-    server = dict(proc=proc, log=log, data=data, port=port)
+    server = dict(proc=proc, log=log, data=data, port=port, container=cname, pid=proc.pid)
     if not wait_ready(port):
         stop_server(server)
         raise RuntimeError('server not ready on port %d' % port)
+    if image:
+        server['pid'] = int(harness.docker('inspect', '--format', '{{.State.Pid}}', cname).stdout)
+    (out_dir / 'server.pid').write_text('%d\n' % server['pid'])
     return server
 
 
@@ -376,8 +388,13 @@ def stop_server(server):
     try:
         server['proc'].wait(timeout=20)
     except subprocess.TimeoutExpired:
-        server['proc'].kill()
+        if server['container']:
+            harness.docker('kill', server['container'])
+        else:
+            server['proc'].kill()
         server['proc'].wait()
+    if server['container']:
+        remove_container(server['container'])
     server['log'].close()
     shutil.rmtree(server['data'], ignore_errors=True)
 
@@ -438,7 +455,7 @@ def measure_sequential(args, rnd, variant, binary, extra, out_dir, sensor):
         for key in args.workloads.split(','):
             _, target = WORKLOADS[key]
             memtier_finish(client_start(args, out_dir, key + '-warmup', args.port, args.client_cpus, key, args.warmup, rnd=rnd))
-            before = snapshot(args.port, server['proc'].pid, args.server_list)
+            before = snapshot(args.port, server['pid'], args.server_list)
             cb = cpu_times()
             sampler = Sampler(args.server_list[0], sensor)
             sampler.start()
@@ -448,7 +465,7 @@ def measure_sequential(args, rnd, variant, binary, extra, out_dir, sensor):
             ca = cpu_times()
             sampler.stop_flag = True
             sampler.join()
-            after = snapshot(args.port, server['proc'].pid, args.server_list)
+            after = snapshot(args.port, server['pid'], args.server_list)
             rows.append(make_row(rnd, variant, key, target, mt, before, after, cb, ca, t0, t1, sampler, args.server_list, args.client_list, slot, args.cluster_list))
             report_row(rows[-1], args.server_cpus)
     finally:
@@ -478,7 +495,7 @@ def measure_concurrent(args, rnd, variants, out, sensor):
             for h in handles:
                 memtier_finish(h)
             for l in lanes:
-                l['before'] = snapshot(l['slot']['port'], l['server']['proc'].pid, l['server_list'])
+                l['before'] = snapshot(l['slot']['port'], l['server']['pid'], l['server_list'])
             cb = cpu_times()
             t0 = time.monotonic()
             for l in lanes:
@@ -491,7 +508,7 @@ def measure_concurrent(args, rnd, variants, out, sensor):
             for l, mt in zip(lanes, results):
                 l['sampler'].stop_flag = True
                 l['sampler'].join()
-                after = snapshot(l['slot']['port'], l['server']['proc'].pid, l['server_list'])
+                after = snapshot(l['slot']['port'], l['server']['pid'], l['server_list'])
                 rows.append(make_row(rnd, l['variant'], key, target, mt, l['before'], after, cb, ca, t0, t1, l['sampler'], l['server_list'], l['client_list'], l['slot']))
                 report_row(rows[-1], l['slot']['server_cpus'])
     finally:

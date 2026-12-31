@@ -1,4 +1,5 @@
 import hashlib
+import itertools
 import json
 import os
 import signal
@@ -8,8 +9,11 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+CONTAINERS = itertools.count(1)
 MEMORY_LOG = 'ESKI_BENCH_MEMORY_LOG'
 GUARD_DIR = 'ESKI_BENCH_GUARD'
+SERVER_IMAGES = 'ESKI_BENCH_SERVER_IMAGES'
+SERVER_MEMORY = 'ESKI_BENCH_SERVER_MEMORY'
 INFO_MEMORY_FIELDS = ('used_memory', 'used_memory_rss', 'used_memory_peak', 'used_memory_dataset', 'used_memory_overhead',
                       'mem_fragmentation_ratio', 'allocator_allocated', 'allocator_resident')
 
@@ -232,34 +236,76 @@ def port_free(port):
     return True
 
 
+def server_image(binary):
+    results = [part for part in os.environ.get(SERVER_IMAGES, '').split(os.pathsep) if part]
+    if not results:
+        return None
+    wanted = sha256(binary)
+    for path in results:
+        try:
+            value = json.loads(Path(path).read_text())
+        except (OSError, ValueError) as error:
+            raise SystemExit('the image result %s is not readable: %s' % (path, error))
+        if value.get('exit_code') == 0 and value.get('same_binary') is True and value.get('native_sha256') == wanted:
+            return value['image_id']
+    raise SystemExit('no image result named in %s holds the binary %s (%s)' % (SERVER_IMAGES, binary, wanted))
+
+
+def container_command(name, image, folder, args, cpus=None, env=None):
+    command = ['docker', 'run', '--pull=never', '--name', name, '--network', 'host', '--user', '%d:%d' % (os.getuid(), os.getgid())]
+    if cpus:
+        command += ['--cpuset-cpus', str(cpus)]
+    memory = os.environ.get(SERVER_MEMORY)
+    if memory:
+        command += ['--memory', memory, '--memory-swap', memory]
+    paths = [Path(arg) for arg in args if arg.startswith('/')]
+    mounts = {str(path if path.exists() else path.parent) for path in paths} | {str(folder)}
+    option = ':z' if Path('/sys/fs/selinux/enforce').exists() else ''
+    for path in sorted(mounts):
+        command += ['-v', '%s:%s%s' % (path, path, option)]
+    for key, value in sorted((env or {}).items()):
+        if os.environ.get(key) != value:
+            command += ['-e', '%s=%s' % (key, value)]
+    return command + [image] + args
+
+
 class Server:
     def __init__(self, binary, port, workdir, args=(), cpus=None, env=None):
         self.binary = str(Path(binary).resolve())
         self.port = port
-        self.dir = Path(workdir)
+        self.image = server_image(self.binary)
+        self.name = 'eski-bench-%d-%d-%d' % (port, os.getpid(), next(CONTAINERS)) if self.image else None
+        self.dir = Path(workdir).resolve() if self.image else Path(workdir)
         self.dir.mkdir(parents=True, exist_ok=True)
         if not port_free(port):
             raise SystemExit('port %d is in use' % port)
-        argv = [self.binary, '--bind', '127.0.0.1', '--port', str(port), '--dir', str(self.dir), '--save', '', '--appendonly', 'no',
+        argv = ['--bind', '127.0.0.1', '--port', str(port), '--dir', str(self.dir), '--save', '', '--appendonly', 'no',
                 '--memcached-port', '0'] + [str(a) for a in args]
-        if cpus:
-            argv = ['taskset', '-c', str(cpus)] + argv
+        if self.image:
+            argv = container_command(self.name, self.image, self.dir, argv, cpus, env)
+            guard_add('container', self.name, self.name + '\n')
+        else:
+            argv = (['taskset', '-c', str(cpus)] if cpus else []) + [self.binary] + argv
         self.log_path = self.dir / 'server.log'
         self.log = open(self.log_path, 'ab')
-        self.proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=self.log, stderr=subprocess.STDOUT, env=env,
+        self.proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=self.log, stderr=subprocess.STDOUT, env=None if self.image else env,
                                      start_new_session=True)
-        self.pid = self.proc.pid
-        guard_add('server', str(self.pid), '%d %s\n' % (self.pid, start_ticks(self.pid)))
-        (self.dir / 'server.pid').write_text('%d\n' % self.pid)
-        deadline = time.monotonic() + 30
+        self.pid = None if self.image else self.proc.pid
+        if not self.image:
+            guard_add('server', str(self.pid), '%d %s\n' % (self.pid, start_ticks(self.pid)))
+            (self.dir / 'server.pid').write_text('%d\n' % self.pid)
+        deadline = time.monotonic() + (60 if self.image else 30)
         while time.monotonic() < deadline:
             if self.proc.poll() is not None:
-                guard_remove('server', str(self.pid))
+                self.release()
                 raise SystemExit('server exited at startup: ' + self.log_path.read_text(errors='replace')[-2000:])
             try:
                 c = Conn(port, timeout=5)
                 c.call('PING')
                 c.close()
+                if self.image:
+                    self.pid = int(docker('inspect', '--format', '{{.State.Pid}}', self.name).stdout)
+                    (self.dir / 'server.pid').write_text('%d\n' % self.pid)
                 return
             except (OSError, EOFError, ServerError):
                 time.sleep(0.05)
@@ -273,21 +319,37 @@ class Server:
         text = self.log_path.read_text(errors='replace')
         return [line for line in text.splitlines() if 'fatal' in line.lower() or 'panic' in line.lower() or 'AddressSanitizer' in line]
 
+    def signal(self, number):
+        if self.image:
+            docker('kill', '--signal', int(number), self.name)
+            return
+        try:
+            os.kill(self.pid, number)
+        except ProcessLookupError:
+            pass
+
+    def release(self):
+        self.log.close()
+        if not self.image:
+            guard_remove('server', str(self.pid))
+            return
+        docker('rm', '-f', '-v', self.name, timeout=120)
+        if docker('container', 'inspect', self.name).returncode == 0:
+            raise RuntimeError('container %s could not be removed' % self.name)
+        guard_remove('container', self.name)
+
     def stop(self):
         if self.proc.poll() is None:
-            if os.environ.get(MEMORY_LOG):
-                record_memory('eski', self.port, self.pid, dict(binary=self.binary, directory=str(self.dir)))
-            try:
-                os.kill(self.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
+            if os.environ.get(MEMORY_LOG) and self.pid:
+                held = dict(container=self.name, image=self.image, cgroup=cgroup_memory(self.pid)) if self.image else {}
+                record_memory('eski', self.port, self.pid, dict(binary=self.binary, directory=str(self.dir), **held))
+            self.signal(signal.SIGTERM)
             try:
                 self.proc.wait(timeout=30)
             except subprocess.TimeoutExpired:
-                os.kill(self.pid, signal.SIGKILL)
-                self.proc.wait(timeout=10)
-        self.log.close()
-        guard_remove('server', str(self.pid))
+                self.signal(signal.SIGKILL)
+                self.proc.wait(timeout=30)
+        self.release()
         try:
             (self.dir / 'server.pid').unlink()
         except FileNotFoundError:

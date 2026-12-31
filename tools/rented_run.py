@@ -25,6 +25,8 @@ SIMULATION = 'test/simulation/exercise.py'
 APPEND = 'bench/persist/aof_append.py'
 SEARCH = 'bench/search_json.py'
 PLAN = 'bench/baseline.py'
+STOCK_IMAGE = 'bench/stock_image.py'
+IMAGE_STEP = 'stock-image'
 SCHEMA = 'eski-rented-run-v2'
 CORRECTNESS = ('functional', 'virtual', 'native', 'change-log-probe', 'search-json-probe')
 BUILDS = ('lua-build', 'diagnostics-build', 'release-build', 'debug-build', 'simulation-build', 'change-log-build')
@@ -54,7 +56,7 @@ VIRTUAL_TIMEOUT = 90
 FUNCTIONAL_ALLOWANCE = 2 * GIB
 FIELDS = ('revision', 'server_cpus', 'client_cpus', 'control_cpus', 'capture', 'observed', 'expected', 'modern_python',
           'llama_python', 'input_sums', 'port_base', 'min_free_gib', 'first_seed', 'seeds', 'steps', 'cycles', 'transactions',
-          'plan_profile', 'rehearsal', 'reference', 'spare_cpus', 'stock_native', 'timing_first')
+          'plan_profile', 'rehearsal', 'reference', 'spare_cpus', 'stock_native', 'timing_first', 'candidate')
 ORDER = ('builds', 'correctness (functional, virtual, native, the probes)', 'verify outcomes', 'baseline steps', 'summary and bundle')
 TIMING_FIRST_ORDER = ('builds', 'baseline steps', 'correctness (functional, virtual, native, the probes)', 'verify outcomes', 'summary and bundle')
 DURATIONS = 'tools/recorded_durations.json'
@@ -266,6 +268,17 @@ def plan_findings(module, context):
     return rows
 
 
+def candidate_record(folder):
+    spec = importlib.util.spec_from_file_location('eski_stock_image', ROOT / STOCK_IMAGE)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    record = module.candidate(folder)
+    local = module.local_image(record['image_ids'])
+    if local is None:
+        raise ValueError(f'its image is not loaded; run docker load --input {record["archive"]}')
+    return dict(record, local_image_id=local)
+
+
 def load_vectordb():
     spec = importlib.util.spec_from_file_location('eski_vectordb_dataset', ROOT / VECTORDB)
     module = importlib.util.module_from_spec(spec)
@@ -436,7 +449,8 @@ def plan_context(args, out, binaries, images, limits, sizes):
             'limits': dict(limits), 'python': list(PYTHON),
             'seeds': {'first': sizes['first_seed'], 'count': sizes['seeds'], 'steps': sizes['steps']},
             'reference': [str(path) for path in references(args)], 'spare_cpus': getattr(args, 'spare_cpus', None) or '',
-            'stock_native': bool(getattr(args, 'stock_native', False))}
+            'stock_native': bool(getattr(args, 'stock_native', False)),
+            'candidate': str(getattr(args, 'candidate', None) or '')}
 
 
 def references(args):
@@ -616,6 +630,11 @@ def preflight(args):
                 raise ValueError(f'invalid ID returned for {name}')
             return value
         ready['images'][key] = {'name': name, 'id': inspect(name, image_id) if docker else None}
+    if getattr(args, 'candidate', None):
+        ready['candidate'] = inspect('release candidate', lambda: candidate_record(args.candidate))
+        if ready['candidate']:
+            local = ready['candidate']['local_image_id']
+            ready['images']['eski-candidate'] = {'name': local, 'id': local}
     ready['host'] = host_fingerprint(server | client, args.out)
     ready['quiet_findings'], ready['timing_refusals'] = quiet_findings(ready['host'], shared, args.out)
     plan_out = args.out / 'run-preflight'
@@ -823,6 +842,7 @@ def identity(data):
     keep['input_files'] = {key: value.get('sha256') for key, value in (data.get('input_files') or {}).items()
                            if key != 'expected'}
     keep['sizes'] = data.get('sizes')
+    keep['candidate'] = (data.get('candidate') or {}).get('binary_sha256')
     return keep
 
 
@@ -1108,6 +1128,10 @@ class Run:
             'change-log-build': [odin, 'build', 'tools/change_log', '-vet', '-strict-style', f'-out:{self.reader}'],
         }
 
+        candidate = getattr(self.args, 'candidate', None)
+        if candidate:
+            commands['release-build'] = [*PYTHON, STOCK_IMAGE, '--candidate', candidate, '--extract', self.server]
+
         def done(name):
             return self.passed(name) and (name not in BUILD_OUTPUTS or (self.bin / BUILD_OUTPUTS[name]).is_file())
 
@@ -1124,6 +1148,8 @@ class Run:
                     if row and row.get('exit_code') == 0:
                         row.update(exit_code=1, error=f'binary {name} was rebuilt with a different hash')
         self.save()
+        if candidate and self.passed('release-build') and self.report['binary_sha256'].get('eski') != self.ready['candidate']['binary_sha256']:
+            self.fail('release-build', 'the server is not the binary of the release candidate')
         return all(self.passed(name) for name in REQUIRED_BUILDS)
 
     def functional_dir(self):
@@ -1302,11 +1328,12 @@ class Run:
             self.save()
             print('baseline not started: ' + '; '.join(blockers), file=sys.stderr)
             return
-        for step in steps:
-            if not self.selected(step) or self.passed(step['name']):
-                continue
-            if self.measured(step['name']) and step['name'] not in (self.args.only or ()):
-                continue
+        chosen = [step for step in steps if self.selected(step) and not self.passed(step['name'])
+                  and (not self.measured(step['name']) or step['name'] in (self.args.only or ()))]
+        image = next((step for step in steps if step['name'] == IMAGE_STEP and not self.passed(IMAGE_STEP)), None)
+        if image and image not in chosen and any(step['environment'] for step in chosen):
+            chosen.insert(0, image)
+        for step in chosen:
             self.step(step['name'], step['command'], step['timeout'], step['artifact'], dict(step['environment']),
                       kind='baseline')
             row = self.report['stages'][step['name']]
@@ -1582,6 +1609,9 @@ def parser():
     result.add_argument('--spare-cpus', help='Linux CPU list outside every role that the multicore steps may use as extra client CPUs')
     result.add_argument('--stock-native', action='store_const', const=True,
                         help='also run native Eski in the stock exam, multicore and fill steps beside the container row')
+    result.add_argument('--candidate', type=lambda path: Path(path).resolve(),
+                        help='directory written by tools/candidate.sh: qualify and measure the binary and the image of this release candidate '
+                             'instead of a build of this checkout, whose engine sources must be the same')
     result.add_argument('--only', type=names, help='comma-separated baseline steps or areas to run')
     result.add_argument('--skip', type=names, help='comma-separated baseline steps or areas to leave out')
     result.add_argument('--allow-unqualified', action='store_true',
@@ -1614,7 +1644,7 @@ def complete_settings(args, defaults):
             value = stored[key]
             if key == 'reference':
                 value = [Path(path) for path in ([value] if isinstance(value, str) else value) if path] or None
-            elif key in ('capture', 'observed', 'expected', 'modern_python', 'llama_python', 'input_sums'):
+            elif key in ('capture', 'observed', 'expected', 'modern_python', 'llama_python', 'input_sums', 'candidate'):
                 value = Path(value)
             setattr(args, key, value)
     for name, default in defaults.items():
