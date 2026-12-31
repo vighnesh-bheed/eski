@@ -91,6 +91,7 @@ async fn raw_commands_cannot_change_the_identity() {
         .clone();
     fails(alice.command::<()>(&plain).await, Code::ServerError);
     assert_eq!(alice.exists::<_, i64>("k").await.unwrap(), 0);
+    assert_eq!(alice.who_am_i().await.unwrap().owner.as_deref(), Some("alice"));
 }
 
 #[tokio::test]
@@ -280,6 +281,6 @@ async fn tokens_match_the_server_format() {
     let encoded = encode_token(&statement, &signature.try_into().unwrap());
     assert_eq!(encoded, token("alice", "token"));
     let signed = Client::new(config(Some("signed"))).unwrap();
-    let mut alice = signed.scope(Scope::token(encoded)).unwrap();
-    let () = alice.set("k", "mine").await.unwrap();
+    let who = signed.scope(Scope::token(encoded)).unwrap().who_am_i().await.unwrap();
+    assert_eq!(who.owner.as_deref(), Some("alice"));
 }
