@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import time
 from pathlib import Path
 
@@ -32,6 +33,11 @@ DIFFERS = ('The image is an empty image that holds the qualified native release 
            'networking, and the kernel memory peak of the container as its memory figure.')
 
 
+CANDIDATE_DIFFERS = ('The image is the one of the release candidate, loaded from its archive and not built here. The binary the run qualified was '
+                     'copied out of this image, so the correctness checks, a native row and the container row run the same machine code.')
+IMAGE_ID = re.compile(r'sha256:[0-9a-f]{64}')
+
+
 def sha(path):
     value = hashlib.sha256()
     with open(path, 'rb') as handle:
@@ -51,6 +57,92 @@ def usable(path):
     if result.get('same_binary') is not True:
         return None, 'the image does not hold the qualified native binary'
     return result, None
+
+
+def archive_ids(path):
+    with tarfile.open(path) as archive:
+        index = json.loads(archive.extractfile('index.json').read())
+        manifest = json.loads(archive.extractfile('manifest.json').read())
+    found = [row['digest'] for row in index['manifests']] + ['sha256:' + Path(row['Config']).stem for row in manifest]
+    if not found or not all(IMAGE_ID.fullmatch(value) for value in found):
+        raise ValueError('%s names no image' % path)
+    return found
+
+
+def source_digest():
+    return subprocess.run(['bash', str(ROOT / 'tools/source_digest.sh')], capture_output=True, text=True, check=True, timeout=60).stdout.strip()
+
+
+def candidate(folder):
+    folder = Path(folder).resolve()
+    image = json.loads((folder / 'image/image.json').read_text())
+    release = json.loads((folder / 'packages/candidate.json').read_text())
+    for line in (folder / 'packages/SHA256SUMS').read_text().splitlines():
+        value, name = line.split()
+        if sha(folder / 'packages' / Path(name).name) != value:
+            raise ValueError('%s differs from the checksums of the candidate' % name)
+    archive = folder / 'image' / Path(image['archive']['path']).name
+    if sha(archive) != image['archive']['sha256']:
+        raise ValueError('%s differs from the hash its record names' % archive.name)
+    ids = archive_ids(archive)
+    engine = release['engine']
+    checks = (('image', image['image_id'], engine['image_id']), ('binary', image['binary']['sha256'], engine['binary_sha256']),
+              ('source digest', image['source_sha256'], engine['source_sha256']), ('commit', image['source_revision'], release['revision']))
+    for name, one, other in checks:
+        if one != other:
+            raise ValueError('the records of the candidate name two values for its %s: %s and %s' % (name, one, other))
+    if image['image_id'] not in ids:
+        raise ValueError('the archive %s holds another image than %s' % (archive.name, image['image_id']))
+    here = source_digest()
+    if here != image['source_sha256']:
+        raise ValueError('the engine sources of this checkout (%s) are not those of the candidate (%s)' % (here, image['source_sha256']))
+    return dict(path=str(folder), revision=image['source_revision'], source_sha256=image['source_sha256'], image_id=image['image_id'], image_ids=ids,
+                binary_sha256=image['binary']['sha256'], version=image['binary']['version'], archive=str(archive),
+                archive_sha256=image['archive']['sha256'], build=image['build'], image_size_bytes=image['image_size_bytes'])
+
+
+def local_image(ids):
+    for value in ids:
+        done = subprocess.run(['docker', 'image', 'inspect', '--format', '{{.Id}}', value], capture_output=True, text=True, timeout=60)
+        if done.returncode == 0 and done.stdout.strip() in ids:
+            return done.stdout.strip()
+    return None
+
+
+def copy_binary(image, target):
+    held = subprocess.run(['docker', 'create', image], capture_output=True, text=True, timeout=60)
+    if held.returncode:
+        raise ValueError('docker create failed: %s' % held.stderr.strip()[-300:])
+    container = held.stdout.strip()
+    try:
+        copied = subprocess.run(['docker', 'cp', '%s:%s' % (container, BINARY), str(target)], capture_output=True, text=True, timeout=60)
+    finally:
+        subprocess.run(['docker', 'rm', container], capture_output=True, timeout=60)
+    if copied.returncode:
+        raise ValueError('cannot copy the binary out of the image: %s' % copied.stderr.strip()[-300:])
+    return sha(target)
+
+
+def loaded(record):
+    image = local_image(record['image_ids'])
+    if image is None:
+        done = subprocess.run(['docker', 'load', '--input', record['archive']], capture_output=True, text=True, timeout=600)
+        image = local_image(record['image_ids']) if done.returncode == 0 else None
+        if image is None:
+            raise ValueError('docker load gave no image of the candidate: %s' % (done.stderr or done.stdout).strip()[-300:])
+    return image
+
+
+def extract(folder, target):
+    record = candidate(folder)
+    image = loaded(record)
+    got = copy_binary(image, target)
+    if got != record['binary_sha256']:
+        raise ValueError('the image holds the binary %s and the candidate names %s' % (got, record['binary_sha256']))
+    version = subprocess.run([str(target), '-v'], capture_output=True, text=True, timeout=30).stdout.strip()
+    if version != record['version']:
+        raise ValueError('the binary of the candidate prints %r on this host instead of %r' % (version, record['version']))
+    print('%s %s from image %s, commit %s' % (got, target, image, record['revision']))
 
 
 def libraries(binary):
@@ -103,15 +195,45 @@ def context(out, binary, version):
     return rows
 
 
+def finish(result, out, version):
+    image = result['image_id']
+    probe = subprocess.run(['docker', 'run', '--pull=never', '--rm', '--network', 'none', image, '-v'], capture_output=True, text=True, timeout=60)
+    result['image_version'] = probe.stdout.strip()
+    if probe.returncode or result['image_version'] != version:
+        result['error'] = 'the image prints %r, the native binary %r' % (result['image_version'], version)
+        return 1
+    result['image_binary_sha256'] = copy_binary(image, out / 'eski-image-binary')
+    (out / 'eski-image-binary').unlink()
+    result['same_binary'] = result['image_binary_sha256'] == result['native_sha256']
+    valid = bool(IMAGE_ID.fullmatch(image)) and result['same_binary']
+    result['exit_code'] = 0 if valid else 1
+    if not valid:
+        result['error'] = 'the image id is malformed or the image holds another binary than the native one'
+    return result['exit_code']
+
+
 def main():
-    parser = argparse.ArgumentParser(description='Build the container image of the stock comparison: an empty image that holds the qualified native '
+    parser = argparse.ArgumentParser(description='Prepare the container image of the measured server. With --candidate it is the image of a release candidate, checked against its records. Without, build it: an empty image that holds the qualified native '
                                      'release binary and the libraries it links on this host, so the eski-docker row measures the container alone; '
                                      'the build pulls and compiles nothing.')
-    parser.add_argument('--out', type=Path, required=True, help='new directory for the build context, the logs and the result')
-    parser.add_argument('--eski', type=Path, required=True, help='the native release binary the run qualified')
+    parser.add_argument('--out', type=Path, help='new directory for the build context, the logs and the result')
+    parser.add_argument('--eski', type=Path, help='the native release binary the run qualified')
     parser.add_argument('--tag', default=TAG)
-    parser.add_argument('--profile', choices=('full', 'rehearsal'), required=True)
+    parser.add_argument('--profile', choices=('full', 'rehearsal'))
+    parser.add_argument('--candidate', type=Path, help='directory written by tools/candidate.sh; its image is checked and used, and nothing is built')
+    parser.add_argument('--extract', type=Path, help='only check the candidate and copy its binary to this file')
     args = parser.parse_args()
+    if args.extract:
+        if args.candidate is None:
+            parser.error('--extract needs --candidate')
+        try:
+            extract(args.candidate, args.extract)
+        except (OSError, ValueError, KeyError, TypeError, tarfile.TarError, subprocess.SubprocessError) as error:
+            print('stock_image.py: %s' % error, file=sys.stderr)
+            return 1
+        return 0
+    if args.out is None or args.eski is None or args.profile is None:
+        parser.error('--out, --eski and --profile are required')
     out = args.out.resolve()
     out.mkdir(parents=True)
     result = dict(schema=SCHEMA, tag=args.tag, exit_code=1, native_binary=str(args.eski), started_at=time.time(), differs=DIFFERS,
@@ -119,6 +241,10 @@ def main():
     try:
         version = subprocess.run([str(args.eski), '-v'], capture_output=True, text=True, timeout=30).stdout.strip()
         result['native_version'] = version
+        if args.candidate:
+            result['candidate'] = candidate(args.candidate)
+            result.update(tag=None, differs=CANDIDATE_DIFFERS, image_id=loaded(result['candidate']))
+            return finish(result, out, version)
         result['libraries'] = context(out, args.eski, version)
         command = ['docker', 'build', '--pull=false', '--network', 'none', '--tag', args.tag, '--iidfile', str(out / 'image.id'), str(out / 'context')]
         result['command'] = command
@@ -128,34 +254,9 @@ def main():
         if done.returncode:
             result['error'] = 'docker build exited with %d; see build.log' % done.returncode
             return 1
-        image = (out / 'image.id').read_text().strip()
-        result['image_id'] = image
-        probe = subprocess.run(['docker', 'run', '--pull=never', '--rm', '--network', 'none', image, '-v'], capture_output=True, text=True, timeout=60)
-        result['image_version'] = probe.stdout.strip()
-        if probe.returncode or result['image_version'] != version:
-            result['error'] = 'the image prints %r, the native binary %r' % (result['image_version'], version)
-            return 1
-        held = subprocess.run(['docker', 'create', image], capture_output=True, text=True, timeout=60)
-        if held.returncode:
-            result['error'] = 'docker create failed: %s' % held.stderr.strip()[-300:]
-            return 1
-        container = held.stdout.strip()
-        try:
-            copied = subprocess.run(['docker', 'cp', '%s:%s' % (container, BINARY), str(out / 'eski-image-binary')], capture_output=True, text=True, timeout=60)
-        finally:
-            subprocess.run(['docker', 'rm', container], capture_output=True, timeout=60)
-        if copied.returncode:
-            result['error'] = 'cannot copy the binary out of the image: %s' % copied.stderr.strip()[-300:]
-            return 1
-        result['image_binary_sha256'] = sha(out / 'eski-image-binary')
-        (out / 'eski-image-binary').unlink()
-        result['same_binary'] = result['image_binary_sha256'] == result['native_sha256']
-        valid = bool(re.fullmatch(r'sha256:[0-9a-f]{64}', image)) and result['same_binary']
-        result['exit_code'] = 0 if valid else 1
-        if not valid:
-            result['error'] = 'the image id is malformed or the image holds another binary than the native one'
-        return result['exit_code']
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        result['image_id'] = (out / 'image.id').read_text().strip()
+        return finish(result, out, version)
+    except (OSError, ValueError, KeyError, TypeError, tarfile.TarError, subprocess.SubprocessError) as error:
         result['error'] = str(error)
         return 1
     except KeyboardInterrupt:

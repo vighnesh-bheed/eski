@@ -150,6 +150,28 @@ class RunStages(unittest.TestCase):
         self.assertEqual([row['stage'] for row in run.report['unqualified']['failures']], ['native'])
         self.assertFalse(run.report['stages']['one']['qualified'])
 
+    def test_a_candidate_takes_the_place_of_the_release_build(self):
+        plan = plan_module([plan_row('one')])
+        stub = rented_run.hashlib.sha256(b'stub release-build').hexdigest()
+        for value, code in ((stub, 0), ('f' * 64, 1)):
+            with self.subTest(code):
+                state = dict(ready(rehearsal=True, plan={'steps': []}), candidate={'binary_sha256': value})
+                run, got, called = self.run_once(arguments(self.out, candidate=Path('/candidate')), plan, state=state)
+                self.assertEqual(got, code)
+                self.assertEqual(dict(StubRun.calls)['release-build'][2:5], [rented_run.STOCK_IMAGE, '--candidate', '/candidate'])
+                self.assertEqual('functional' in called, not code)
+                self.assertNotEqual(rented_run.identity(state), rented_run.identity(ready(rehearsal=True)))
+
+    def test_a_step_in_a_container_brings_the_image_step_with_it(self):
+        contained = dict(plan_row('one'), environment={'ESKI_BENCH_SERVER_IMAGES': '/x'})
+        plan = plan_module([plan_row('stock-image'), contained, plan_row('two')])
+        run, code, called = self.run_once(arguments(self.out, only=['two']), plan)
+        self.assertEqual([name for name in called if name in ('stock-image', 'one', 'two')], ['two'])
+        run, code, called = self.run_once(arguments(self.out, only=['one']), plan)
+        self.assertEqual([name for name in called if name in ('stock-image', 'one', 'two')], ['stock-image', 'one'])
+        run, code, called = self.run_once(arguments(self.out, only=['two', 'one']), plan, previous=run.out)
+        self.assertEqual([name for name in called if name in ('stock-image', 'one', 'two')], ['two'])
+
     def test_timing_first_times_before_correctness_and_records_the_outcome_after(self):
         plan = plan_module([plan_row('one'), plan_row('two')])
         run, code, called = self.run_once(arguments(self.out, timing_first=True), plan, fail=('functional',))

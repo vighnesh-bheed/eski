@@ -13,6 +13,9 @@ IMAGE_KEYS = ('redis', 'valkey', 'dragonfly', 'memtier', 'redis-search', 'qdrant
 NAME = re.compile(r'[a-z0-9]+(?:-[a-z0-9]+)*$')
 CPU_LIST = re.compile(r'\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*$')
 SPEC_ARCHIVE = '.build/downloads/redis-benchmarks-specification-0.3.46.tar.gz'
+IMAGE_STEP = 'stock-image'
+SERVER_IMAGES = 'ESKI_BENCH_SERVER_IMAGES'
+SERVER_MEMORY = 'ESKI_BENCH_SERVER_MEMORY'
 VECTORDB_STEP = 'vector-databases'
 VECTORDB_DRIVER = 'bench/vectordb/compare.py'
 VECTORDB_PINS = 'bench/vectordb/pins.json'
@@ -200,6 +203,9 @@ def validate(context):
         raise ValueError('spare_cpus must be a Linux CPU list')
     if not isinstance(context.get('stock_native', False), bool):
         raise ValueError('stock_native must be true or false')
+    candidate = context.get('candidate')
+    if candidate not in (None, '') and not (isinstance(candidate, str) and candidate.startswith('/')):
+        raise ValueError('candidate must be an absolute path')
     if not isinstance(context['out'], str) or not context['out'].startswith('/'):
         raise ValueError('out must be an absolute path')
     for key in BINARY_KEYS:
@@ -373,6 +379,7 @@ class Plan:
         self.tool_profile = 'rehearsal' if context['profile'] == 'rehearsal' else 'full'
         self.py = list(context['python'])
         self.out = context['out'].rstrip('/')
+        self.eski_image = '%s/%s/result.json' % (self.out, IMAGE_STEP)
         self.port = context['ports'][0]
         self.server = context['server_cpus']
         self.client = context['client_cpus']
@@ -381,9 +388,12 @@ class Plan:
         self.images = context['images']
         self.rows = []
 
-    def add(self, name, area, command, timeout, estimate, needs=(), artifact=None, environment=None):
+    def add(self, name, area, command, timeout, estimate, needs=(), artifact=None):
+        environment = {}
+        if name != IMAGE_STEP and self.bin['eski'] in command:
+            environment = {SERVER_IMAGES: self.eski_image, SERVER_MEMORY: self.c['limits']['server_memory']}
         row = dict(name=name, area=area, command=[str(part) for part in command], artifact=artifact or name + '/result.json',
-                   timeout=int(timeout), environment=dict(environment or {}), needs=list(needs), estimate_seconds=int(estimate))
+                   timeout=int(timeout), environment=environment, needs=list(needs), estimate_seconds=int(estimate))
         if name in METHOD_VERSIONS:
             row['method_version'] = METHOD_VERSIONS[name]
             row['competitors'] = self.competitors(name)
@@ -474,12 +484,12 @@ class Plan:
         common = ['--profile', self.tool_profile, '--eski', self.bin['eski'], '--server-cpus', self.server, '--client-cpus', self.client,
                   '--control-cpus', self.control, '--ports', ports, *self.images_args(('redis', 'valkey', 'dragonfly', 'memtier')),
                   *self.limits_args()]
-        image = self.out + '/stock-image/result.json'
-        rows = ['--eski-rows', 'both' if self.native else 'container', '--eski-image-result', image]
+        rows = ['--eski-rows', 'both' if self.native else 'container', '--eski-image-result', self.eski_image]
         own = 2 if self.native else 1
         build = PLANNING['image_build']
-        self.add('stock-image', 'stock', [*self.py, 'bench/stock_image.py', '--profile', self.tool_profile, '--out', self.out + '/stock-image',
-                                          '--eski', self.bin['eski']], max(900, 4 * build), build, (), 'stock-image/result.json')
+        self.add(IMAGE_STEP, 'stock', [*self.py, 'bench/stock_image.py', '--profile', self.tool_profile, '--out', self.out + '/stock-image',
+                                          '--eski', self.bin['eski'],
+                                          *(['--candidate', self.c['candidate']] if self.c.get('candidate') else [])], max(900, 4 * build), build)
         engines = lambda name: own + (0 if self.reused(name) else 3)
         fixed = lambda repetitions: ['--fixed-rate-repetitions', repetitions, '--fixed-rate-seconds', s['fixed_rate_seconds'],
                                      '--fixed-rate-workloads', s['fixed_rate_workloads']]
@@ -508,7 +518,7 @@ class Plan:
         self.add('stock-spec', 'stock', [*self.py, 'bench/stock_exam.py', 'spec', '--out', self.out + '/stock-spec', *common,
                                          '--spec-test-seconds', s['spec_test_seconds'], '--spec-repetitions', s['spec_repetitions'],
                                          '--spec-cases-per-group', s['spec_case_limit'], '--spec-max-groups', s['spec_max_groups'],
-                                         '--spec-archive', SPEC_ARCHIVE, *self.reference_args('stock-spec')],
+                                         '--spec-archive', SPEC_ARCHIVE, *rows, *self.reference_args('stock-spec')],
                  max(1800, 3 * spec), spec, ('redis', 'valkey', 'dragonfly', 'memtier'), 'stock-spec/result.json')
         fill = engines('stock-fill') * s['fill_seconds_per_engine']
         self.add('stock-fill', 'memory', [*self.py, 'bench/stock_exam.py', 'fill', '--out', self.out + '/stock-fill', *common,
@@ -526,7 +536,7 @@ class Plan:
                       '--server-cpus', self.server, '--port', self.port, '--out', '{dir}/run', '--documents', documents,
                       '--requests', s['search_requests'], '--warmup', s['search_warmup'], '--repetitions', s['search_repetitions'],
                       '--connections', '1,%d' % s['search_connections'], '--server-memory', self.c['limits']['server_memory'],
-                      '--sustained-seconds', s['search_sustained_seconds'], '--eski-image-result', self.out + '/stock-image/result.json',
+                      '--sustained-seconds', s['search_sustained_seconds'], '--eski-image-result', self.eski_image,
                       *self.reference_args(name)]
             cost = PLANNING['json_request'] if area == 'json' else PLANNING['search_request']
             variants = 2 if area == 'json' else 1
@@ -541,7 +551,7 @@ class Plan:
                   '--server-cpus', self.server, '--port', self.port, '--out', '{dir}/run', '--documents', s['search_documents'],
                   '--requests', s['search_requests'], '--warmup', s['search_warmup'], '--repetitions', s['search_repetitions'],
                   '--connections', '1,%d' % s['search_connections'], '--server-memory', self.c['limits']['server_memory'],
-                  '--eski-image-result', self.out + '/stock-image/result.json', *self.reference_args('search-by-design')]
+                  '--eski-image-result', self.eski_image, *self.reference_args('search-by-design')]
         requests = s['search_requests'] * 2 + s['search_warmup']
         one = PLANNING['container_start'] + s['search_documents'] * PLANNING['load_per_document'] + requests * PLANNING['search_request']
         self.wrapped('search-by-design', 'full-text', driver, 5 + 2 * one + s['search_repetitions'] * 2 * one, collect=('run/summary.json',),
@@ -551,7 +561,7 @@ class Plan:
         self.wrapped('search-json', 'search-json', [*self.py, 'bench/search_json.py', '--server', self.bin['eski'], '--image', image, '--server-cpus', self.server,
                                                     '--port', self.port, '--out', '{dir}/run', '--documents', s['json_documents'],
                                                     '--warmup', s['json_warmup'], '--requests', s['json_requests'], '--rounds', s['json_rounds'],
-                                                    '--eski-image-result', self.out + '/stock-image/result.json', *self.reference_args('search-json')],
+                                                    '--eski-image-result', self.eski_image, *self.reference_args('search-json')],
                      estimate, collect=('run/summary.json',), needs=('redis-search',), containers=('eski-search-%d-{pid}' % self.port,))
 
     def vector_sets(self):
@@ -559,7 +569,7 @@ class Plan:
         driver = [*self.py, 'bench/vectorset/vset_compare.py', '--server', self.bin['eski'], '--image', self.images['redis-search'],
                   '--server-cpus', self.server, '--port', self.port, '--out', '{dir}/run', '--elements', s['vset_elements'], '--dim', s['vset_dim'],
                   '--queries', s['vset_queries'], '--repetitions', s['vset_repetitions'], '--connections', '1,%d' % s['vset_connections'],
-                  '--server-memory', self.c['limits']['server_memory'], '--eski-image-result', self.out + '/stock-image/result.json',
+                  '--server-memory', self.c['limits']['server_memory'], '--eski-image-result', self.eski_image,
                   *self.reference_args('vector-sets')]
         build = s['vset_elements'] * s['vset_dim'] / 128 * PLANNING['vadd_per_element']
         queries = (2 * s['vset_queries'] + 200) * PLANNING['vset_request']
@@ -580,7 +590,7 @@ class Plan:
     def vector_databases(self):
         s = self.s
         engines = VECTORDB_ESKI_ENGINES if self.reused(VECTORDB_STEP) else VECTORDB_ENGINES
-        driver = [*self.py, VECTORDB_DRIVER, '--server', self.bin['eski'], '--eski-image-result', self.out + '/stock-image/result.json',
+        driver = [*self.py, VECTORDB_DRIVER, '--server', self.bin['eski'], '--eski-image-result', self.eski_image,
                   *self.images_args(('redis-search', 'qdrant', 'pgvector')), '--pins', VECTORDB_PINS, '--data-root', VECTORDB_DATA,
                   '--server-cpus', self.server, '--port', self.port, '--out', '{dir}/run', '--vectors', s['vdb_vectors'], '--queries', s['vdb_queries'],
                   '--passes', s['vdb_passes'], '--warmup', s['vdb_warmup'], '--ef', s['vdb_ef'], '--repetitions', s['vdb_repetitions'],
