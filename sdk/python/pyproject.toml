@@ -1,0 +1,61 @@
+[build-system]
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "eski"
+description = "Python client for Eski, a Redis-compatible store with private, shared and trust-aware retrieval"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+authors = [{ name = "Vighnesh Bheed" }]
+keywords = ["eski", "redis", "vector search", "multi-tenant", "memory"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Framework :: AsyncIO",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Database",
+    "Typing :: Typed",
+]
+dependencies = ["redis>=8.1,<9"]
+dynamic = ["version"]
+
+[project.urls]
+Repository = "https://github.com/vighnesh-bheed/eski"
+Documentation = "https://github.com/vighnesh-bheed/eski/blob/main/docs/clients.md"
+Issues = "https://github.com/vighnesh-bheed/eski/issues"
+
+[tool.hatch.version]
+path = "src/eski/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/eski"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "README.md", "LICENSE"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+filterwarnings = ["error"]
+
+[tool.mypy]
+strict = true
+allow_untyped_calls = true
+files = ["src"]
+python_version = "3.11"
+
+[tool.ruff]
+line-length = 140
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["B", "E", "F", "I", "RUF", "UP", "W"]
