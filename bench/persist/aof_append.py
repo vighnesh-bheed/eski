@@ -32,6 +32,10 @@ def head(mode, partition):
     return ['LABEL', 'AS', 'OWNER', 'u%d' % partition]
 
 
+def top(mode):
+    return {'off': [], 'labels': ['LABEL', 'AS', 'SECRET//A/B'], 'owners': ['LABEL', 'AS', 'SECRET//A/B', 'SHARED']}[mode]
+
+
 def start(binary, port, folder, mode, appendonly, fsync, key, cpu, mirror=None):
     spec = MODES[mode]
     args = list(spec['args']) + ['--appendonly', 'yes' if appendonly else 'no', '--appendfsync', fsync, '--auto-aof-rewrite-percentage', '0']
@@ -107,7 +111,11 @@ def measure(a, mode, appendonly, encryption, port, work):
     return row
 
 
-def verify_mirror(reader, mirror, folder, key):
+def recorded(frame, mode):
+    return frame if mode == 'off' else frame[frame.index(b'$3\r\nSET\r\n'):]
+
+
+def verify_mirror(reader, mirror, folder, key, mode='off'):
     first = subprocess.run([reader, mirror, 'first'], capture_output=True, timeout=10)
     (folder / 'mirror-first.out').write_bytes(first.stdout)
     (folder / 'mirror-first.err').write_bytes(first.stderr)
@@ -117,7 +125,7 @@ def verify_mirror(reader, mirror, folder, key):
     (folder / 'mirror-first.aof').write_bytes(record.stdout)
     (folder / 'mirror-read.err').write_bytes(record.stderr)
     record.check_returncode()
-    if encode(['SET', key, VALUE]) not in record.stdout:
+    if recorded(encode(['SET', key, VALUE]), mode) not in record.stdout:
         raise ValueError('verified change-log record does not contain the committed SET')
 
 
@@ -138,55 +146,58 @@ def mirror_records(reader, mirror, folder, limit):
     return payloads
 
 
-def verify_all_writes(reader, mirror, folder, frames):
+def verify_all_writes(reader, mirror, folder, frames, mode='off'):
     payloads = mirror_records(reader, mirror, folder, len(frames) + 2)
     combined = b''.join(payloads)
     found = 0
     offset = 0
     for frame in frames:
-        offset = combined.find(frame, offset)
+        wanted = recorded(frame, mode)
+        offset = combined.find(wanted, offset)
         if offset < 0:
             break
-        offset += len(frame)
+        offset += len(wanted)
         found += 1
-    sets = combined.count(b'*3\r\n$3\r\nSET\r\n')
+    sets = combined.count(recorded(b'*3\r\n$3\r\nSET\r\n', mode))
     return dict(mirror_records=len(payloads), mirror_bytes_read=len(combined), writes_found_in_order=found, set_commands_in_mirror=sets)
 
 
-def wait_anchored(c, timeout=30):
+def wait_anchored(c, timeout=30, head_args=()):
     end = time.monotonic() + timeout
-    while parse_info(c.call('INFO', 'persistence')).get('change_log_anchor_position') == '0':
+    while parse_info(c.call(*head_args, 'INFO', 'persistence')).get('change_log_anchor_position') == '0':
         if time.monotonic() > end:
             raise ValueError('the rewrite that follows a start with a change log did not finish')
         time.sleep(0.01)
 
 
-def mirror_sample(a, enabled, round_number, work):
-    folder = Path(work) / f'round-{round_number}-mirror-{int(enabled)}'
+def mirror_sample(a, engine, mode, enabled, round_number, work):
+    folder = Path(work) / f'round-{round_number}-{engine}-{mode}-mirror-{int(enabled)}'
     folder.mkdir()
     mirror = folder / 'mirror' if enabled else None
     if mirror is not None:
         mirror.mkdir(mode=0o700)
-    row = {'round': round_number, 'change_log': enabled, 'fsync': a.fsync, 'timed': not a.verify_only}
-    writes, _ = (a.writes, a.partitions) if a.size == 'custom' else SIZES[a.size]
+    row = {'round': round_number, 'engine': engine, 'mode': mode, 'change_log': enabled, 'fsync': a.fsync, 'timed': not a.verify_only}
+    writes, partitions = (a.writes, a.partitions) if a.size == 'custom' else SIZES[a.size]
     walk = None
-    server = start(a.server, a.port, folder, 'off', True, a.fsync, None, a.cpu, mirror)
+    first, upper = head(mode, 0), top(mode)
+    server = start(a.before if engine == 'before' else a.server, a.port, folder, mode, True, a.fsync, None, a.cpu, mirror)
     try:
         with closing(server.conn()) as c:
             if mirror is not None:
-                wait_anchored(c)
+                wait_anchored(c, head_args=upper)
             key = 'mirror-check'
-            if c.call('SET', key, VALUE) != 'OK' or c.call('GET', key) != VALUE.encode():
+            if c.call(*first, 'SET', key, VALUE) != 'OK' or c.call(*first, 'GET', key) != VALUE.encode():
                 raise ValueError('plain append check did not round-trip')
             if mirror is not None:
-                verify_mirror(a.change_log_reader, mirror, folder, key)
+                verify_mirror(a.change_log_reader, mirror, folder, key, mode)
+            frames = [encode(head(mode, i % partitions) + ['SET', f'key:{i}', VALUE]) for i in range(writes)]
             if a.verify_only:
-                frames = [encode(['SET', f'key:{i}', VALUE]) for i in range(writes)]
                 replies = c.pipeline(frames, a.pipeline)
-                row.update(writes=writes, failed_writes=sum(reply != 'OK' for reply in replies), dbsize=c.call('DBSIZE'))
+                row.update(writes=writes, failed_writes=sum(reply != 'OK' for reply in replies))
+                if mode == 'off':
+                    row['dbsize'] = c.call('DBSIZE')
                 walk = frames if mirror is not None else None
             if not a.verify_only:
-                frames = [encode(['SET', f'key:{i}', VALUE]) for i in range(writes)]
                 warmup = min(a.warmup, writes)
                 if any(reply != 'OK' for reply in c.pipeline(frames[:warmup], a.pipeline)):
                     raise ValueError('append warmup failed')
@@ -198,20 +209,20 @@ def mirror_sample(a, enabled, round_number, work):
                 elapsed = time.perf_counter() - started
                 after_aof, _ = log_bytes(folder)
                 after_mirror = sum(path.stat().st_size for path in mirror.iterdir()) if mirror else 0
-                memory = parse_info(c.call('INFO', 'memory'))
+                memory = parse_info(c.call(*upper, 'INFO', 'memory'))
                 failed = sum(reply != 'OK' for reply in replies)
                 row.update(warmup=warmup, writes=writes, pipeline=a.pipeline, wall_s=elapsed,
                            server_cpu_s=cpu_seconds(server.pid)-cpu, failed_writes=failed,
                            successful_writes_per_s=(writes-failed)/elapsed, aof_bytes=after_aof-before_aof,
                            mirror_bytes=after_mirror-before_mirror, used_memory=int(memory['used_memory']),
                            used_memory_rss=int(memory['used_memory_rss']))
-                row['latency'] = latency_samples(c, 'latency', a.latency_samples, folder)
+                row['latency'] = latency_samples(c, 'latency', a.latency_samples, folder, first)
     finally:
         code = server.stop()
     if code != 0:
         raise RuntimeError(f'server exited with {code}')
     if walk is not None:
-        row.update(verify_all_writes(a.change_log_reader, mirror, folder, walk))
+        row.update(verify_all_writes(a.change_log_reader, mirror, folder, walk, mode))
         row['all_writes_mirrored'] = row['writes_found_in_order'] == writes and row['set_commands_in_mirror'] == writes + 1
     return row
 
@@ -234,7 +245,10 @@ def main():
     parser.add_argument('--work-dir', type=Path, help='new directory to retain logs and data')
     parser.add_argument('--change-log-reader', type=lambda name: Path(name).resolve(),
                         help='compare plaintext AOF with the change log off and on using this reader')
-    parser.add_argument('--mirror-rounds', type=int, default=2, help='alternate off/on order by round')
+    parser.add_argument('--mirror-rounds', type=int, default=2, help='the order of the configurations reverses with every round')
+    parser.add_argument('--mirror-modes', default='off', help='with --change-log-reader, comma separated: off, labels, owners')
+    parser.add_argument('--before', type=Path, help='with --change-log-reader, an Eski binary from before the change log carried labels and owners, '
+                        'measured with both off')
     parser.add_argument('--warmup', type=int, default=500, help='warmup writes per mirror measurement')
     parser.add_argument('--verify-only', action='store_true', help='check mirror capture with no timing: one write read back, then every one of '
                         'the writes found in the mirror in order, with the dataset size')
@@ -250,13 +264,17 @@ def main():
     working = nullcontext(a.work_dir) if a.work_dir else tempfile.TemporaryDirectory(prefix='eski-aof-append.')
     if a.change_log_reader is not None:
         count = 1 if a.verify_only else a.mirror_rounds
+        chosen = a.mirror_modes.split(',')
+        if set(chosen) - set(MODES):
+            parser.error('--mirror-modes takes ' + ', '.join(MODES))
+        configs = [(engine, mode, enabled) for engine, modes in (('before', ['off'] if a.before else []), ('eski', chosen)) for mode in modes
+                   for enabled in (False, True)]
         with working as work:
-            rows = [mirror_sample(a, enabled, r, work) for r in range(count)
-                    for enabled in ((False, True) if r % 2 == 0 else (True, False))]
+            rows = [mirror_sample(a, *config, r, work) for r in range(count) for config in (configs if r % 2 == 0 else configs[::-1])]
         print_result(a, rows)
         return int(any(r.get('failed_writes', 0) or (r['timed'] and r['aof_bytes'] <= 0) or
                        (r['timed'] and r['change_log'] and r['mirror_bytes'] <= 0) or
-                       (not r['timed'] and (r['dbsize'] != r['writes'] + 1 or (r['change_log'] and not r['all_writes_mirrored'])))
+                       (not r['timed'] and (r.get('dbsize', r['writes'] + 1) != r['writes'] + 1 or (r['change_log'] and not r['all_writes_mirrored'])))
                        for r in rows))
     modes = a.modes.split(',')
     for m in modes:

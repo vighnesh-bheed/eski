@@ -143,7 +143,8 @@ SIZES = {
         simulation_repetitions=3, trace_seconds=30, trace_scale=1, multicore_repetitions=4, calibration_repetitions=3,
         fixed_rate_repetitions=2, fixed_rate_seconds=20, fixed_rate_warmup=5, fixed_rate_workloads=8, multicore_fixed_rate_repetitions=2,
         search_sustained_seconds=60, mixed_documents=50000, mixed_requests=300, mixed_seconds=20, mixed_warmup=3, mixed_page_seconds=5, mixed_repetitions=3,
-        ann_runs=3, ann_repetitions=2),
+        ann_runs=3, ann_repetitions=2,
+        ship_writes=1000000, ship_rates='2000,20000', ship_seconds=30, ship_repetitions=3, ship_loss_rounds=5, ship_loss_seconds=5),
     'rehearsal': dict(
         exam_repetitions=1, exam_test_seconds=2, exam_warmup_seconds=1, exam_keys=2000, exam_idle_watch=3, exam_case_overhead=8,
         exam_workloads=2, spec_repetitions=1, spec_test_seconds=2, spec_case_limit=1, spec_groups=2, spec_max_groups=2,
@@ -165,7 +166,8 @@ SIZES = {
         simulation_repetitions=2, trace_seconds=5, trace_scale=0, multicore_repetitions=1, calibration_repetitions=1,
         fixed_rate_repetitions=1, fixed_rate_seconds=1, fixed_rate_warmup=1, fixed_rate_workloads=1, multicore_fixed_rate_repetitions=0,
         search_sustained_seconds=1, mixed_documents=1500, mixed_requests=30, mixed_seconds=1, mixed_warmup=1, mixed_page_seconds=0.2, mixed_repetitions=1,
-        ann_runs=1, ann_repetitions=1),
+        ann_runs=1, ann_repetitions=1,
+        ship_writes=2000, ship_rates='500', ship_seconds=1, ship_repetitions=1, ship_loss_rounds=1, ship_loss_seconds=0.5),
 }
 
 PLANNING = dict(server_start=2, container_start=3, odin_package_build=60, odin_tree_build=150, search_request=0.002, json_request=0.0005,
@@ -292,10 +294,19 @@ def eski_keyspace_workers(level):
     return level - 1
 
 
+SHIP_CONFIGS = 5
+SHIP_CLIENT_CPUS = 4
 MIXED_ENGINES = {'off': (3, 2), 'labelled': (3, 0), 'owners': (3, 0)}
 MIXED_WINDOWS = 4
 MIXED_QUICK_KEYS = 100000
 MIXED_PAGE_KINDS = 4
+
+
+def ship_estimate(s):
+    start = 2 * PLANNING['container_start']
+    fill = s['ship_writes'] * (PLANNING['fsync_write'] / 100 + PLANNING['write'])
+    followed = 3 * start + 3 * fill + 2 * len(s['ship_rates'].split(',')) * (s['ship_seconds'] + 3)
+    return SHIP_CONFIGS * (s['ship_repetitions'] * followed + s['ship_loss_rounds'] * (start + 2 * s['ship_loss_seconds']))
 
 
 def mixed_estimate(s, before):
@@ -680,10 +691,11 @@ class Plan:
 
     def persistence(self):
         s = self.s
-        estimate = s['append_repetitions'] * 2 * (PLANNING['server_start'] + s['append_writes'] * PLANNING['fsync_write'] / 10
+        configs = 9
+        estimate = s['append_repetitions'] * configs * (PLANNING['server_start'] + s['append_writes'] * PLANNING['fsync_write'] / 10
                                                   + s['latency_samples'] * PLANNING['fsync_write'])
         self.wrapped('aof-append', 'persistence', [*self.py, 'bench/persist/aof_append.py', '--server', self.bin['eski'], '--cpu', self.server,
-                                                   '--port', self.port, '--modes', 'off', '--encryption', 'off', '--fsync', 'always',
+                                                   '--port', self.port, '--modes', 'off,labels,owners', '--encryption', 'off,on', '--fsync', 'always',
                                                    '--size', 'custom', '--writes', s['append_writes'], '--latency-samples', s['latency_samples'],
                                                    '--work-dir', '{new}', '--out', '{json}'],
                      estimate, repeat=s['append_repetitions'], collect=('result.json',))
@@ -700,14 +712,22 @@ class Plan:
         estimate = s['engine_repetitions'] * 3 * (5 * PLANNING['container_start'] + s['engine_keys'] * PLANNING['write'] * 3
                                                    + s['engine_writes'] * (PLANNING['fsync_write'] / 10 + PLANNING['write']))
         self.wrapped('persistence-engines', 'persistence', driver, estimate, collect=('run/summary.json',), needs=('redis', 'valkey'))
-        estimate = s['mirror_rounds'] * 2 * (PLANNING['server_start'] + s['mirror_writes'] * PLANNING['fsync_write'] / 10
+        before = ['--before', self.earlier_binary(self.earlier['scoped-log'])] if 'scoped-log' in self.earlier else []
+        estimate = s['mirror_rounds'] * (8 if before else 6) * (PLANNING['server_start'] + s['mirror_writes'] * PLANNING['fsync_write'] / 10
                                              + s['latency_samples'] * PLANNING['fsync_write'])
         self.wrapped('change-log-append', 'change-log', [*self.py, 'bench/persist/aof_append.py', '--server', self.bin['eski'], '--cpu', self.server,
                                                          '--port', self.port + 4, '--size', 'custom', '--writes', s['mirror_writes'], '--fsync', 'always',
                                                          '--change-log-reader', self.bin['eski-change-log'], '--mirror-rounds', s['mirror_rounds'],
+                                                         '--mirror-modes', 'off,labels,owners', *before,
                                                          '--latency-samples', s['latency_samples'],
                                                          '--work-dir', '{new}', '--out', '{json}'],
                      estimate, collect=('result.json',))
+        if cpu_count(self.client) >= SHIP_CLIENT_CPUS:
+            driver = [*self.py, 'bench/persist/ship_bench.py', '--server', self.bin['eski'], '--reader', self.bin['eski-change-log'], '--server-cpus', self.server,
+                      '--client-cpus', self.client, '--port', self.port, '--out', '{dir}/run', '--writes', s['ship_writes'], '--rates', s['ship_rates'],
+                      '--seconds', s['ship_seconds'], '--repetitions', s['ship_repetitions'], '--loss-rounds', s['ship_loss_rounds'],
+                      '--loss-seconds', s['ship_loss_seconds']]
+            self.wrapped('change-log-ship', 'change-log', driver, ship_estimate(s), collect=('run/summary.json',))
 
     def access(self):
         s = self.s
@@ -853,7 +873,10 @@ def findings(context):
             found.append(dict(steps=['stock-multicore-%d' % level] + (['search-mixed'] if level == 2 else []), finding=reason))
     given = context.get('earlier') or {}
     if context['profile'] != 'match':
-        for name, step in (('search-workers', 'search-mixed'),):
+        if cpu_count(context['client_cpus']) < SHIP_CLIENT_CPUS:
+            found.append(dict(steps=['change-log-ship'], finding='the writers, the tools, the standby and the sampler need a client CPU each, four in all, so the '
+                                                                 'step is not planned here'))
+        for name, step in (('search-workers', 'search-mixed'), ('scoped-log', 'change-log-append')):
             if name not in given:
                 found.append(dict(steps=[step], finding='no engine from before the change was given with --earlier %s=DIR, so the step has no row for it' % name))
     if reference_paths(context):
