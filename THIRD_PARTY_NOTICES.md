@@ -1699,3 +1699,4 @@ The client libraries and the MCP server depend on the projects below. Their code
 | --- | --- | --- |
 | Python client | redis-py | MIT |
 | TypeScript client | node-redis | MIT |
+| Go client | go-redis | BSD 2-Clause |
