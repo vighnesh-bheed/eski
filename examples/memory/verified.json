@@ -1,0 +1,605 @@
+{
+ "title": "Private memory next to shared knowledge",
+ "scenes": [
+  {
+   "number": 0,
+   "title": "One index for everybody",
+   "text": "The curator creates one search index. Its definition is shared; what a search finds through it depends on who asks.",
+   "results": []
+  },
+  {
+   "number": 1,
+   "title": "Alice stores a private refund ticket",
+   "text": "The application writes it for the owner alice. Nobody else can read it.",
+   "results": [
+    {
+     "scope": {
+      "label": "INTERNAL",
+      "owner": "alice"
+     },
+     "call": "provenance",
+     "input": {
+      "key": "support:ticket"
+     },
+     "name": "ticket_provenance",
+     "output": {
+      "label": "INTERNAL",
+      "owner": "alice",
+      "shared": false
+     }
+    }
+   ]
+  },
+  {
+   "number": 2,
+   "title": "The curator publishes the refund policy",
+   "text": "It is shared with everybody and marked as vetted.",
+   "results": [
+    {
+     "scope": {
+      "label": "INTERNAL",
+      "trust": "VETTED"
+     },
+     "call": "provenance",
+     "input": {
+      "key": "support:policy"
+     },
+     "name": "policy_provenance",
+     "output": {
+      "label": "INTERNAL",
+      "trust": "VETTED",
+      "shared": true
+     }
+    }
+   ]
+  },
+  {
+   "number": 3,
+   "title": "Alice finds both with one search",
+   "text": "Words and meaning are ranked together, over the private data of Alice and the shared data.",
+   "results": [
+    {
+     "scope": {
+      "label": "INTERNAL",
+      "owner": "alice"
+     },
+     "call": "index.hybrid",
+     "input": {
+      "index": "idx:support",
+      "text": "refund lamp",
+      "field": "embedding",
+      "vector": [
+       1.0,
+       0.0
+      ],
+      "count": 5
+     },
+     "name": "alice_hybrid",
+     "output": {
+      "total": 2,
+      "hits": [
+       {
+        "key": "support:ticket",
+        "fields": {
+         "text": "Refund ticket: refund for the blue lamp",
+         "kind": "ticket",
+         "embedding": [
+          0.8,
+          0.6
+         ]
+        },
+        "score": 0.0327868852459
+       },
+       {
+        "key": "support:policy",
+        "fields": {
+         "text": "Refund policy: we refund broken goods within thirty days",
+         "kind": "policy",
+         "embedding": [
+          0.6,
+          0.8
+         ]
+        },
+        "score": 0.0322580645161
+       }
+      ]
+     }
+    },
+    {
+     "scope": {
+      "label": "INTERNAL",
+      "owner": "alice"
+     },
+     "call": "index.text",
+     "input": {
+      "index": "idx:support",
+      "text": "refund lamp"
+     },
+     "name": "alice_text",
+     "output": {
+      "total": 2,
+      "hits": [
+       {
+        "key": "support:ticket",
+        "fields": {
+         "text": "Refund ticket: refund for the blue lamp",
+         "kind": "ticket",
+         "embedding": [
+          0.8,
+          0.6
+         ]
+        },
+        "score": 1.0574845319794697
+       },
+       {
+        "key": "support:policy",
+        "fields": {
+         "text": "Refund policy: we refund broken goods within thirty days",
+         "kind": "policy",
+         "embedding": [
+          0.6,
+          0.8
+         ]
+        },
+        "score": 0.23204561888081793
+       }
+      ]
+     }
+    },
+    {
+     "scope": {
+      "label": "INTERNAL",
+      "owner": "alice"
+     },
+     "call": "index.nearest",
+     "input": {
+      "index": "idx:support",
+      "field": "embedding",
+      "vector": [
+       1.0,
+       0.0
+      ],
+      "count": 5
+     },
+     "name": "alice_nearest",
+     "output": {
+      "total": 2,
+      "hits": [
+       {
+        "key": "support:ticket",
+        "fields": {
+         "text": "Refund ticket: refund for the blue lamp",
+         "kind": "ticket",
+         "embedding": [
+          0.8,
+          0.6
+         ]
+        },
+        "distance": 0.199999988079
+       },
+       {
+        "key": "support:policy",
+        "fields": {
+         "text": "Refund policy: we refund broken goods within thirty days",
+         "kind": "policy",
+         "embedding": [
+          0.6,
+          0.8
+         ]
+        },
+        "distance": 0.399999976158
+       }
+      ]
+     }
+    },
+    {
+     "scope": {
+      "label": "INTERNAL",
+      "owner": "alice"
+     },
+     "call": "DBSIZE",
+     "name": "alice_keys",
+     "output": 2
+    }
+   ]
+  },
+  {
+   "number": 4,
+   "title": "A search for vetted entries returns the policy only",
+   "text": "The trust level is part of the scope. The ticket is not filtered out of the reply; it does not take part.",
+   "results": [
+    {
+     "scope": {
+      "label": "INTERNAL",
+      "trust": "VETTED",
+      "owner": "alice"
+     },
+     "call": "index.hybrid",
+     "input": {
+      "index": "idx:support",
+      "text": "refund lamp",
+      "field": "embedding",
+      "vector": [
+       1.0,
+       0.0
+      ],
+      "count": 5
+     },
+     "name": "alice_vetted",
+     "output": {
+      "total": 1,
+      "hits": [
+       {
+        "key": "support:policy",
+        "fields": {
+         "text": "Refund policy: we refund broken goods within thirty days",
+         "kind": "policy",
+         "embedding": [
+          0.6,
+          0.8
+         ]
+        },
+        "score": 0.0327868852459
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "number": 5,
+   "title": "Bob stores 1,000 private documents that match the same search",
+   "text": "They use the same words and lie closer to the query than anything Alice can see.",
+   "results": [
+    {
+     "scope": {
+      "label": "INTERNAL",
+      "owner": "bob"
+     },
+     "call": "index.text",
+     "input": {
+      "index": "idx:support",
+      "text": "refund lamp",
+      "count": 1
+     },
+     "name": "bob_text",
+     "output": {
+      "total": 1001,
+      "hits": [
+       {
+        "key": "support:bob:1",
+        "fields": {
+         "text": "Refund ticket 1: refund for a lamp, refund lamp",
+         "kind": "ticket",
+         "embedding": [
+          1.0,
+          0.0
+         ]
+        },
+        "score": 0.0028444804976393884
+       }
+      ]
+     }
+    },
+    {
+     "scope": {
+      "label": "INTERNAL",
+      "owner": "bob"
+     },
+     "call": "DBSIZE",
+     "name": "bob_keys",
+     "output": 1001
+    }
+   ]
+  },
+  {
+   "number": 6,
+   "title": "Nothing changes for Alice",
+   "text": "The counts, the ranking and every score are the same as before.",
+   "results": [
+    {
+     "scope": {
+      "label": "INTERNAL",
+      "owner": "alice"
+     },
+     "call": "index.hybrid",
+     "input": {
+      "index": "idx:support",
+      "text": "refund lamp",
+      "field": "embedding",
+      "vector": [
+       1.0,
+       0.0
+      ],
+      "count": 5
+     },
+     "name": "alice_hybrid_again",
+     "output": {
+      "total": 2,
+      "hits": [
+       {
+        "key": "support:ticket",
+        "fields": {
+         "text": "Refund ticket: refund for the blue lamp",
+         "kind": "ticket",
+         "embedding": [
+          0.8,
+          0.6
+         ]
+        },
+        "score": 0.0327868852459
+       },
+       {
+        "key": "support:policy",
+        "fields": {
+         "text": "Refund policy: we refund broken goods within thirty days",
+         "kind": "policy",
+         "embedding": [
+          0.6,
+          0.8
+         ]
+        },
+        "score": 0.0322580645161
+       }
+      ]
+     }
+    },
+    {
+     "scope": {
+      "label": "INTERNAL",
+      "owner": "alice"
+     },
+     "call": "index.text",
+     "input": {
+      "index": "idx:support",
+      "text": "refund lamp"
+     },
+     "name": "alice_text_again",
+     "output": {
+      "total": 2,
+      "hits": [
+       {
+        "key": "support:ticket",
+        "fields": {
+         "text": "Refund ticket: refund for the blue lamp",
+         "kind": "ticket",
+         "embedding": [
+          0.8,
+          0.6
+         ]
+        },
+        "score": 1.0574845319794697
+       },
+       {
+        "key": "support:policy",
+        "fields": {
+         "text": "Refund policy: we refund broken goods within thirty days",
+         "kind": "policy",
+         "embedding": [
+          0.6,
+          0.8
+         ]
+        },
+        "score": 0.23204561888081793
+       }
+      ]
+     }
+    },
+    {
+     "scope": {
+      "label": "INTERNAL",
+      "owner": "alice"
+     },
+     "call": "index.nearest",
+     "input": {
+      "index": "idx:support",
+      "field": "embedding",
+      "vector": [
+       1.0,
+       0.0
+      ],
+      "count": 5
+     },
+     "name": "alice_nearest_again",
+     "output": {
+      "total": 2,
+      "hits": [
+       {
+        "key": "support:ticket",
+        "fields": {
+         "text": "Refund ticket: refund for the blue lamp",
+         "kind": "ticket",
+         "embedding": [
+          0.8,
+          0.6
+         ]
+        },
+        "distance": 0.199999988079
+       },
+       {
+        "key": "support:policy",
+        "fields": {
+         "text": "Refund policy: we refund broken goods within thirty days",
+         "kind": "policy",
+         "embedding": [
+          0.6,
+          0.8
+         ]
+        },
+        "distance": 0.399999976158
+       }
+      ]
+     }
+    },
+    {
+     "scope": {
+      "label": "INTERNAL",
+      "owner": "alice"
+     },
+     "call": "DBSIZE",
+     "name": "alice_keys_again",
+     "output": 2
+    }
+   ]
+  },
+  {
+   "number": 7,
+   "title": "Concurrent requests on one connection pool stay apart",
+   "text": "Six users write and read the same key names at the same time through one login. Each reads back only what that user wrote.",
+   "results": []
+  },
+  {
+   "number": 8,
+   "title": "A missing or conflicting scope is refused",
+   "text": "A request that names nobody fails, a nested scope cannot switch to another user, and a command cannot carry its own scope.",
+   "results": [
+    {
+     "scope": null,
+     "call": "GET support:ticket",
+     "error": "scope_missing"
+    },
+    {
+     "scope": {
+      "label": "INTERNAL",
+      "owner": "alice"
+     },
+     "call": "enter",
+     "error": "scope_conflict"
+    },
+    {
+     "scope": {
+      "label": "INTERNAL",
+      "owner": "alice"
+     },
+     "call": "LABEL AS INTERNAL OWNER bob GET support:bob:1",
+     "error": "command_refused"
+    }
+   ]
+  },
+  {
+   "number": 9,
+   "title": "The operator forgets Alice",
+   "text": "This takes separate credentials. One command removes everything the owner has.",
+   "results": [
+    {
+     "scope": null,
+     "call": "forget_owner",
+     "input": {
+      "owner": "alice"
+     },
+     "name": "forgotten",
+     "output": {
+      "keys": 1
+     }
+    }
+   ]
+  },
+  {
+   "number": 10,
+   "title": "After a restart Alice is gone; Bob and the shared policy remain",
+   "text": "The server starts again from its log. The ticket does not come back.",
+   "results": [
+    {
+     "scope": {
+      "label": "INTERNAL",
+      "owner": "alice"
+     },
+     "call": "index.hybrid",
+     "input": {
+      "index": "idx:support",
+      "text": "refund lamp",
+      "field": "embedding",
+      "vector": [
+       1.0,
+       0.0
+      ],
+      "count": 5
+     },
+     "name": "alice_after_restart",
+     "output": {
+      "total": 1,
+      "hits": [
+       {
+        "key": "support:policy",
+        "fields": {
+         "text": "Refund policy: we refund broken goods within thirty days",
+         "kind": "policy",
+         "embedding": [
+          0.6,
+          0.8
+         ]
+        },
+        "score": 0.0327868852459
+       }
+      ]
+     }
+    },
+    {
+     "scope": {
+      "label": "INTERNAL",
+      "owner": "bob"
+     },
+     "call": "index.text",
+     "input": {
+      "index": "idx:support",
+      "text": "refund lamp",
+      "count": 1
+     },
+     "name": "bob_after_restart",
+     "output": {
+      "total": 1001,
+      "hits": [
+       {
+        "key": "support:bob:1",
+        "fields": {
+         "text": "Refund ticket 1: refund for a lamp, refund lamp",
+         "kind": "ticket",
+         "embedding": [
+          1.0,
+          0.0
+         ]
+        },
+        "score": 0.0028444804976393884
+       }
+      ]
+     }
+    },
+    {
+     "scope": {
+      "label": "INTERNAL",
+      "owner": "bob"
+     },
+     "call": "DBSIZE",
+     "name": "bob_keys_after_restart",
+     "output": 1001
+    }
+   ]
+  }
+ ],
+ "identical": [
+  [
+   "alice_hybrid",
+   "alice_hybrid_again"
+  ],
+  [
+   "alice_text",
+   "alice_text_again"
+  ],
+  [
+   "alice_nearest",
+   "alice_nearest_again"
+  ],
+  [
+   "alice_keys",
+   "alice_keys_again"
+  ],
+  [
+   "bob_text",
+   "bob_after_restart"
+  ],
+  [
+   "bob_keys",
+   "bob_keys_after_restart"
+  ]
+ ]
+}
