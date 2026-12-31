@@ -5,6 +5,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 UV_VERSION="0.12.19"
 CLIENT_PYTHON="3.12.14"
 VECTORDB_ENV=".build/vectordb/venv"
+ANN_ENV=".build/ann/venv"
 CHANGED=0
 
 usage() {
@@ -16,7 +17,8 @@ Prepares a Debian 13 host (Ubuntu 24.04 is checked too) for tools/rented_run.py.
   system USER   as root: installs the packages the build, the suites and the
                 benchmark harness call, starts Docker and lets USER use it
   user [WORK]   as the operator: the pinned Odin build, the Lua and diagnostics
-                archives, the two client environments, the archives the
+                archives, the two client environments, the environment of the
+                public vector benchmark harness, the archives the
                 baseline plan reads, every image by digest and the conformance
                 archives, fetched and verified, then the data of the
                 vector-databases step, prepared once its pins are filled; WORK
@@ -224,15 +226,13 @@ part_downloads() {
 	done < <(python3 -IB "$ROOT/tools/rented_run.py" downloads)
 }
 
-vectordb_env() {
-	local work="$1" uv env lock
+locked_env() {
+	local work="$1" title="$2" env="$ROOT/$3" lock="$ROOT/$4" uv
 	uv="$work/uv/bin/uv"
-	env="$ROOT/$VECTORDB_ENV"
-	lock="$ROOT/bench/vectordb/requirements.txt"
 	[ -x "$uv" ] || die "uv is missing at $uv; run tools/host_setup.sh user first"
 	if [ -x "$env/bin/python" ] && "$env/bin/python" -I -c 'import platform,sys; sys.exit(platform.python_version() != sys.argv[1])' "$CLIENT_PYTHON" &&
 		[ "$("$uv" pip freeze --python "$env/bin/python" 2>/dev/null | LC_ALL=C sort)" = "$(LC_ALL=C sort "$lock")" ]; then
-		kept "vector dataset environment matches its lock file"
+		kept "$title environment matches its lock file"
 		return
 	fi
 	rm -rf "$env"
@@ -240,8 +240,16 @@ vectordb_env() {
 	"$uv" venv --quiet --python "$CLIENT_PYTHON" "$env"
 	"$uv" pip sync --quiet --python "$env/bin/python" "$lock"
 	[ "$("$uv" pip freeze --python "$env/bin/python" | LC_ALL=C sort)" = "$(LC_ALL=C sort "$lock")" ] ||
-		die "the vector dataset environment does not match its lock file"
-	changed "vector dataset environment at $env (CPython $CLIENT_PYTHON, every package at its locked version)"
+		die "the $title environment does not match its lock file"
+	changed "$title environment at $env (CPython $CLIENT_PYTHON, every package at its locked version)"
+}
+
+vectordb_env() {
+	locked_env "$1" "vector dataset" "$VECTORDB_ENV" bench/vectordb/requirements.txt
+}
+
+part_ann() {
+	locked_env "$1" "vector benchmark harness" "$ANN_ENV" bench/ann/requirements.txt
 }
 
 part_vectordb() {
@@ -314,6 +322,7 @@ part_user() {
 		part_images
 		part_caches "$work"
 	fi
+	part_ann "$work"
 	part_vectordb "$work"
 	say "client interpreters: --modern-python $work/clients/modern/bin/python --llama-python $work/clients/llama/bin/python"
 }

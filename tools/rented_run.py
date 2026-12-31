@@ -41,6 +41,8 @@ PLAN_IMAGES = ('redis', 'valkey', 'dragonfly', 'memtier', 'redis-search', 'qdran
 VECTORDB = 'bench/vectordb/dataset.py'
 VECTORDB_STEP = 'vector-databases'
 VECTORDB_DATA = '.build/vectordb'
+ANN_STEP = 'ann-benchmarks'
+ANN_PYTHON = '.build/ann/venv/bin/python'
 ODIN_VERSION = 'dev-2026-10-nightly:84bc3fc'
 CLANG_MAJORS = (18, 22)
 SMOKE_REDIS = 'docker.io/library/redis:7.4.11@sha256:44960b3100c48159a66d28c18b0588c193492e25f7551d60e51dd464fc3eca5b'
@@ -323,6 +325,13 @@ def vectordb_findings():
         problems = [f'bench/vectordb/pins.json cannot be read: {error}']
     return [{'steps': [VECTORDB_STEP], 'finding': f'{problem}; tools/host_setup.sh vectordb-pin fills the pins, tools/host_setup.sh user '
                                                  'prepares the data, and without them this step fails with that reason'} for problem in problems]
+
+
+def ann_findings():
+    if (ROOT / ANN_PYTHON).exists():
+        return []
+    return [{'steps': [ANN_STEP], 'finding': f'{ANN_PYTHON} is missing; tools/host_setup.sh user makes this environment from bench/ann/requirements.txt, '
+                                             'and without it this step fails'}]
 
 
 def image_names():
@@ -674,6 +683,8 @@ def preflight(args):
                                                                      ready['settings']['stock_limits'], sizes))
         if any(step['name'] == VECTORDB_STEP for step in steps):
             ready['plan_findings'] += vectordb_findings()
+        if any(step['name'] == ANN_STEP for step in steps):
+            ready['plan_findings'] += ann_findings()
         traces = [step['name'] for step in steps if step['area'] == 'trace']
         if traces:
             ready['call_graphs'] = call_graph_probe()

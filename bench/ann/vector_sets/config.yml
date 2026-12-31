@@ -1,0 +1,18 @@
+{
+ "float": {
+  "angular": [
+   {
+    "constructor": "VectorSets",
+    "disabled": false,
+    "docker_tag": "ann-benchmarks-vector-sets",
+    "module": "ann_benchmarks.algorithms.vector_sets",
+    "name": "vector-sets",
+    "run_groups": {
+     "NOQUANT": {"args": ["NOQUANT", 16, 200], "query_args": [[10, 20, 40, 80, 120, 200, 400, 600, 800]]},
+     "Q8": {"args": ["Q8", 16, 200], "query_args": [[10, 20, 40, 80, 120, 200, 400, 600, 800]]},
+     "BIN": {"args": ["BIN", 16, 200], "query_args": [[10, 20, 40, 80, 120, 200, 400, 600, 800]]}
+    }
+   }
+  ]
+ }
+}

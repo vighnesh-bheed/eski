@@ -497,6 +497,7 @@ class PlanTests(unittest.TestCase):
         digest = re.search(r'^SPEC_SHA256="([^"]+)"$', text, re.MULTILINE)[1]
         exam = (ROOT / 'bench/stock_exam.py').read_text()
         pins = (ROOT / baseline.VECTORDB_PINS).read_text()
+        annb = (ROOT / baseline.ANN_PINS).read_text()
         names = {row['name'] for row in self.plans['full']}
         self.assertTrue(baseline.DOWNLOADS)
         for row in baseline.DOWNLOADS:
@@ -506,6 +507,10 @@ class PlanTests(unittest.TestCase):
             if baseline.VECTORDB_STEP in row['steps']:
                 self.assertIn(row['sha256'], pins)
                 self.assertTrue(row['url'].startswith('https://huggingface.co/datasets/'))
+                continue
+            if baseline.ANN_STEP in row['steps']:
+                self.assertIn(row['sha256'], annb)
+                self.assertIn(row['url'], annb)
                 continue
             self.assertIn(row['sha256'], exam)
             self.assertIn(row['url'], exam)

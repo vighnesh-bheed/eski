@@ -1,0 +1,45 @@
+{
+ "schema": "eski-ann-benchmarks-pins-v1",
+ "harness": {
+  "title": "ann-benchmarks",
+  "repository": "erikbern/ann-benchmarks",
+  "revision": "2e081ad32c1eccab72dcb739ad886c310b90f715",
+  "url": "https://github.com/erikbern/ann-benchmarks/archive/2e081ad32c1eccab72dcb739ad886c310b90f715.tar.gz",
+  "local": "ann-benchmarks-2e081ad32c1eccab72dcb739ad886c310b90f715.tar.gz",
+  "bytes": 2279438,
+  "sha256": "3864d7fbcf63ae08acdb68282fad51691d70b9d2d60ff0bce14ff3173ecca5b7",
+  "licence": "MIT"
+ },
+ "datasets": {
+  "glove-100-angular": {
+   "title": "GloVe word vectors trained on Twitter, 100 dimensions, as split by ann-benchmarks",
+   "url": "https://ann-benchmarks.com/glove-100-angular.hdf5",
+   "local": "glove-100-angular.hdf5",
+   "bytes": 485413888,
+   "sha256": "544af1d5e84e112cd4749571dcfd8ca109818a572f850af75a3a09e093a953c4",
+   "distance": "angular",
+   "rows": 1183514,
+   "dim": 100,
+   "queries": 10000,
+   "zero_rows": 0,
+   "zero_queries": 0,
+   "licence": "source vectors under the Public Domain Dedication and License; no licence stated for the HDF5 file",
+   "use": "measurement only on the measuring host; never redistributed and never committed"
+  },
+  "nytimes-256-angular": {
+   "title": "NYTimes articles as bags of words, projected to 256 dimensions and split by ann-benchmarks",
+   "url": "https://ann-benchmarks.com/nytimes-256-angular.hdf5",
+   "local": "nytimes-256-angular.hdf5",
+   "bytes": 315208288,
+   "sha256": "6ad5d2cde6d6a6f21528d541901304ebfd40885d6ce6afae37bccbe278254a93",
+   "distance": "angular",
+   "rows": 290000,
+   "dim": 256,
+   "queries": 10000,
+   "zero_rows": 239,
+   "zero_queries": 9,
+   "licence": "source counts under CC BY 4.0 (UCI Bag of Words); no licence stated for the HDF5 file",
+   "use": "measurement only on the measuring host; never redistributed and never committed"
+  }
+ }
+}

@@ -25,6 +25,12 @@ VECTORDB_DATA = '.build/vectordb'
 VECTORDB_DIM = 1536
 VECTORDB_ENGINES = 6
 VECTORDB_ESKI_ENGINES = 2
+ANN_STEP = 'ann-benchmarks'
+ANN_DRIVER = 'bench/ann/run.py'
+ANN_PINS = 'bench/ann/pins.json'
+ANN_PYTHON = '.build/ann/venv/bin/python'
+ANN_CASES = 6
+ANN_EF_TOTAL = 2270
 
 
 def vectordb_module():
@@ -42,11 +48,21 @@ def vectordb_downloads():
         return ()
 
 
+def ann_pins():
+    return json.loads((Path(__file__).resolve().parent / 'ann/pins.json').read_text())
+
+
+def ann_downloads():
+    pins = ann_pins()
+    return tuple(dict(name=row['title'], steps=(ANN_STEP,), path='.build/downloads/' + row['local'], url=row['url'], sha256=row['sha256'])
+                 for row in [pins['harness'], *pins['datasets'].values()])
+
+
 DOWNLOADS = (
     dict(name='Redis benchmarks specification v0.3.46', steps=('stock-spec',), path=SPEC_ARCHIVE,
          url='https://github.com/redis/redis-benchmarks-specification/archive/refs/tags/v0.3.46.tar.gz',
          sha256='763f7dd9d453050c0cebe174437e244eeaf9a185e64de18f70bad20ed07e0ca0'),
-) + vectordb_downloads()
+) + vectordb_downloads() + ann_downloads()
 RUNNER = 'bench/baseline_run.py'
 RESERVED = ('functional', 'virtual', 'native', 'change-log-probe', 'search-json-probe', 'lua-build', 'diagnostics-build', 'release-build',
             'debug-build', 'simulation-build', 'change-log-build', 'bundle', 'bin', 'inputs', 'summary', 'rented-run', 'SHA256SUMS')
@@ -61,7 +77,7 @@ MATCH_REPEATED = ('exam_repetitions', 'multicore_repetitions', 'spec_repetitions
                   'engine_repetitions', 'vdb_repetitions')
 MATCH_STEPS = ('stock-image', 'stock-exam', 'stock-multicore-2', 'stock-multicore-4', 'stock-spec', 'stock-fill', 'search-hash',
                'search-json-fields', 'full-text', 'vector-search', 'hybrid', 'aggregate', 'json-commands', 'search-json', 'search-by-design',
-               'vector-sets', VECTORDB_STEP, 'persistence-engines', 'internal-store', 'internal-hash-resize', 'internal-set-resize',
+               'vector-sets', ANN_STEP, VECTORDB_STEP, 'persistence-engines', 'internal-store', 'internal-hash-resize', 'internal-set-resize',
                'internal-zset-resize', 'internal-sort')
 CALIBRATION_STEP = 'match-calibration'
 CHECK_STOCK_REPETITIONS = 2
@@ -126,7 +142,8 @@ SIZES = {
         floor_rounds=8, floor_seconds=20, floor_warmup=5, floor_workloads=7,
         simulation_repetitions=3, trace_seconds=30, trace_scale=1, multicore_repetitions=4, calibration_repetitions=3,
         fixed_rate_repetitions=2, fixed_rate_seconds=20, fixed_rate_warmup=5, fixed_rate_workloads=8, multicore_fixed_rate_repetitions=2,
-        search_sustained_seconds=60, mixed_documents=50000, mixed_requests=300, mixed_seconds=20, mixed_warmup=3, mixed_page_seconds=5, mixed_repetitions=3),
+        search_sustained_seconds=60, mixed_documents=50000, mixed_requests=300, mixed_seconds=20, mixed_warmup=3, mixed_page_seconds=5, mixed_repetitions=3,
+        ann_runs=3, ann_repetitions=2),
     'rehearsal': dict(
         exam_repetitions=1, exam_test_seconds=2, exam_warmup_seconds=1, exam_keys=2000, exam_idle_watch=3, exam_case_overhead=8,
         exam_workloads=2, spec_repetitions=1, spec_test_seconds=2, spec_case_limit=1, spec_groups=2, spec_max_groups=2,
@@ -147,13 +164,14 @@ SIZES = {
         floor_rounds=2, floor_seconds=2, floor_warmup=1, floor_workloads=2,
         simulation_repetitions=2, trace_seconds=5, trace_scale=0, multicore_repetitions=1, calibration_repetitions=1,
         fixed_rate_repetitions=1, fixed_rate_seconds=1, fixed_rate_warmup=1, fixed_rate_workloads=1, multicore_fixed_rate_repetitions=0,
-        search_sustained_seconds=1, mixed_documents=1500, mixed_requests=30, mixed_seconds=1, mixed_warmup=1, mixed_page_seconds=0.2, mixed_repetitions=1),
+        search_sustained_seconds=1, mixed_documents=1500, mixed_requests=30, mixed_seconds=1, mixed_warmup=1, mixed_page_seconds=0.2, mixed_repetitions=1,
+        ann_runs=1, ann_repetitions=1),
 }
 
 PLANNING = dict(server_start=2, container_start=3, odin_package_build=60, odin_tree_build=150, search_request=0.002, json_request=0.0005,
                 vset_request=0.001, load_per_document=0.0001, vadd_per_element=0.0005, write=0.00002, fsync_write=0.002, case_overhead=13,
                 simulation_worker_step=0.00015, perf_report=15, image_build=30, vdb_build_per_vector=0.003, vdb_query_per_ef=0.00001,
-                vdb_exact_per_vector=0.0000003, vdb_encode_per_value=0.0000002, vdb_engine_start=8, vdb_dataset_check=30)
+                vdb_exact_per_vector=0.0000003, vdb_encode_per_value=0.0000002, vdb_engine_start=8, vdb_dataset_check=30, ann_insertion_factor=2.25, ann_query_per_ef=0.000004, ann_overhead=100, ann_verify=60)
 SUSTAINED_AREAS = ('json',)
 FIXED_RATES = 2
 SUSTAINED_OVERHEAD = 2
@@ -305,6 +323,14 @@ def vectordb_estimate(s, engines, dim=VECTORDB_DIM):
     case = s['vdb_rest'] + s['vdb_gate_stable'] + PLANNING['vdb_engine_start'] + build + exact + warm + sweep
     encode = s['vdb_vectors'] * dim * PLANNING['vdb_encode_per_value'] if engines > VECTORDB_ESKI_ENGINES else 0
     return PLANNING['vdb_dataset_check'] + s['vdb_repetitions'] * (engines * case + encode)
+
+
+def ann_estimate(s, verify):
+    if verify:
+        return PLANNING['ann_verify']
+    case = sum(row['rows'] * row['dim'] / 128 * PLANNING['vadd_per_element'] * PLANNING['ann_insertion_factor']
+               + s['ann_runs'] * row['queries'] * ANN_EF_TOTAL * PLANNING['ann_query_per_ef'] + PLANNING['ann_overhead'] for row in ann_pins()['datasets'].values())
+    return ANN_CASES * s['ann_repetitions'] * case
 
 
 def shared_reader():
@@ -631,6 +657,14 @@ class Plan:
                                                    '--rounds', s['graph_rounds'], '--work-dir', '{new}', '--out', '{json}'],
                      estimate, repeat=s['graph_repetitions'], collect=('result.json',))
 
+    def ann_benchmarks(self):
+        s = self.s
+        verify = self.tool_profile == 'rehearsal'
+        driver = [ANN_PYTHON, '-IB', ANN_DRIVER, '--eski-image-result', self.eski_image, '--image', self.images['redis-search'], '--server-cpus', self.server,
+                  '--client-cpus', self.client, '--port', self.port, '--out', '{dir}/run', '--runs', s['ann_runs'], '--repetitions', s['ann_repetitions'],
+                  '--server-memory', self.c['limits']['server_memory'], '--maxmemory', self.c['limits']['maxmemory'], *(['--verify-only'] if verify else [])]
+        self.wrapped(ANN_STEP, 'vector-sets', driver, ann_estimate(s, verify), collect=('run/summary.json',), needs=('redis-search',))
+
     def vector_databases(self):
         s = self.s
         engines = VECTORDB_ESKI_ENGINES if self.reused(VECTORDB_STEP) else VECTORDB_ENGINES
@@ -784,6 +818,7 @@ class Plan:
             self.stock()
             self.search()
             self.vector_sets()
+            self.ann_benchmarks()
             self.vector_databases()
             self.persistence()
             self.internal()
@@ -794,6 +829,7 @@ class Plan:
         self.search()
         self.mixed()
         self.vector_sets()
+        self.ann_benchmarks()
         self.vector_databases()
         self.persistence()
         self.access()
