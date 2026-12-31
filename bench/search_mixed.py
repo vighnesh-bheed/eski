@@ -94,6 +94,11 @@ def page_requests(corpus, seed, count):
     return found
 
 
+def search_redis(name, image, port, folder, cpus, maxmemory, options=()):
+    argv = ['redis-server', '--bind', '127.0.0.1', '--port', port, '--protected-mode', 'yes', '--save', '', '--appendonly', 'no', '--maxmemory', maxmemory, *options]
+    return Container(name, image, argv, port, folder, cpus=cpus, memory=os.environ.get(SERVER_MEMORY), tmpfs='/data:rw,size=64m')
+
+
 class Engine:
     def __init__(self, name, mode, args, folder):
         self.name, self.mode, self.spec, self.port = name, mode, ENGINES[name], args.port
@@ -103,10 +108,7 @@ class Engine:
                                  + MODES[mode]['args'], cpus=args.server_cpus)
         else:
             workers = ['--search-workers', self.spec['workers']] if self.spec['workers'] is not None else []
-            self.handle = Container('eski-mixed-%s-%d-%d' % (name, args.port, os.getpid()), args.image,
-                                    ['redis-server', '--bind', '127.0.0.1', '--port', args.port, '--protected-mode', 'yes', '--save', '', '--appendonly', 'no',
-                                     '--maxmemory', args.maxmemory, *workers], args.port, folder, cpus=args.server_cpus,
-                                    memory=os.environ.get(SERVER_MEMORY), tmpfs='/data:rw,size=64m')
+            self.handle = search_redis('eski-mixed-%s-%d-%d' % (name, args.port, os.getpid()), args.image, args.port, folder, args.server_cpus, args.maxmemory, workers)
         self.pid = self.handle.pid
 
     def prepare(self, corpus):
