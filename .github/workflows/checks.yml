@@ -1,0 +1,218 @@
+name: Checks
+on:
+  pull_request:
+    branches: [dev, stage, main]
+  push:
+    branches: [dev, stage, main]
+permissions:
+  contents: read
+concurrency:
+  group: checks-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+jobs:
+  repository:
+    name: Repository tools
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Policies and packaging
+        run: |
+          python3 -I .github/scripts/workflow_policy.py
+          python3 -I .github/tests/test_workflow_policy.py
+          python3 -I .github/tests/test_repository_policy.py
+          python3 -I test/container/test_check.py
+          python3 -I test/release/test_release.py
+          python3 -I sdk/contract/generate.py --check
+  engine:
+    name: Engine
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/toolchain
+      - name: Static checks
+        run: ./build.sh check
+      - name: Build
+        run: ./build.sh && ./bin/eski -v
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: engine
+          path: bin/eski
+          retention-days: 1
+          if-no-files-found: error
+  tables:
+    name: Generated tables
+    needs: engine
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/engine
+      - name: Compare
+        run: |
+          python3 -I test/readme_tables.py --check
+          python3 -I test/test_readme_tables.py
+  packages:
+    name: Package tests, part ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/toolchain
+      - name: Tests
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          items=$(bash test/run_packages.sh --list | awk -v part="$PART" '$1 == "debug" && n++ % 4 == part {print $2}' | paste -sd,)
+          test -n "$items"
+          bash test/run_packages.sh --only "$items"
+  python:
+    name: Python client on ${{ matrix.python }}
+    needs: engine
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        python: ["3.11", "3.14"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/engine
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install
+        run: python -m pip install -q ./sdk/python -r sdk/python/requirements-test.txt
+      - name: Lint and types
+        run: cd sdk/python && ruff check . && mypy
+      - name: Tests
+        run: python -I sdk/contract/harness.py --directory sdk/python -- python -m pytest -q
+      - name: Memory example
+        run: python examples/memory/run.py
+      - name: RedisVL and LangChain
+        if: matrix.python == '3.11'
+        run: |
+          python -m pip install -q -r sdk/python/requirements-frameworks.txt
+          python -I sdk/contract/harness.py --directory sdk/python -- python -m pytest -q tests/test_frameworks.py
+  typescript:
+    name: TypeScript client on ${{ matrix.node }}
+    needs: engine
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        node: ["22", "24"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/engine
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+          cache-dependency-path: sdk/typescript/package-lock.json
+      - name: Build
+        working-directory: sdk/typescript
+        run: npm ci --ignore-scripts --no-audit --no-fund && npm run build && npx tsc --noEmit -p tsconfig.json
+      - name: Tests
+        run: python3 -I sdk/contract/harness.py --directory sdk/typescript -- npm test
+      - name: Memory example
+        working-directory: sdk/typescript
+        run: python3 ../../examples/memory/run.py -- node --test test/contract.test.ts
+  go:
+    name: Go client
+    needs: engine
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/engine
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: sdk/go/go.mod
+          cache-dependency-path: sdk/go/go.sum
+      - name: Format and vet
+        working-directory: sdk/go
+        run: test -z "$(gofmt -l .)" && go vet . && go mod verify
+      - name: Tests
+        run: python3 -I sdk/contract/harness.py --directory sdk/go -- go test -race -count=1 .
+      - name: Memory example
+        working-directory: sdk/go
+        run: python3 ../../examples/memory/run.py -- go test -race -count=1 -run TestContract .
+  rust:
+    name: Rust client
+    needs: engine
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/engine
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cargo/registry
+          key: cargo-${{ hashFiles('sdk/rust/Cargo.lock') }}
+      - name: Format and lint
+        working-directory: sdk/rust
+        run: cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings
+      - name: Tests
+        run: python3 -I sdk/contract/harness.py --directory sdk/rust -- cargo test --locked -- --test-threads=1
+      - name: Memory example
+        working-directory: sdk/rust
+        run: python3 ../../examples/memory/run.py -- cargo test --locked --test contract
+      - name: Oldest supported compiler
+        working-directory: sdk/rust
+        run: rustup toolchain install 1.88.0 --profile minimal && cargo +1.88.0 check --locked --all-targets
+  mcp:
+    name: MCP server
+    needs: engine
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/engine
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.13"
+      - name: Install
+        run: python -m pip install -q ./sdk/python ./integrations/mcp -r sdk/python/requirements-test.txt
+      - name: Lint and types
+        run: cd integrations/mcp && ruff check . && mypy
+      - name: Tests
+        run: python -I sdk/contract/harness.py --directory integrations/mcp -- python -m pytest -q
+  image:
+    name: Container image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build
+        run: bash bench/image.sh --tag eski:check --revision "$GITHUB_SHA" --jobs 4
+      - name: Replace, restart and compare
+        run: python3 -I test/container/check.py --image eski:check
+      - name: Compose setups
+        run: |
+          python3 -I test/container/compose.py --image eski:check simple
+          python3 -I test/container/compose.py --image eski:check scoped
