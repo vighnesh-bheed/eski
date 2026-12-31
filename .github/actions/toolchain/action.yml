@@ -1,0 +1,14 @@
+name: Install the toolchain
+description: Installs the pinned compiler and the libraries the engine is built with.
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: ~/odin-archive
+        key: odin-${{ hashFiles('Dockerfile') }}
+    - shell: bash
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq --no-install-recommends clang libssl-dev libunwind-dev liblzma-dev
+        bash .github/scripts/install_odin.sh
