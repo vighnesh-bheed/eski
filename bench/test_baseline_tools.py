@@ -1,4 +1,5 @@
 import argparse
+import contextlib
 import io
 import itertools
 import json
@@ -1033,6 +1034,33 @@ class CalibrationTests(unittest.TestCase):
             (base / 'good/packages/candidate.json').write_text('{}')
             with self.assertRaisesRegex(ValueError, 'differs from the checksums'):
                 stock_image.candidate(base / 'good')
+
+    def test_an_earlier_engine_is_checked_against_its_own_record_and_not_against_this_checkout(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(stock_image, 'source_digest', lambda: 'd' * 64):
+            base = Path(folder)
+            record = stock_image.exported(self.candidate(base / 'good', source='f' * 64))
+            self.assertEqual((record['source_sha256'], record['binary_sha256']), ('f' * 64, 'c' * 64))
+            with self.assertRaisesRegex(ValueError, 'another image'):
+                stock_image.exported(self.candidate(base / 'image', named='sha256:' + 'f' * 64))
+            changed = self.candidate(base / 'changed')
+            with (changed / 'image/eski.tar').open('ab') as out:
+                out.write(b'x')
+            with self.assertRaisesRegex(ValueError, 'differs from the hash'):
+                stock_image.exported(changed)
+
+            def extract(record, target):
+                Path(target).write_bytes(b'earlier')
+            with mock.patch.object(stock_image, 'extract', extract), mock.patch.object(stock_image, 'loaded', lambda record: record['image_id']), \
+                    mock.patch.object(stock_image, 'finish', lambda result, out, version: 0), \
+                    mock.patch.object(stock_image.subprocess, 'run', lambda *args, **options: argparse.Namespace(returncode=0, stdout='v', stderr='')), \
+                    mock.patch.object(sys, 'argv', ['stock_image.py', '--earlier', str(base / 'good'), '--profile', 'full', '--out', str(base / 'out')]):
+                self.assertEqual(stock_image.main(), 0)
+            result = json.loads((base / 'out/result.json').read_text())
+            self.assertEqual((result['image_id'], result['earlier']['revision']), ('sha256:' + 'a' * 64, 'e' * 40))
+            self.assertEqual(result['native_sha256'], stock_image.sha(base / 'out/eski'))
+            with mock.patch.object(sys, 'argv', ['stock_image.py', '--profile', 'full', '--out', str(base / 'neither')]), \
+                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                stock_image.main()
 
     def test_a_measured_server_starts_only_from_an_image_that_holds_its_binary(self):
         with tempfile.TemporaryDirectory() as folder:

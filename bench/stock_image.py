@@ -35,6 +35,8 @@ DIFFERS = ('The image is an empty image that holds the qualified native release 
 
 CANDIDATE_DIFFERS = ('The image is the one of the release candidate, loaded from its archive and not built here. The binary the run qualified was '
                      'copied out of this image, so the correctness checks, a native row and the container row run the same machine code.')
+EARLIER_DIFFERS = ('The image holds the engine of an earlier commit, compiled by tools/earlier_engine.sh with the compiler, the flags and the libraries of '
+                   'the present Dockerfile, so it differs from the present engine by its sources alone.')
 IMAGE_ID = re.compile(r'sha256:[0-9a-f]{64}')
 
 
@@ -73,32 +75,38 @@ def source_digest():
     return subprocess.run(['bash', str(ROOT / 'tools/source_digest.sh')], capture_output=True, text=True, check=True, timeout=60).stdout.strip()
 
 
-def candidate(folder):
+def exported(folder):
     folder = Path(folder).resolve()
     image = json.loads((folder / 'image/image.json').read_text())
+    archive = folder / 'image' / Path(image['archive']['path']).name
+    if sha(archive) != image['archive']['sha256']:
+        raise ValueError('%s differs from the hash its record names' % archive.name)
+    ids = archive_ids(archive)
+    if image['image_id'] not in ids:
+        raise ValueError('the archive %s holds another image than %s' % (archive.name, image['image_id']))
+    return dict(path=str(folder), revision=image['source_revision'], source_sha256=image['source_sha256'], image_id=image['image_id'], image_ids=ids,
+                binary_sha256=image['binary']['sha256'], version=image['binary']['version'], archive=str(archive),
+                archive_sha256=image['archive']['sha256'], build=image['build'], image_size_bytes=image['image_size_bytes'])
+
+
+def candidate(folder):
+    folder = Path(folder).resolve()
     release = json.loads((folder / 'packages/candidate.json').read_text())
     for line in (folder / 'packages/SHA256SUMS').read_text().splitlines():
         value, name = line.split()
         if sha(folder / 'packages' / Path(name).name) != value:
             raise ValueError('%s differs from the checksums of the candidate' % name)
-    archive = folder / 'image' / Path(image['archive']['path']).name
-    if sha(archive) != image['archive']['sha256']:
-        raise ValueError('%s differs from the hash its record names' % archive.name)
-    ids = archive_ids(archive)
+    record = exported(folder)
     engine = release['engine']
-    checks = (('image', image['image_id'], engine['image_id']), ('binary', image['binary']['sha256'], engine['binary_sha256']),
-              ('source digest', image['source_sha256'], engine['source_sha256']), ('commit', image['source_revision'], release['revision']))
+    checks = (('image', record['image_id'], engine['image_id']), ('binary', record['binary_sha256'], engine['binary_sha256']),
+              ('source digest', record['source_sha256'], engine['source_sha256']), ('commit', record['revision'], release['revision']))
     for name, one, other in checks:
         if one != other:
             raise ValueError('the records of the candidate name two values for its %s: %s and %s' % (name, one, other))
-    if image['image_id'] not in ids:
-        raise ValueError('the archive %s holds another image than %s' % (archive.name, image['image_id']))
     here = source_digest()
-    if here != image['source_sha256']:
-        raise ValueError('the engine sources of this checkout (%s) are not those of the candidate (%s)' % (here, image['source_sha256']))
-    return dict(path=str(folder), revision=image['source_revision'], source_sha256=image['source_sha256'], image_id=image['image_id'], image_ids=ids,
-                binary_sha256=image['binary']['sha256'], version=image['binary']['version'], archive=str(archive),
-                archive_sha256=image['archive']['sha256'], build=image['build'], image_size_bytes=image['image_size_bytes'])
+    if here != record['source_sha256']:
+        raise ValueError('the engine sources of this checkout (%s) are not those of the candidate (%s)' % (here, record['source_sha256']))
+    return record
 
 
 def local_image(ids):
@@ -129,19 +137,18 @@ def loaded(record):
         done = subprocess.run(['docker', 'load', '--input', record['archive']], capture_output=True, text=True, timeout=600)
         image = local_image(record['image_ids']) if done.returncode == 0 else None
         if image is None:
-            raise ValueError('docker load gave no image of the candidate: %s' % (done.stderr or done.stdout).strip()[-300:])
+            raise ValueError('docker load gave no image of the archive: %s' % (done.stderr or done.stdout).strip()[-300:])
     return image
 
 
-def extract(folder, target):
-    record = candidate(folder)
+def extract(record, target):
     image = loaded(record)
     got = copy_binary(image, target)
     if got != record['binary_sha256']:
-        raise ValueError('the image holds the binary %s and the candidate names %s' % (got, record['binary_sha256']))
+        raise ValueError('the image holds the binary %s and its record names %s' % (got, record['binary_sha256']))
     version = subprocess.run([str(target), '-v'], capture_output=True, text=True, timeout=30).stdout.strip()
     if version != record['version']:
-        raise ValueError('the binary of the candidate prints %r on this host instead of %r' % (version, record['version']))
+        raise ValueError('the binary prints %r on this host instead of %r' % (version, record['version']))
     print('%s %s from image %s, commit %s' % (got, target, image, record['revision']))
 
 
@@ -221,29 +228,38 @@ def main():
     parser.add_argument('--tag', default=TAG)
     parser.add_argument('--profile', choices=('full', 'rehearsal'))
     parser.add_argument('--candidate', type=Path, help='directory written by tools/candidate.sh; its image is checked and used, and nothing is built')
+    parser.add_argument('--earlier', type=Path, help='directory written by tools/earlier_engine.sh; its image is checked and used, and its binary is '
+                        'copied to eski in the output directory')
     parser.add_argument('--extract', type=Path, help='only check the candidate and copy its binary to this file')
     args = parser.parse_args()
     if args.extract:
         if args.candidate is None:
             parser.error('--extract needs --candidate')
         try:
-            extract(args.candidate, args.extract)
+            extract(candidate(args.candidate), args.extract)
         except (OSError, ValueError, KeyError, TypeError, tarfile.TarError, subprocess.SubprocessError) as error:
             print('stock_image.py: %s' % error, file=sys.stderr)
             return 1
         return 0
-    if args.out is None or args.eski is None or args.profile is None:
-        parser.error('--out, --eski and --profile are required')
+    if args.out is None or args.profile is None or (args.eski is None) == (args.earlier is None):
+        parser.error('--out, --profile and one of --eski and --earlier are required')
     out = args.out.resolve()
     out.mkdir(parents=True)
+    if args.earlier:
+        args.eski = out / 'eski'
     result = dict(schema=SCHEMA, tag=args.tag, exit_code=1, native_binary=str(args.eski), started_at=time.time(), differs=DIFFERS,
-                  native_sha256=sha(args.eski) if args.eski.is_file() else None, profile=args.profile)
+                  profile=args.profile)
     try:
+        if args.earlier:
+            result['earlier'] = exported(args.earlier)
+            extract(result['earlier'], args.eski)
+        result['native_sha256'] = sha(args.eski)
         version = subprocess.run([str(args.eski), '-v'], capture_output=True, text=True, timeout=30).stdout.strip()
         result['native_version'] = version
-        if args.candidate:
-            result['candidate'] = candidate(args.candidate)
-            result.update(tag=None, differs=CANDIDATE_DIFFERS, image_id=loaded(result['candidate']))
+        if args.candidate or args.earlier:
+            if args.candidate:
+                result['candidate'] = candidate(args.candidate)
+            result.update(tag=None, differs=EARLIER_DIFFERS if args.earlier else CANDIDATE_DIFFERS, image_id=loaded(result.get('candidate') or result['earlier']))
             return finish(result, out, version)
         result['libraries'] = context(out, args.eski, version)
         command = ['docker', 'build', '--pull=false', '--network', 'none', '--tag', args.tag, '--iidfile', str(out / 'image.id'), str(out / 'context')]

@@ -30,7 +30,7 @@ PERSISTENCE_SCHEMA = 'eski-baseline-persistence-v1'
 VECTORDB_SCHEMA = 'eski-baseline-vector-databases-v1'
 UNREACHED = 'never reached recall'
 TRACE_OF = {'stock': 'trace-stock', 'memory': 'trace-stock', 'search-hash': 'trace-search', 'search-json': 'trace-search', 'full-text': 'trace-search',
-            'vector-search': 'trace-search', 'hybrid': 'trace-search', 'aggregate': 'trace-search', 'json': 'trace-json',
+            'vector-search': 'trace-search', 'hybrid': 'trace-search', 'aggregate': 'trace-search', 'mixed': 'trace-search', 'json': 'trace-json',
             'vector-sets': 'trace-vector-sets', 'persistence': 'trace-persistence'}
 STOCK_AREA = shared.STOCK_STEP
 TRACE_LINE = re.compile(r'^\s*(\d+(?:\.\d+)?)%\s+(\S+)\s+(\S+)\s+\[[.k]\]\s+(\S.*?)\s*$')
