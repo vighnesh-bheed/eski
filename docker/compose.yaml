@@ -1,0 +1,39 @@
+name: eski
+services:
+  eski:
+    image: ${ESKI_IMAGE:-eski:local}
+    command:
+      - --bind
+      - 0.0.0.0
+      - --port
+      - "6399"
+      - --dir
+      - /data
+      - --appendonly
+      - "yes"
+      - --aclfile
+      - /run/eski/users.acl
+    ports:
+      - 127.0.0.1:${ESKI_PORT:-6399}:6399
+    volumes:
+      - data:/data
+      - ${ESKI_PRIVATE:-./private}/users.acl:/run/eski/users.acl:ro
+      - ${ESKI_PRIVATE:-./private}/health.password:/run/eski/health.password:ro
+    environment:
+      ESKI_READY_USER: health
+      ESKI_READY_PASSWORD_FILE: /run/eski/health.password
+    healthcheck:
+      test: [CMD, /usr/local/bin/eski-ready]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+      start_interval: 500ms
+    restart: unless-stopped
+    stop_grace_period: 2m
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+volumes:
+  data:

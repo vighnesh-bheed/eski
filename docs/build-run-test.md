@@ -70,6 +70,15 @@ docker run --rm --name eski -p 127.0.0.1:6399:6399 \
   -v eski-data:/data eski:local --bind 0.0.0.0 --port 6399 --appendonly yes
 ```
 
+This container has no password. `docker/compose.yaml` starts one with a login, reachable only from this machine, and `docker/compose.scoped.yaml` adds owners, labels and trust levels:
+
+```sh
+bash docker/prepare.sh
+docker compose -f docker/compose.yaml up --wait
+```
+
+`prepare.sh` writes random passwords and the login file into `docker/private`, which Git ignores; with `--scoped` it also makes the logins for the second file. The container counts as ready once an authenticated `PING` succeeds. `python3 -I test/container/compose.py --image eski:local simple` or `scoped` checks a setup from start to restart.
+
 The runtime image runs as its unprivileged Eski user and uses `/data`. A named volume preserves local persistence across replacement containers. `bench/image.sh` builds and verifies an image manifest and can export/import an image archive; use `bash bench/image.sh --help` for its options. Its source identity covers Odin source, the vendored Lua runtime and patches, and the dependency build scripts. The image's documentation directory carries the project and applicable third-party licence notices, and its build-info records the Lua source, manifest and compiled library hashes. The Ubuntu base and linked system libraries retain their distribution licences, including glibc's LGPL terms; the project's Apache-2.0 licence does not relicense those packages.
 
 ## Verification

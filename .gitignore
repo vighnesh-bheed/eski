@@ -9,3 +9,4 @@ temp-*.rdb
 temp-*.aof
 /bench/image.json
 /.build/
+docker/private/
