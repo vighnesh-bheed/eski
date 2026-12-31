@@ -1,0 +1,138 @@
+{
+  "title": "Private memory next to shared knowledge",
+  "scenes": [
+    {
+      "number": 0,
+      "title": "One index for everybody",
+      "text": "The curator creates one search index. Its definition is shared; what a search finds through it depends on who asks.",
+      "steps": [
+        {"do": "open", "as": "app", "login": "pooled", "mode": "scoped"},
+        {"do": "open", "as": "curator", "login": "curator", "mode": "scoped"},
+        {"do": "admin", "as": "operator", "login": "operator"},
+        {"do": "enter", "scope": {"label": "PUBLIC", "trust": "VETTED"}, "steps": [
+          {"do": "call", "on": "curator", "api": "index.create", "with": {"index": "idx:support", "prefix": "support:", "fields": [
+            {"name": "text", "type": "text"}, {"name": "kind", "type": "tag"}, {"name": "embedding", "type": "vector", "dimensions": 2}]}}
+        ]}
+      ]
+    },
+    {
+      "number": 1,
+      "title": "Alice stores a private refund ticket",
+      "text": "The application writes it for the owner alice. Nobody else can read it.",
+      "steps": [
+        {"do": "enter", "scope": {"label": "INTERNAL", "owner": "alice"}, "steps": [
+          {"do": "call", "on": "app", "api": "documents.put", "with": {"key": "support:ticket", "value": {
+            "text": "Refund ticket: refund for the blue lamp", "kind": "ticket", "embedding": [0.8, 0.6]}}, "expect": true},
+          {"do": "call", "on": "app", "api": "provenance", "with": {"key": "support:ticket"}, "result": "ticket_provenance"}
+        ]}
+      ]
+    },
+    {
+      "number": 2,
+      "title": "The curator publishes the refund policy",
+      "text": "It is shared with everybody and marked as vetted.",
+      "steps": [
+        {"do": "enter", "scope": {"label": "INTERNAL", "trust": "VETTED"}, "steps": [
+          {"do": "call", "on": "curator", "api": "documents.put", "with": {"key": "support:policy", "value": {
+            "text": "Refund policy: we refund broken goods within thirty days", "kind": "policy", "embedding": [0.6, 0.8]}}, "expect": true},
+          {"do": "call", "on": "curator", "api": "provenance", "with": {"key": "support:policy"}, "result": "policy_provenance"}
+        ]}
+      ]
+    },
+    {
+      "number": 3,
+      "title": "Alice finds both with one search",
+      "text": "Words and meaning are ranked together, over the private data of Alice and the shared data.",
+      "steps": [
+        {"do": "enter", "scope": {"label": "INTERNAL", "owner": "alice"}, "steps": [
+          {"do": "call", "on": "app", "api": "index.hybrid", "with": {"index": "idx:support", "text": "refund lamp", "field": "embedding", "vector": [1.0, 0.0], "count": 5}, "result": "alice_hybrid"},
+          {"do": "call", "on": "app", "api": "index.text", "with": {"index": "idx:support", "text": "refund lamp"}, "result": "alice_text"},
+          {"do": "call", "on": "app", "api": "index.nearest", "with": {"index": "idx:support", "field": "embedding", "vector": [1.0, 0.0], "count": 5}, "result": "alice_nearest"},
+          {"do": "command", "on": "app", "args": ["DBSIZE"], "result": "alice_keys"}
+        ]}
+      ]
+    },
+    {
+      "number": 4,
+      "title": "A search for vetted entries returns the policy only",
+      "text": "The trust level is part of the scope. The ticket is not filtered out of the reply; it does not take part.",
+      "steps": [
+        {"do": "enter", "scope": {"label": "INTERNAL", "trust": "VETTED", "owner": "alice"}, "steps": [
+          {"do": "call", "on": "app", "api": "index.hybrid", "with": {"index": "idx:support", "text": "refund lamp", "field": "embedding", "vector": [1.0, 0.0], "count": 5}, "result": "alice_vetted"}
+        ]}
+      ]
+    },
+    {
+      "number": 5,
+      "title": "Bob stores 1,000 private documents that match the same search",
+      "text": "They use the same words and lie closer to the query than anything Alice can see.",
+      "steps": [
+        {"do": "enter", "scope": {"label": "INTERNAL", "owner": "bob"}, "steps": [
+          {"do": "fill", "on": "app", "count": 1000, "batch": 100, "key": "support:bob:{n}", "value": {
+            "text": "Refund ticket {n}: refund for a lamp, refund lamp", "kind": "ticket", "embedding": [1.0, 0.0]}},
+          {"do": "call", "on": "app", "api": "index.text", "with": {"index": "idx:support", "text": "refund lamp", "count": 1}, "result": "bob_text"},
+          {"do": "command", "on": "app", "args": ["DBSIZE"], "result": "bob_keys"}
+        ]}
+      ]
+    },
+    {
+      "number": 6,
+      "title": "Nothing changes for Alice",
+      "text": "The counts, the ranking and every score are the same as before.",
+      "steps": [
+        {"do": "enter", "scope": {"label": "INTERNAL", "owner": "alice"}, "steps": [
+          {"do": "call", "on": "app", "api": "index.hybrid", "with": {"index": "idx:support", "text": "refund lamp", "field": "embedding", "vector": [1.0, 0.0], "count": 5}, "result": "alice_hybrid_again", "same_as": "alice_hybrid"},
+          {"do": "call", "on": "app", "api": "index.text", "with": {"index": "idx:support", "text": "refund lamp"}, "result": "alice_text_again", "same_as": "alice_text"},
+          {"do": "call", "on": "app", "api": "index.nearest", "with": {"index": "idx:support", "field": "embedding", "vector": [1.0, 0.0], "count": 5}, "result": "alice_nearest_again", "same_as": "alice_nearest"},
+          {"do": "command", "on": "app", "args": ["DBSIZE"], "result": "alice_keys_again", "same_as": "alice_keys"}
+        ]}
+      ]
+    },
+    {
+      "number": 7,
+      "title": "Concurrent requests on one connection pool stay apart",
+      "text": "Six users write and read the same key names at the same time through one login. Each reads back only what that user wrote.",
+      "steps": [
+        {"do": "interleave", "on": "app", "rounds": 25, "shared_keys": 1, "scopes": [
+          {"label": "INTERNAL", "owner": "user-1"}, {"label": "INTERNAL", "owner": "user-2"}, {"label": "INTERNAL", "owner": "user-3"},
+          {"label": "INTERNAL", "owner": "user-4"}, {"label": "INTERNAL", "owner": "user-5"}, {"label": "INTERNAL", "owner": "user-6"}]}
+      ]
+    },
+    {
+      "number": 8,
+      "title": "A missing or conflicting scope is refused",
+      "text": "A request that names nobody fails, a nested scope cannot switch to another user, and a command cannot carry its own scope.",
+      "steps": [
+        {"do": "command", "on": "app", "args": ["GET", "support:ticket"], "error": "scope_missing"},
+        {"do": "enter", "scope": {"label": "INTERNAL", "owner": "alice"}, "steps": [
+          {"do": "enter", "scope": {"label": "INTERNAL", "owner": "bob"}, "error": "scope_conflict"},
+          {"do": "command", "on": "app", "args": ["LABEL", "AS", "INTERNAL", "OWNER", "bob", "GET", "support:bob:1"], "error": "command_refused"}
+        ]}
+      ]
+    },
+    {
+      "number": 9,
+      "title": "The operator forgets Alice",
+      "text": "This takes separate credentials. One command removes everything the owner has.",
+      "steps": [
+        {"do": "call", "on": "operator", "api": "forget_owner", "with": {"owner": "alice"}, "result": "forgotten", "only": ["keys"]}
+      ]
+    },
+    {
+      "number": 10,
+      "title": "After a restart Alice is gone; Bob and the shared policy remain",
+      "text": "The server starts again from its log. The ticket does not come back.",
+      "steps": [
+        {"do": "control", "request": "restart"},
+        {"do": "enter", "scope": {"label": "INTERNAL", "owner": "alice"}, "steps": [
+          {"do": "call", "on": "app", "api": "documents.get", "with": {"key": "support:ticket"}, "expect": null},
+          {"do": "call", "on": "app", "api": "index.hybrid", "with": {"index": "idx:support", "text": "refund lamp", "field": "embedding", "vector": [1.0, 0.0], "count": 5}, "result": "alice_after_restart"}
+        ]},
+        {"do": "enter", "scope": {"label": "INTERNAL", "owner": "bob"}, "steps": [
+          {"do": "call", "on": "app", "api": "index.text", "with": {"index": "idx:support", "text": "refund lamp", "count": 1}, "result": "bob_after_restart", "same_as": "bob_text"},
+          {"do": "command", "on": "app", "args": ["DBSIZE"], "result": "bob_keys_after_restart", "same_as": "bob_keys"}
+        ]}
+      ]
+    }
+  ]
+}
