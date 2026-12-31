@@ -83,7 +83,7 @@ CALIBRATION_STEP = 'match-calibration'
 CHECK_STOCK_REPETITIONS = 2
 METHOD_VERSIONS = {'stock-exam': 2, 'stock-multicore-2': 3, 'stock-multicore-4': 3, 'stock-spec': 2, 'stock-fill': 2, 'search-hash': 3,
                    'search-json-fields': 3, 'full-text': 3, 'vector-search': 3, 'hybrid': 3, 'aggregate': 3, 'json-commands': 4,
-                   'search-by-design': 3, 'search-json': 2, 'vector-sets': 3, VECTORDB_STEP: 2, 'persistence-engines': 2}
+                   'search-by-design': 3, 'search-json': 2, 'vector-sets': 3, VECTORDB_STEP: 2, 'persistence-engines': 3}
 REUSABLE = tuple(METHOD_VERSIONS)
 READER = {}
 ALTERNATED = ('search_repetitions', 'vset_repetitions', 'vdb_repetitions')
@@ -725,7 +725,7 @@ class Plan:
                   '--server-cpus', self.server, '--port', self.port, '--out', '{dir}/run', '--keys', s['engine_keys'], '--writes', s['engine_writes'],
                   '--repetitions', s['engine_repetitions'], '--server-memory', self.c['limits']['server_memory'],
                   *self.reference_args('persistence-engines')]
-        estimate = s['engine_repetitions'] * 3 * (5 * PLANNING['container_start'] + s['engine_keys'] * PLANNING['write'] * 3
+        estimate = s['engine_repetitions'] * 3 * (8 * PLANNING['container_start'] + s['engine_keys'] * PLANNING['write'] * 8
                                                    + s['engine_writes'] * (PLANNING['fsync_write'] / 10 + PLANNING['write']))
         self.wrapped('persistence-engines', 'persistence', driver, estimate, collect=('run/summary.json',), needs=('redis', 'valkey'))
         before = ['--before', self.earlier_binary(self.earlier['scoped-log'])] if 'scoped-log' in self.earlier else []
