@@ -144,7 +144,8 @@ SIZES = {
         fixed_rate_repetitions=2, fixed_rate_seconds=20, fixed_rate_warmup=5, fixed_rate_workloads=8, multicore_fixed_rate_repetitions=2,
         search_sustained_seconds=60, mixed_documents=50000, mixed_requests=300, mixed_seconds=20, mixed_warmup=3, mixed_page_seconds=5, mixed_repetitions=3,
         ann_runs=3, ann_repetitions=2,
-        ship_writes=1000000, ship_rates='2000,20000', ship_seconds=30, ship_repetitions=3, ship_loss_rounds=5, ship_loss_seconds=5),
+        ship_writes=1000000, ship_rates='2000,20000', ship_seconds=30, ship_repetitions=3, ship_loss_rounds=5, ship_loss_seconds=5,
+        retrieval_shared=5000, retrieval_users=100, retrieval_levels='0,10000,100000', retrieval_requests=400, retrieval_seconds=20, retrieval_repetitions=3),
     'rehearsal': dict(
         exam_repetitions=1, exam_test_seconds=2, exam_warmup_seconds=1, exam_keys=2000, exam_idle_watch=3, exam_case_overhead=8,
         exam_workloads=2, spec_repetitions=1, spec_test_seconds=2, spec_case_limit=1, spec_groups=2, spec_max_groups=2,
@@ -167,7 +168,8 @@ SIZES = {
         fixed_rate_repetitions=1, fixed_rate_seconds=1, fixed_rate_warmup=1, fixed_rate_workloads=1, multicore_fixed_rate_repetitions=0,
         search_sustained_seconds=1, mixed_documents=1500, mixed_requests=30, mixed_seconds=1, mixed_warmup=1, mixed_page_seconds=0.2, mixed_repetitions=1,
         ann_runs=1, ann_repetitions=1,
-        ship_writes=2000, ship_rates='500', ship_seconds=1, ship_repetitions=1, ship_loss_rounds=1, ship_loss_seconds=0.5),
+        ship_writes=2000, ship_rates='500', ship_seconds=1, ship_repetitions=1, ship_loss_rounds=1, ship_loss_seconds=0.5,
+        retrieval_shared=300, retrieval_users=10, retrieval_levels='0,200,1000', retrieval_requests=40, retrieval_seconds=1, retrieval_repetitions=1),
 }
 
 PLANNING = dict(server_start=2, container_start=3, odin_package_build=60, odin_tree_build=150, search_request=0.002, json_request=0.0005,
@@ -294,12 +296,26 @@ def eski_keyspace_workers(level):
     return level - 1
 
 
+RETRIEVAL_STEP = 'access-retrieval'
+RETRIEVAL_DRIVER = 'bench/tenants/retrieval.py'
+RETRIEVAL_ENGINES = 3
+RETRIEVAL_WINDOWS = 3
+RETRIEVAL_WARMUP = 3
 SHIP_CONFIGS = 5
 SHIP_CLIENT_CPUS = 4
 MIXED_ENGINES = {'off': (3, 2), 'labelled': (3, 0), 'owners': (3, 0)}
 MIXED_WINDOWS = 4
 MIXED_QUICK_KEYS = 100000
 MIXED_PAGE_KINDS = 4
+
+
+def retrieval_estimate(s):
+    levels = [int(level) for level in s['retrieval_levels'].split(',')]
+    documents = s['retrieval_shared'] + 20 * s['retrieval_users'] + levels[-1]
+    window = s['retrieval_seconds'] + RETRIEVAL_WARMUP + 1
+    loads = documents * (2 * PLANNING['load_per_document'] + PLANNING['vadd_per_element']) + 2 * PLANNING['container_start']
+    windows = 2 * len(levels) * window * (1 + s['retrieval_repetitions'] * RETRIEVAL_WINDOWS)
+    return RETRIEVAL_ENGINES * ((1 + s['retrieval_repetitions']) * loads + windows)
 
 
 def ship_estimate(s):
@@ -765,6 +781,14 @@ class Plan:
         self.wrapped(TENANT_STEP, 'access', driver, tenant_estimate(s, engines, advisory), collect=('run/summary.json',),
                      needs=('redis', 'valkey', 'dragonfly'))
 
+    def retrieval(self):
+        s = self.s
+        driver = [*self.py, RETRIEVAL_DRIVER, '--server', self.bin['eski'], '--image', self.images['redis-search'], '--server-cpus', self.server,
+                  '--client-cpus', self.client, '--port', self.port, '--out', '{dir}/run', '--shared', s['retrieval_shared'], '--users', s['retrieval_users'],
+                  '--levels', s['retrieval_levels'], '--requests', s['retrieval_requests'], '--seconds', s['retrieval_seconds'],
+                  '--repetitions', s['retrieval_repetitions'], '--maxmemory', self.c['limits']['maxmemory']]
+        self.wrapped(RETRIEVAL_STEP, 'access', driver, retrieval_estimate(s), collect=('run/summary.json',), needs=('redis-search',))
+
     def internal(self):
         s = self.s
         self.wrapped('internal-store', 'internal', [*self.py, 'bench/probe_run.py', 'store', '--work', '{dir}/build', '--keys', s['store_keys'],
@@ -855,6 +879,7 @@ class Plan:
         self.access()
         self.internal()
         self.tenants()
+        self.retrieval()
         self.simulation()
         self.trace()
         return self.rows
