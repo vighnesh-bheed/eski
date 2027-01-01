@@ -370,6 +370,7 @@ driver_items() {
 	script_item "datatype-workers" "test/threading/full_keyspace.py" --server "$driver_binary"
 	script_item "worker-features" "test/threading/features.py" --server "$driver_binary"
 	script_item "vector-workers" "test/threading/vsim.py" --server "$driver_binary" --timeout 3600
+	script_item "vector-kernels" "test/vectorset/kernel_paths.py" --server "$driver_binary"
 	script_item "search-workers" "test/threading/search.py" --server "$driver_binary"
 	script_item "search-scoped-replies" "test/search/scoped_capture.py" --server "$driver_binary"
 	script_item "search-scoped-replies-workers" "test/search/scoped_capture.py" --server "$driver_binary" --compute-threads 2

@@ -1348,4 +1348,5 @@ log_startup :: proc() {
 		ll_int(&l, i64(mc_port))
 		ll_end(&l)
 	}
+	vector_kernels_log()
 }

@@ -14,7 +14,7 @@
   "src/cmd_persist.odin": "05980e5647c33ccea97951cc741ba7f442a05619a29ae3ad955676fda45d9703",
   "src/config.odin": "0abdd7b28f190bedb1d896f19406ed2bd32bbee4f207c3b0a7d1bc3b3799be63",
   "src/lua_debug.odin": "b26de1274ba59ae466f08e039099b15d0f03a33147aa4c2efae5a28eee343199",
-  "src/main.odin": "67a23cd3384dd6f768a95d6bbf26fde85a83c39ba57607788b91033519c4c15a",
+  "src/main.odin": "786863e172ed861fbf8cee3c973b6bed8e7188ac793bc5027619f7b1a9053839",
   "src/change_log.odin": "2c0ce2e3f1a380d22fd19c60ccaa330efac5637f810ee062fc301dcf19e3466c",
   "src/changelog/directory_linux.odin": "7778f956c41bd647153313e541e2d63509107b045b70dd0fcc9594833a5e1025",
   "src/persist_support.odin": "9e5d3928320cc494bd7e9a893a901d99d7ee9db7d205c002bc729ec0ae43e193",
