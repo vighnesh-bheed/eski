@@ -434,6 +434,43 @@ class PlanTests(unittest.TestCase):
         self.assertEqual([row['name'] for row in rehearsal if row['name'].startswith('stock-multicore')], ['stock-multicore-2'])
         self.assertLess(sum(row['estimate_seconds'] for row in rehearsal), 3600)
 
+    def test_the_documented_hours_are_the_ones_of_the_plan(self):
+        def hours(profile='full', **changes):
+            given = {**context(profile), 'server_cpus': '1', 'client_cpus': '2-5', 'control_cpus': '6', 'spare_cpus': '7', **changes}
+            return {row['name']: row['estimate_seconds'] for row in baseline.steps(given)}
+        text = (ROOT / 'docs/baseline.md').read_text().partition('## Time and disk')[2].partition('## Not covered')[0]
+        recorded = next(row for row in json.loads((ROOT / 'tools/recorded_durations.json').read_text())['records'] if row.get('plan_profile') == 'full')['plan']
+        earlier = dict(earlier={'search-workers': '/e/a', 'scoped-log': '/e/b'})
+        plan = hours(**earlier)
+        figure = {name: recorded.get(name, seconds) for name, seconds in plan.items()}
+        found = {name: cells for name, *cells in re.findall(r'(?m)^\| `([a-z0-9-]+)` \| ([\d.]+) \| ([\d.]+)(, not recorded yet)? \|$', text)}
+        self.assertEqual(found, {name: ['%.1f' % (plan[name] / 3600), '%.1f' % (figure[name] / 3600), '' if name in recorded else ', not recorded yet'] for name in found})
+        self.assertGreaterEqual({name for name in found}, {name for name, seconds in figure.items() if seconds >= 1800})
+        rest = set(plan) - set(found)
+        for line in ('| the other %d steps | %.1f | %.1f |' % (len(rest), sum(plan[name] for name in rest) / 3600, sum(figure[name] for name in rest) / 3600),
+                     '| all %d steps | %.1f | %.1f |' % (len(plan), sum(plan.values()) / 3600, sum(figure.values()) / 3600),
+                     '%d of these steps took %.1f hours' % (len(set(plan) & set(recorded)), sum(recorded[name] for name in plan if name in recorded) / 3600),
+                     'has %d steps and adds up to %.1f hours' % (len(hours()), sum(hours().values()) / 3600),
+                     '%.1f in all' % (sum(hours(**dict(earlier, spare_cpus='7-11')).values()) / 3600),
+                     'adds up to %.1f hours on the same host' % (sum(hours('match').values()) / 3600),
+                     '`vector-paths` is estimated at about %d minutes' % round(plan['vector-paths'] / 60)):
+            self.assertIn(line, text)
+
+    def test_the_kernel_comparison_is_counted_from_its_tool_and_can_be_required(self):
+        module = baseline.paths_module()
+        self.assertEqual(baseline.paths_work(baseline.SIZES['full']), dict(variants=3, kinds=2, cases=21, graphs=4, verified=41))
+        listed = module.cases(8)
+        self.assertEqual(sum(len(module.EFS) if case['graph'] else 1 for case in listed), 17 + 4 * 6)
+        for profile in ('full', 'rehearsal'):
+            for wanted in (False, True):
+                [row] = [row for row in baseline.steps(dict(context(profile), require_vector_paths=wanted)) if row['name'] == baseline.PATHS_STEP]
+                self.assertEqual('--require-comparison' in row['command'], wanted)
+                argv = row['command'][row['command'].index('--') + 1:]
+                args = module.parsed(argv[argv.index('bench/vectorset/paths.py') + 1:])
+                self.assertEqual((args.rounds % len(module.ORDERS), args.require_comparison, args.recall), (0, wanted, 0.95))
+        with self.assertRaisesRegex(ValueError, 'require_vector_paths'):
+            baseline.steps(dict(context(), require_vector_paths='yes'))
+
     def test_rehearsal_is_smaller_than_full(self):
         full = sum(row['estimate_seconds'] for row in self.plans['full'])
         rehearsal = sum(row['estimate_seconds'] for row in self.plans['rehearsal'])

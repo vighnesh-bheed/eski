@@ -31,13 +31,22 @@ ANN_PINS = 'bench/ann/pins.json'
 ANN_PYTHON = '.build/ann/venv/bin/python'
 ANN_CASES = 6
 ANN_EF_TOTAL = 2270
+PATHS_STEP = 'vector-paths'
 
 
-def vectordb_module():
-    spec = importlib.util.spec_from_file_location('eski_vectordb_dataset', Path(__file__).resolve().parent / 'vectordb/dataset.py')
+def tool_module(name, path):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().parent / path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def vectordb_module():
+    return tool_module('eski_vectordb_dataset', 'vectordb/dataset.py')
+
+
+def paths_module():
+    return tool_module('eski_vector_paths', 'vectorset/paths.py')
 
 
 def vectordb_downloads():
@@ -133,6 +142,7 @@ SIZES = {
         vdb_repetitions=2, vdb_connections=8, vdb_exact=20, vdb_rest=30, vdb_gate_wait=600, vdb_gate_stable=10, vdb_build_timeout=3600,
         threads_size='full', threads_list='0,1,2,4', threads_repetitions=3,
         graph_elements=100000, graph_rounds=4, graph_repetitions=2,
+        paths_elements=8000, paths_dim=768, paths_queries=100, paths_rounds=3, paths_seconds=2,
         append_writes=200000, append_repetitions=4, latency_samples=20000, mirror_rounds=4, mirror_writes=100000,
         save_partitions=2000, save_keys=40, save_elements=20, save_repetitions=3,
         engine_keys=1000000, engine_writes=200000, engine_repetitions=4,
@@ -157,6 +167,7 @@ SIZES = {
         vdb_connections=2, vdb_exact=5, vdb_rest=1, vdb_gate_wait=5, vdb_gate_stable=1, vdb_build_timeout=600,
         threads_size='smoke', threads_list='0,2', threads_repetitions=1,
         graph_elements=500, graph_rounds=2, graph_repetitions=1,
+        paths_elements=3000, paths_dim=64, paths_queries=10, paths_rounds=3, paths_seconds=0.25,
         append_writes=200, append_repetitions=2, latency_samples=50, mirror_rounds=2, mirror_writes=200,
         save_partitions=3, save_keys=40, save_elements=12, save_repetitions=1,
         engine_keys=2000, engine_writes=300, engine_repetitions=2,
@@ -227,6 +238,8 @@ def validate(context):
         raise ValueError('spare_cpus must be a Linux CPU list')
     if not isinstance(context.get('stock_native', False), bool):
         raise ValueError('stock_native must be true or false')
+    if not isinstance(context.get('require_vector_paths', False), bool):
+        raise ValueError('require_vector_paths must be true or false')
     candidate = context.get('candidate')
     if candidate not in (None, '') and not (isinstance(candidate, str) and candidate.startswith('/')):
         raise ValueError('candidate must be an absolute path')
@@ -332,6 +345,21 @@ def mixed_estimate(s, before):
     window = s['mixed_warmup'] + s['mixed_seconds'] + 2
     timed = load + MIXED_WINDOWS * window + MIXED_PAGE_KINDS * s['mixed_page_seconds']
     return cases * (2 * load + replies + window + s['mixed_repetitions'] * timed)
+
+
+def paths_work(s):
+    module = paths_module()
+    listed = module.cases(s['paths_dim'])
+    return dict(variants=len(module.VARIANTS), kinds=len(set(module.VARIANTS.values())), cases=len(listed), graphs=len(module.builds()),
+                verified=sum(len(module.EFS) if case['graph'] else 1 for case in listed))
+
+
+def paths_estimate(s):
+    work = paths_work(s)
+    query = PLANNING['vset_request'] * (1 + s['paths_elements'] * s['paths_dim'] / 4e6)
+    load = PLANNING['container_start'] + s['paths_elements'] * (work['graphs'] * PLANNING['vadd_per_element'] * (1 + s['paths_dim'] / 256) + 20 * PLANNING['load_per_document'])
+    checked = work['kinds'] * (load + work['verified'] * s['paths_queries'] * query)
+    return checked + s['paths_rounds'] * work['variants'] * (load + work['cases'] * (s['paths_seconds'] + 2 * s['paths_queries'] * query))
 
 
 def fixed_rate_estimate(s, engines, repetitions):
@@ -683,6 +711,11 @@ class Plan:
                                                    '--port', self.port + 6, '--size', 'custom', '--elements', s['graph_elements'],
                                                    '--rounds', s['graph_rounds'], '--work-dir', '{new}', '--out', '{json}'],
                      estimate, repeat=s['graph_repetitions'], collect=('result.json',))
+        self.wrapped(PATHS_STEP, 'vector-sets', [*self.py, 'bench/vectorset/paths.py', '--server', self.bin['eski'], '--server-cpus', self.server, '--port', self.port,
+                                                 '--out', '{dir}/run', '--elements', s['paths_elements'], '--dim', s['paths_dim'], '--queries', s['paths_queries'],
+                                                 '--rounds', s['paths_rounds'], '--seconds', s['paths_seconds'], '--maxmemory', self.c['limits']['maxmemory'],
+                                                 *(['--require-comparison'] if self.c.get('require_vector_paths') else [])],
+                     paths_estimate(s), collect=('run/summary.json',))
 
     def ann_benchmarks(self):
         s = self.s

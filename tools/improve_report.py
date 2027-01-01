@@ -44,7 +44,7 @@ PLAN = Path(__file__).resolve().parents[1] / 'bench/baseline.py'
 def head_to_head():
     module = load('eski_baseline_plan', PLAN)
     steps = tuple(dict.fromkeys(module.MATCH_STEPS + (module.TENANT_STEP,)))
-    return tuple(name for name in steps if not name.startswith('internal-') and name not in UNCOMPARED)
+    return tuple(name for name in steps if not name.startswith('internal-') and name not in UNCOMPARED) + (module.PATHS_STEP,)
 
 
 def step_area(source, step):
@@ -556,6 +556,7 @@ def rank(source, traces=None, reference=None):
                 steps_compared_across_runs=sorted(name for name in borrowed if name not in unmatched),
                 competitors_by_step={name: recorded.get('run') for name, recorded in sorted(borrowed.items()) if name not in unmatched},
                 steps_needing_their_reference=dict(sorted(unmatched.items())), calibration=calibration_of(source), access=scorecard.section(source, rows), shipping=paired.shipping(source),
+                vector_paths=paired.vector_paths(source),
                 rule='ratio is Eski divided by the best competitor of the same case: the highest throughput, the lowest p99 and the lowest bytes; '
                      'loss is how many times worse Eski is (best over Eski for throughput, Eski over best otherwise), and rows are sorted by '
                      'loss, worst first; a row where Eski or every competitor has no valid measurement has an infinite loss and comes first; '
@@ -624,6 +625,7 @@ def markdown(report):
             row['best'] or '', cell(row['best_value']), cell(row['ratio']), cell(row['loss']), cell(row['noise']),
             '' if row['within_noise'] is None else 'yes' if row['within_noise'] else 'no', '; '.join(notes), cell(top)))
     lines += paired.shipping_lines(report['shipping']) if report.get('shipping') else []
+    lines += paired.paths_lines(report['vector_paths']) if report.get('vector_paths') else []
     lines += scorecard.markdown_lines(report['access']) if report.get('access') else []
     return '\n'.join(lines) + '\n'
 
