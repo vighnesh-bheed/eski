@@ -309,20 +309,24 @@ qe_bf16_block :: #force_inline proc "contextless" (acc: F32x8, q: U16x16, s: U16
 	return a + qe_bf16_term(qh, sh, L2)
 }
 
+qe_bf16_short :: #force_inline proc "contextless" (q: [^]u16, s: [^]u16, n: int, $L2: bool) -> f32 #no_bounds_check {
+	t: f32
+	for i in 0 ..< n {
+		x := bf16_to_f32(q[i])
+		y := bf16_to_f32(s[i])
+		when L2 {
+			d := x - y
+			t = t + d * d
+		} else {
+			t = t + x * y
+		}
+	}
+	return t
+}
+
 qe_bf16_sum :: #force_inline proc "contextless" (q: [^]u16, s: [^]u16, n: int, $L2: bool) -> f32 #no_bounds_check {
 	if n < BF16_WIDE_MIN {
-		t: f32
-		for i in 0 ..< n {
-			x := bf16_to_f32(q[i])
-			y := bf16_to_f32(s[i])
-			when L2 {
-				d := x - y
-				t = t + d * d
-			} else {
-				t = t + x * y
-			}
-		}
-		return t
+		return qe_bf16_short(q, s, n, L2)
 	}
 	acc: F32x8
 	r := n & 15

@@ -111,6 +111,77 @@ dispatch_reads_each_feature_by_itself :: proc(t: ^testing.T) {
 }
 
 @(test)
+dispatch_changes_only_the_groups_a_processor_can_run :: proc(t: ^testing.T) {
+	when WIDE_SUMS {
+		return
+	}
+	wide := 0
+	for level in Level {
+		plain := kernel_set(level)
+		for bits in 0 ..< 1 << uint(len(Extension)) {
+			extensions := transmute(Extensions)u8(bits)
+			set := kernel_set(level, extensions)
+			f, bw := .Avx512f in extensions, .Avx512bw in extensions
+			expect := [Kernel_Group]bool {
+				.Float   = level != .Base && f,
+				.Narrow  = level != .Base && f && bw,
+				.Dot     = level != .Base && level != .Avx_Vnni_Int8 && f && bw && .Avx512_Vnni in extensions,
+				.Hamming = level != .Base && f && .Avx512_Vpopcntdq in extensions,
+			}
+			when ODIN_ARCH != .amd64 {
+				expect = {}
+			}
+			for group in Kernel_Group {
+				when ODIN_ARCH == .amd64 {
+					testing.expectf(t, group_is_wide(group, level, extensions) == expect[group], "%v %v %v", level, extensions, group)
+					path := group_path(group, level, extensions)
+					testing.expectf(t, (len(path) > 6 && path[:6] == "avx512") == expect[group], "%v %v %v is named %s", level, extensions, group, path)
+				}
+				wide += int(expect[group])
+			}
+			for family in Family {
+				k, p := set[family], plain[family]
+				testing.expect_value(t, k.level, level)
+				testing.expect_value(t, k.extensions, extensions)
+				testing.expectf(t, (k.dot_f32 != p.dot_f32) == expect[.Float] && (k.dot_f32_exact != p.dot_f32_exact) == expect[.Float], "%v %v f32 dot", level, extensions)
+				testing.expectf(t, (k.dot_i8 != p.dot_i8) == expect[.Dot] && (k.dot_u8 != p.dot_u8) == expect[.Dot], "%v %v byte dot", level, extensions)
+				testing.expectf(t, (k.hamming != p.hamming) == expect[.Hamming], "%v %v hamming", level, extensions)
+				for elem in Elem {
+					for metric in Metric {
+						if !family_supports(family, elem, metric) {
+							continue
+						}
+						group: Kernel_Group
+						switch elem {
+						case .F32, .F64:
+							group = .Float
+						case .F16, .BF16:
+							group = .Narrow
+						case .Int8, .U8:
+							group = .Narrow if metric == .L2 else .Dot
+						case .Bin:
+							group = .Hamming
+						}
+						changed := expect[group]
+						testing.expectf(t, (k.distance[elem][metric] != p.distance[elem][metric]) == changed, "%v %v %v %v %v distance", level, extensions, family, elem, metric)
+						testing.expectf(t, (k.batch[elem][metric] != p.batch[elem][metric]) == changed, "%v %v %v %v %v batch", level, extensions, family, elem, metric)
+						if p.score[elem][metric] != nil {
+							testing.expectf(t, (k.score[elem][metric] != p.score[elem][metric]) == changed, "%v %v %v %v %v score", level, extensions, family, elem, metric)
+						}
+						has_span := p.span[elem][metric] != nil
+						testing.expectf(t, (k.span[elem][metric] != nil) == has_span, "%v %v %v %v %v span", level, extensions, family, elem, metric)
+						if has_span {
+							testing.expectf(t, (k.span[elem][metric] != p.span[elem][metric]) == changed, "%v %v %v %v %v span", level, extensions, family, elem, metric)
+						}
+					}
+				}
+			}
+		}
+	}
+	testing.expect(t, wide > 0)
+}
+
+@(test)
 dispatch_refuses_what_the_processor_lacks :: proc(t: ^testing.T) {
 	saved := kernels_in_use()
 	defer use_choice(saved)
