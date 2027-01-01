@@ -27,14 +27,16 @@ batch_query :: proc(a: ^Arena, r: ^Rng, family: Family, elem: Elem, dim: int) ->
 
 @(test)
 batch_matches_single_slot_kernels :: proc(t: ^testing.T) {
-	saved := kernels.level
-	defer use_level(saved)
+	saved := kernels_in_use()
+	defer use_choice(saved)
 	r: Rng
 	rng_seed(&r, 71)
 	checked := 0
 	dims := []int{1, 7, 8, 33, 64, 300}
-	for level in search_probe_levels() {
-		use_level(level)
+	choices := test_choices()
+	defer delete(choices)
+	for choice in choices {
+		use_choice(choice)
 		for family in Family {
 			for elem in Elem {
 				for metric in Metric {
@@ -59,7 +61,7 @@ batch_matches_single_slot_kernels :: proc(t: ^testing.T) {
 							arena_batch_hook(&ctx, slots, hooked)
 							for s, i in slots {
 								want := arena_query_distance(&a, q, s)
-								testing.expectf(t, transmute(u32)out[i] == transmute(u32)want, "%v %v %v %v dim %d batch %d slot %d: %v against %v", level, family, elem, metric, dim, n, s, out[i], want)
+								testing.expectf(t, transmute(u32)out[i] == transmute(u32)want, "%v %v %v %v dim %d batch %d slot %d: %v against %v", choice, family, elem, metric, dim, n, s, out[i], want)
 								testing.expect_value(t, transmute(u32)hooked[i], transmute(u32)want)
 								testing.expect_value(t, transmute(u32)arena_query_hook(&ctx, s), transmute(u32)want)
 								arena_prefetch_hook(&a, s)

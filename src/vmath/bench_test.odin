@@ -26,9 +26,11 @@ Bench_Kernel :: struct {
 	slice: proc(a: []f32, b: []f32) -> f32,
 }
 
+BENCH_CHOICES :: len(Level) + 1
+
 Bench_Dram :: struct {
-	seq:   [Level]f64,
-	batch: [Level]f64,
+	seq:   [BENCH_CHOICES]f64,
+	batch: [BENCH_CHOICES]f64,
 }
 
 bench_sink: f64
@@ -139,18 +141,18 @@ bench_query :: proc(a: ^Arena, r: ^Rng) -> Query {
 	return q
 }
 
-bench_bind :: proc(a: ^Arena, level: Level) {
-	k := kernels_for(level, a.family)
+bench_bind :: proc(a: ^Arena, choice: Choice) {
+	k := kernels_for(choice.level, a.family, choice.extensions)
 	a.distance = k.distance[a.elem][a.metric]
 	a.batch = k.batch[a.elem][a.metric]
 }
 
-bench_l1 :: proc(family: Family, elem: Elem, metric: Metric, level: Level, dim: int, r: ^Rng) -> (single: f64, batch: f64) {
+bench_l1 :: proc(family: Family, elem: Elem, metric: Metric, choice: Choice, dim: int, r: ^Rng) -> (single: f64, batch: f64) {
 	a: Arena
 	pool := bench_pool(elem, dim)
 	arena_init(&a, elem, metric, dim, runtime.heap_allocator(), pool, family)
 	defer arena_destroy(&a)
-	bench_bind(&a, level)
+	bench_bind(&a, choice)
 	bench_fill(&a, r, pool)
 	q := bench_query(&a, r)
 	iterations := 0
@@ -186,7 +188,7 @@ bench_l1 :: proc(family: Family, elem: Elem, metric: Metric, level: Level, dim: 
 	return
 }
 
-bench_dram :: proc(family: Family, elem: Elem, metric: Metric, dim: int, r: ^Rng, levels: []Level) -> (out: Bench_Dram) {
+bench_dram :: proc(family: Family, elem: Elem, metric: Metric, dim: int, r: ^Rng, choices: []Choice) -> (out: Bench_Dram) {
 	a: Arena
 	slots := max(4096, BENCH_DRAM_BYTES / slot_bytes(elem, dim, family))
 	arena_init(&a, elem, metric, dim, runtime.heap_allocator(), slots, family)
@@ -199,8 +201,8 @@ bench_dram :: proc(family: Family, elem: Elem, metric: Metric, dim: int, r: ^Rng
 		id = u32(rng_next(r) % u64(slots))
 	}
 	res: [BENCH_BATCH]f32
-	for level in levels {
-		bench_bind(&a, level)
+	for choice, at in choices {
+		bench_bind(&a, choice)
 		for mode in 0 ..< 2 {
 			runs: [5]f64
 			off := 0
@@ -228,28 +230,34 @@ bench_dram :: proc(family: Family, elem: Elem, metric: Metric, dim: int, r: ^Rng
 				run = f64(time.duration_nanoseconds(time.tick_since(start))) / f64(batches)
 			}
 			if mode == 0 {
-				out.seq[level] = bench_median5(&runs)
+				out.seq[at] = bench_median5(&runs)
 			} else {
-				out.batch[level] = bench_median5(&runs)
+				out.batch[at] = bench_median5(&runs)
 			}
 		}
 	}
 	return
 }
 
-bench_levels :: proc(family: Family, elem: Elem, allocator: runtime.Allocator) -> []Level {
-	out := make([dynamic]Level, allocator)
+bench_choices :: proc(family: Family, elem: Elem, metric: Metric, allocator: runtime.Allocator) -> []Choice {
+	out := make([dynamic]Choice, allocator)
 	cpu := cpu_detect()
 	for level in Level {
 		if level_supported(level, cpu) && (level < .Avx_Vnni || elem == .Int8 || elem == .U8) {
-			append(&out, level)
+			append(&out, Choice{level, {}})
 		}
+	}
+	best := Choice{best_level(cpu), extensions_supported(cpu)}
+	plain := kernels_for(best.level, family)
+	wide := kernels_for(best.level, family, best.extensions)
+	if wide.distance[elem][metric] != plain.distance[elem][metric] {
+		append(&out, best)
 	}
 	return out[:]
 }
 
-bench_tag :: proc(family: Family, elem: Elem, metric: Metric, level: Level) -> string {
-	return fmt.tprintf("%s %s %s %v", "vset" if family == .Vector_Set else "search", elem_name(elem), metric_name(metric), level)
+bench_tag :: proc(family: Family, elem: Elem, metric: Metric, choice: Choice) -> string {
+	return fmt.tprintf("%s %s %s %s", "vset" if family == .Vector_Set else "search", elem_name(elem), metric_name(metric), "avx512" if choice.extensions != {} else fmt.tprint(choice.level))
 }
 
 bench_dots :: proc(b: ^strings.Builder, r: ^Rng) {
@@ -278,7 +286,7 @@ bench_dots :: proc(b: ^strings.Builder, r: ^Rng) {
 			append(&list, Bench_Kernel{name = "u8 vnni-int8", elem = .U8, u8 = dot_u8_vnni_int8})
 		}
 	}
-	bench_header(b, fmt.tprintf("\nns per dot product, vectors resident in L1, best level %v", best_level(cpu_detect())))
+	bench_header(b, fmt.tprintf("\nns per dot product, vectors resident in L1, kernels %v", kernels_in_use()))
 	for k in list {
 		bench_pad(b, k.name, 30)
 		for dim in BENCH_DIMS {
@@ -304,8 +312,6 @@ bench_kernels :: proc(t: ^testing.T) {
 	if value == "" {
 		return
 	}
-	saved := kernels.level
-	defer use_level(saved)
 	r: Rng
 	rng_seed(&r, 51)
 	b := strings.builder_make(context.temp_allocator)
@@ -320,18 +326,18 @@ bench_kernels :: proc(t: ^testing.T) {
 					if !family_supports(family, elem, metric) {
 						continue
 					}
-					for level in bench_levels(family, elem, context.temp_allocator) {
+					for choice in bench_choices(family, elem, metric, context.temp_allocator) {
 						one: [len(BENCH_DIMS)]f64
 						b32: [len(BENCH_DIMS)]f64
 						for dim, i in BENCH_DIMS {
-							one[i], b32[i] = bench_l1(family, elem, metric, level, dim, &r)
+							one[i], b32[i] = bench_l1(family, elem, metric, choice, dim, &r)
 						}
-						bench_pad(&b, fmt.tprintf("%s one", bench_tag(family, elem, metric, level)), 30)
+						bench_pad(&b, fmt.tprintf("%s one", bench_tag(family, elem, metric, choice)), 30)
 						for v in one {
 							bench_cell(&b, fmt.tprintf("%.2f", v))
 						}
 						strings.write_byte(&b, '\n')
-						bench_pad(&b, fmt.tprintf("%s b32", bench_tag(family, elem, metric, level)), 30)
+						bench_pad(&b, fmt.tprintf("%s b32", bench_tag(family, elem, metric, choice)), 30)
 						for v in b32 {
 							bench_cell(&b, fmt.tprintf("%.1f", v))
 						}
@@ -349,21 +355,21 @@ bench_kernels :: proc(t: ^testing.T) {
 					if !family_supports(family, elem, metric) {
 						continue
 					}
-					levels := bench_levels(family, elem, runtime.heap_allocator())
-					defer delete(levels, runtime.heap_allocator())
+					choices := bench_choices(family, elem, metric, runtime.heap_allocator())
+					defer delete(choices, runtime.heap_allocator())
 					res: [len(BENCH_DIMS)]Bench_Dram
 					for dim, i in BENCH_DIMS {
-						res[i] = bench_dram(family, elem, metric, dim, &r, levels)
+						res[i] = bench_dram(family, elem, metric, dim, &r, choices)
 					}
-					for level in levels {
-						bench_pad(&b, fmt.tprintf("%s seq", bench_tag(family, elem, metric, level)), 30)
+					for choice, at in choices {
+						bench_pad(&b, fmt.tprintf("%s seq", bench_tag(family, elem, metric, choice)), 30)
 						for x in res {
-							bench_cell(&b, fmt.tprintf("%.1f", x.seq[level]))
+							bench_cell(&b, fmt.tprintf("%.1f", x.seq[at]))
 						}
 						strings.write_byte(&b, '\n')
-						bench_pad(&b, fmt.tprintf("%s batch", bench_tag(family, elem, metric, level)), 30)
+						bench_pad(&b, fmt.tprintf("%s batch", bench_tag(family, elem, metric, choice)), 30)
 						for x in res {
-							bench_cell(&b, fmt.tprintf("%.1f", x.batch[level]))
+							bench_cell(&b, fmt.tprintf("%.1f", x.batch[at]))
 						}
 						strings.write_byte(&b, '\n')
 					}

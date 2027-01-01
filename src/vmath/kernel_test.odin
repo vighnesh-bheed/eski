@@ -96,6 +96,7 @@ fast_dot_bound :: proc(a: []f32, b: []f32) -> f64 {
 kernel_detection_is_consistent :: proc(t: ^testing.T) {
 	cpu := cpu_detect()
 	testing.expect_value(t, kernels.level, best_level(cpu))
+	testing.expect_value(t, kernels.extensions, extensions_supported(cpu))
 	testing.expect(t, level_supported(.Base, cpu))
 	testing.expect_value(t, kernels_for(.Base).level, Level.Base)
 	if cpu.avx2 {
@@ -119,24 +120,24 @@ kernel_detection_is_consistent :: proc(t: ^testing.T) {
 
 @(test)
 kernel_table_is_complete :: proc(t: ^testing.T) {
-	cpu := cpu_detect()
 	testing.expect_value(t, BASE_KERNELS.level, Level.Base)
 	testing.expect(t, BASE_KERNELS.hamming == hamming_base)
-	for level in Level {
-		if !level_supported(level, cpu) {
-			continue
-		}
+	choices := test_choices()
+	defer delete(choices)
+	for choice in choices {
+		level := choice.level
 		for family in Family {
-			k := kernels_for(level, family)
+			k := kernels_for(level, family, choice.extensions)
+			testing.expect_value(t, k.extensions, choice.extensions)
 			testing.expect_value(t, k.family, family)
 			testing.expect_value(t, k.level, level)
 			for elem in Elem {
 				for metric in Metric {
 					want := family_supports(family, elem, metric)
-					testing.expectf(t, (k.distance[elem][metric] != nil) == want, "%v %v %v %v distance", level, family, elem, metric)
-					testing.expectf(t, (k.batch[elem][metric] != nil) == want, "%v %v %v %v batch", level, family, elem, metric)
+					testing.expectf(t, (k.distance[elem][metric] != nil) == want, "%v %v %v %v distance", choice, family, elem, metric)
+					testing.expectf(t, (k.batch[elem][metric] != nil) == want, "%v %v %v %v batch", choice, family, elem, metric)
 					has_score := family == .Vector_Set || elem == .F64
-					testing.expectf(t, (k.score[elem][metric] != nil) == (want && has_score), "%v %v %v %v score", level, family, elem, metric)
+					testing.expectf(t, (k.score[elem][metric] != nil) == (want && has_score), "%v %v %v %v score", choice, family, elem, metric)
 				}
 			}
 			testing.expect(t, k.dot_i8 != nil && k.dot_u8 != nil && k.dot_f32 != nil && k.dot_f32_exact != nil && k.hamming != nil)
@@ -285,12 +286,10 @@ kernel_hamming_matches_reference :: proc(t: ^testing.T) {
 kernel_table_scores_match_reference_path :: proc(t: ^testing.T) {
 	r: Rng
 	rng_seed(&r, 15)
-	levels := []Level{.Base, .Avx2, .Avx_Vnni, .Avx_Vnni_Int8}
-	for level in levels {
-		if !level_supported(level, cpu_detect()) {
-			continue
-		}
-		k := kernels_for(level)
+	choices := test_choices()
+	defer delete(choices)
+	for choice in choices {
+		k := kernels_for(choice.level, .Vector_Set, choice.extensions)
 		for dim in TEST_DIMS {
 			for elem in VSET_ELEMS {
 				x := test_raw_vector(&r, dim)
@@ -310,11 +309,11 @@ kernel_table_scores_match_reference_path :: proc(t: ^testing.T) {
 				case .F64, .F16, .BF16, .U8:
 				}
 				got := k.score[elem][.Cosine](raw_data(bx), rx, raw_data(by), ry, dim)
-				testing.expectf(t, same_f64(got, want), "%v %v dim %d score %v against %v", level, elem, dim, got, want)
+				testing.expectf(t, same_f64(got, want), "%v %v dim %d score %v against %v", choice, elem, dim, got, want)
 				d := k.distance[elem][.Cosine](raw_data(bx), rx, raw_data(by), ry, dim)
 				if elem != .F32 {
-					testing.expectf(t, d >= 0 && d <= 2, "%v %v dim %d distance %v", level, elem, dim, d)
-					testing.expectf(t, abs(score_from_distance(d) - want) <= 1e-6, "%v %v dim %d distance %v against score %v", level, elem, dim, d, want)
+					testing.expectf(t, d >= 0 && d <= 2, "%v %v dim %d distance %v", choice, elem, dim, d)
+					testing.expectf(t, abs(score_from_distance(d) - want) <= 1e-6, "%v %v dim %d distance %v against score %v", choice, elem, dim, d, want)
 				}
 			}
 		}

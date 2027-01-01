@@ -368,15 +368,32 @@ zero_blob :: proc(elem: vmath.Elem, dim: int, allocator := context.temp_allocato
 	return make([]u8, vmath.elem_vector_bytes(elem, dim), allocator)
 }
 
-supported_levels :: proc() -> bit_set[vmath.Level] {
-	out: bit_set[vmath.Level]
+Kernel_Choice :: struct {
+	level:      vmath.Level,
+	extensions: vmath.Extensions,
+}
+
+supported_choices :: proc(allocator := context.allocator) -> []Kernel_Choice {
+	out := make([dynamic]Kernel_Choice, 0, 2 * len(vmath.Level), allocator)
 	cpu := vmath.cpu_detect()
+	has := vmath.extensions_supported(cpu)
 	for level in vmath.Level {
 		if vmath.level_supported(level, cpu) {
-			out += {level}
+			append(&out, Kernel_Choice{level, {}})
+			if level != .Base && has != {} {
+				append(&out, Kernel_Choice{level, has})
+			}
 		}
 	}
-	return out
+	return out[:]
+}
+
+kernels_in_use :: proc() -> Kernel_Choice {
+	return {vmath.search_kernels.level, vmath.search_kernels.extensions}
+}
+
+use_choice :: proc(choice: Kernel_Choice) {
+	vmath.use_level(choice.level, choice.extensions)
 }
 
 check_layout :: proc(t: ^testing.T, ix: ^Index, loc := #caller_location) -> bool {

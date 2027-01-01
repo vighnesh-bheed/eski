@@ -32,15 +32,16 @@ level_operands :: proc(r: ^Rng, family: Family, elem: Elem, metric: Metric, dim:
 kernel_levels_agree_with_the_scalar_level :: proc(t: ^testing.T) {
 	r: Rng
 	rng_seed(&r, 73)
-	cpu := cpu_detect()
 	base := kernel_set(.Base)
 	exact, close, differed, scores, levels := 0, 0, 0, 0, 0
-	for level in Level {
-		if level == .Base || !level_supported(level, cpu) {
+	choices := test_choices()
+	defer delete(choices)
+	for choice in choices {
+		if choice.level == .Base {
 			continue
 		}
 		levels += 1
-		set := kernel_set(level)
+		set := kernel_set(choice.level, choice.extensions)
 		for family in Family {
 			for elem in Elem {
 				for metric in Metric {
@@ -55,9 +56,9 @@ kernel_levels_agree_with_the_scalar_level :: proc(t: ^testing.T) {
 							want := base[family].distance[elem][metric](raw_data(a), aux_a, raw_data(b), aux_b, dim)
 							got := set[family].distance[elem][metric](raw_data(a), aux_a, raw_data(b), aux_b, dim)
 							if identical {
-								testing.expectf(t, transmute(u32)got == transmute(u32)want, "%v %v %v %v dim %d distance %v against the scalar level %v", level, family, elem, metric, dim, got, want)
+								testing.expectf(t, transmute(u32)got == transmute(u32)want, "%v %v %v %v dim %d distance %v against the scalar level %v", choice, family, elem, metric, dim, got, want)
 							} else {
-								testing.expectf(t, level_close(f64(got), f64(want)), "%v %v %v %v dim %d distance %v against the scalar level %v", level, family, elem, metric, dim, got, want)
+								testing.expectf(t, level_close(f64(got), f64(want)), "%v %v %v %v dim %d distance %v against the scalar level %v", choice, family, elem, metric, dim, got, want)
 								if transmute(u32)got != transmute(u32)want {
 									differed += 1
 								}
@@ -65,7 +66,7 @@ kernel_levels_agree_with_the_scalar_level :: proc(t: ^testing.T) {
 							if score := base[family].score[elem][metric]; score != nil && set[family].score[elem][metric] != nil {
 								sw := score(raw_data(a), aux_a, raw_data(b), aux_b, dim)
 								sg := set[family].score[elem][metric](raw_data(a), aux_a, raw_data(b), aux_b, dim)
-								testing.expectf(t, same_f64(sg, sw), "%v %v %v %v dim %d score %v against the scalar level %v", level, family, elem, metric, dim, sg, sw)
+								testing.expectf(t, same_f64(sg, sw), "%v %v %v %v dim %d score %v against the scalar level %v", choice, family, elem, metric, dim, sg, sw)
 								scores += 1
 							}
 							if identical {
@@ -80,6 +81,6 @@ kernel_levels_agree_with_the_scalar_level :: proc(t: ^testing.T) {
 			}
 		}
 	}
-	log.infof("%d levels above the scalar one: %d distances identical, %d within the tolerance of which %d not identical, %d scores identical", levels, exact, close, differed, scores)
+	log.infof("%d kernel choices above the scalar one: %d distances identical, %d within the tolerance of which %d not identical, %d scores identical", levels, exact, close, differed, scores)
 	testing.expect(t, levels == 0 || exact > 0 && close > 0)
 }
