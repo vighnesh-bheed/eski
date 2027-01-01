@@ -96,6 +96,53 @@ class ReaderTests(RunCase):
         self.assertIn('| plain-always | 2000 | 2 (1 to 3) | 2 (1 to 3) | 2 (1 to 3) |  |', text)
 
 
+def paths_summary(**changes):
+    def part(speed, **more):
+        return dict(queries=10, wrong_replies=0, queries_per_s=speed, server_cpu_us_per_query=1000.0 / speed, latency_us=dict(p50=1.0, p99=5000.0 / speed, max=9000.0), **more)
+    recall = dict(ef=512, recall=0.9, recall_target=0.95, reached=False, reason='never reached recall 0.95 in its sweep, best 0.9000 at ef 512')
+    speeds = {'narrow': 100, 'wide': 200, 'narrow-again': 102}
+    rows = [dict(round=number, variant=variant, cases={'flat INT8 L2': part(speed), 'vector set BIN, graph': part(speed, **recall)}, builds={})
+            for number in (1, 2, 3) for variant, speed in speeds.items()]
+    compared = [dict(case='flat INT8 L2', kernels=['avx2', 'avx512bw'], quantity=quantity, wide_over_narrow=ratio, lowest=ratio, highest=ratio, narrow_against_itself=0.02)
+                for quantity, ratio in (('throughput', 2.0), ('server CPU', 0.5), ('p99', 0.25))]
+    return dict(dict(schema=paired.PATHS_SCHEMA, timed=True, comparable=True, complete=True, exit_code=0, problems=[], incomplete=[], rows=rows, compared=compared,
+                     excluded=[dict(case='vector set BIN, graph', reason=recall['reason'])], verification=dict(kernels={}, received={})), **changes)
+
+
+class KernelTests(RunCase):
+    NAME = 'vector-paths/rep-01/run/summary.json'
+
+    def test_the_kernels_are_compared_by_throughput_processor_time_and_p99_beside_their_noise(self):
+        report, text = self.rank({self.NAME: paths_summary()})
+        found = {(row['case'].split('(not a competitor), ')[1], row['quantity'], row['best']): row for row in report['comparisons'] if row['case'].startswith('AVX-512')}
+        self.assertEqual([found[('flat INT8 L2', quantity, 'narrow')]['ratio'] for quantity in ('throughput', 'server CPU', 'p99')], [2, 0.5, 0.5])
+        again = [row for row in report['comparisons'] if row['case'] == 'the kernels without AVX-512 against themselves (not a competitor), flat INT8 L2']
+        self.assertEqual({row['quantity'] for row in again}, {'throughput', 'server CPU', 'p99'})
+        self.assertIn('| flat INT8 L2 | avx512bw against avx2 |  | 2.000 (2.000 to 2.000) | 2.0 % | 0.500 (0.500 to 0.500) | 2.0 % | 0.250 (0.250 to 0.250) | 2.0 % |', text)
+        self.assertEqual((report['timed_steps_without_comparison'], report['vector_paths'][0]['complete']), ([], True))
+
+    def test_an_unmet_recall_never_becomes_a_number(self):
+        report, text = self.rank({self.NAME: paths_summary()})
+        rows = [row for row in report['comparisons'] if 'vector set BIN, graph' in row['case']]
+        self.assertEqual(len(rows), 6)
+        for row in rows:
+            self.assertEqual((row['eski_value'], row['best'], row['ratio'], row['target_recall'], row['eski_valid']), (None, None, None, 0.95, 0))
+            self.assertIn('best 0.9000 at ef 512', ' '.join(row['missing']))
+        self.assertIn('- vector set BIN, graph: never reached recall 0.95 in its sweep, best 0.9000 at ef 512', text)
+
+    def test_a_comparison_that_timed_nothing_or_failed_is_said_to_be_incomplete(self):
+        empty = paths_summary(comparable=False, complete=False, rows=[], compared=[], excluded=[], incomplete=['binary: the server with AVX-512 uses avx2 and not avx512vpopcntdq', 'nothing was timed'])
+        report, text = self.rank({self.NAME: empty})
+        self.assertEqual((report['timed_steps_without_comparison'], report['comparisons'], report['vector_paths'][0]['complete']), (['vector-paths'], [], False))
+        self.assertIn('vector-paths: NOT COMPLETE', text)
+        self.assertIn('- nothing was timed', text)
+        report, text = self.rank({self.NAME: paths_summary(exit_code=1, problems=['round 1 wide: flat INT8 L2 gave 3 wrong replies'])})
+        self.assertFalse(report['vector_paths'][0]['complete'])
+        self.assertEqual({row['eski_value'] for row in report['comparisons']}, {None})
+        self.assertIn('- round 1 wide: flat INT8 L2 gave 3 wrong replies', text)
+        self.assertNotIn('| flat INT8 L2 | avx512bw', text)
+
+
 class PersistenceTests(RunCase):
     def test_the_log_rows_are_read_and_the_native_note_goes_when_eski_ran_from_an_image(self):
         rows = [dict(kind='log', target=target, timed=True, rewrite_seconds=seconds, restart_written_seconds=2.0, restart_rewritten_seconds=1.0, log_bytes=200,

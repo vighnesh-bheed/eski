@@ -19,6 +19,7 @@ OWN = '(not a competitor)'
 ANN_RECALLS = (0.9, 0.95, 0.99)
 SHIPPING_SCHEMA = 'eski-change-log-shipping-v1'
 APPEND_STEP = 'change-log-append'
+PATHS_SCHEMA = 'eski-vector-paths-v1'
 LOADS = {None: 'searches as fast as they go', 0: 'no searches', 0.25: 'a quarter of the slowest search rate', 0.5: 'half of the slowest search rate'}
 RATES = {None: 'as fast as it goes', 0.25: 'a quarter of the slowest rate', 0.5: 'half of the slowest rate'}
 MIXED = (('Eski with one compute thread', 'eski-worker', ('redis', 'redis-one-worker')),
@@ -31,6 +32,8 @@ RETRIEVAL = (('owner mode', 'eski-owners', ('redis-filter',)), ('Eski with the a
 APPEND = (('change log on against off ' + OWN, 'eski-on', ('eski-off',)), ('change log off against the earlier version ' + OWN, 'eski-off', ('before-off',)),
           ('change log on against the earlier version ' + OWN, 'eski-on', ('before-on',)))
 ANN = (('', 'eski', ('redis',)),)
+PATHS = (('AVX-512 kernels against the kernels without them ' + OWN, 'wide', ('narrow',)),
+         ('the kernels without AVX-512 against themselves ' + OWN, 'narrow-again', ('narrow',)))
 
 
 def percentile(values, wanted):
@@ -139,7 +142,46 @@ def append(step, area, summaries):
     return cells.entries(step, area, APPEND)
 
 
-READERS = {'eski-search-mixed-v1': mixed, 'eski-shared-private-retrieval-v1': retrieval, 'eski-baseline-ann-benchmarks-v1': ann}
+def paths_refusal(summary):
+    problems = summary.get('problems') or []
+    if problems or summary.get('exit_code') != 0:
+        return ['the comparison failed its own checks: %s%s' % (problems[0] if problems else 'it did not finish', ' and %d more' % (len(problems) - 1) if len(problems) > 1 else '')]
+    return []
+
+
+def left_out(part, refused, same):
+    if refused:
+        return refused
+    if part.get('wrong_replies'):
+        return ['%d wrong replies' % part['wrong_replies']]
+    return [part['reason']] if part.get('reached') is False else same or []
+
+
+def paths(step, area, summaries):
+    plain, matched = Cells(), {}
+    for summary in summaries:
+        refused = paths_refusal(summary)
+        same = {row['case']: [row['reason']] for row in summary.get('excluded') or []}
+        for row in summary.get('rows') or []:
+            for case, part in sorted((row.get('cases') or {}).items()):
+                reasons = left_out(part, refused, same.get(case))
+                cells = matched.setdefault(part['recall_target'], Cells()) if 'recall_target' in part else plain
+                for quantity, unit, higher, value in (('throughput', 'queries/s', True, number(part['queries_per_s'])),
+                                                      ('server CPU', 'us per query', False, number(part['server_cpu_us_per_query'])),
+                                                      ('p99', 'ms', False, percentile(part.get('latency_us'), 99))):
+                    cells.add(row['variant'], case, quantity, unit, higher, None if reasons or value is None else value / 1000 if quantity == 'p99' else value, reasons)
+                if 'recall_target' in part:
+                    cells.notes[(row['variant'], case)] = '%s returned %.4f of the exact ten at ef %d' % (row['variant'], part['recall'], part['ef'])
+            for case, part in sorted((row.get('builds') or {}).items()):
+                reasons = left_out(part, refused, same.get(case))
+                plain.add(row['variant'], case, 'server CPU', 's', False, None if reasons else number(part['server_cpu_s']), reasons)
+    found = plain.entries(step, area, PATHS)
+    for target, cells in matched.items():
+        found += cells.entries(step, area, PATHS, vectordb=True, target_recall=target)
+    return found
+
+
+READERS = {PATHS_SCHEMA: paths, 'eski-search-mixed-v1': mixed, 'eski-shared-private-retrieval-v1': retrieval, 'eski-baseline-ann-benchmarks-v1': ann}
 
 
 def summaries(source):
@@ -166,6 +208,42 @@ def entries(source, area):
 def shipping(source):
     return [row for (_, schema), values in summaries(source).items() if schema == SHIPPING_SCHEMA for value in values if value.get('timed')
             for row in value.get('medians') or []]
+
+
+def vector_paths(source):
+    rows = []
+    for (step, schema), values in sorted(summaries(source).items(), key=str):
+        for value in values if schema == PATHS_SCHEMA else ():
+            if value.get('timed'):
+                checked = value.get('verification') or {}
+                rows.append(dict(step=step, complete=value.get('complete') is True and not paths_refusal(value), problems=paths_refusal(value) and (value.get('problems') or ['it did not finish']),
+                                 incomplete=value.get('incomplete') or [], comparable=value.get('comparable'), kernels=checked.get('kernels'), received=checked.get('received'),
+                                 cpu_flags=(value.get('processor') or {}).get('flags'), settings=value.get('settings'),
+                                 compared=[] if paths_refusal(value) else value.get('compared') or [], excluded=value.get('excluded') or []))
+    return rows
+
+
+def paths_lines(rows):
+    lines = ['', '## The AVX-512 vector kernels against the kernels without them', '', 'One binary with the setting on, divided by the same binary with it off: the median over the rounds, '
+             'the lowest and the highest. Noise is how far the second run with the setting off moved from the first, the most over the rounds; a difference within it '
+             'says nothing. No other server is compared.']
+    for row in rows:
+        lines += ['', '%s: %s.' % (row['step'], 'complete' if row['complete'] else 'NOT COMPLETE, so it supports no claim')]
+        lines += ['- ' + reason for reason in [*row['problems'], *row['incomplete']]]
+        found = {}
+        for item in row['compared']:
+            found.setdefault(item['case'], {})[item['quantity']] = item
+        if found:
+            lines += ['', '| Case | Kernels | Recall | Throughput | Noise | Server CPU | Noise | p99 | Noise |', '| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |']
+        for case, parts in found.items():
+            first = next(iter(parts.values()))
+            cells = [case, '%s against %s' % tuple(reversed(first['kernels'])), '%.4f at ef %d' % (first['recall'], first['ef']) if 'recall' in first else '']
+            for quantity in ('throughput', 'server CPU', 'p99'):
+                part = parts.get(quantity)
+                cells += ['%.3f (%.3f to %.3f)' % (part['wide_over_narrow'], part['lowest'], part['highest']), '%.1f %%' % (100 * part['narrow_against_itself'])] if part else ['', '']
+            lines.append('| %s |' % ' | '.join(cells))
+        lines += ['', 'Left out of the comparison:'] * bool(row['excluded']) + ['- %s: %s' % (item['case'], item['reason']) for item in row['excluded']]
+    return lines
 
 
 def shown(part):

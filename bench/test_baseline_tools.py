@@ -1110,6 +1110,26 @@ class CalibrationTests(unittest.TestCase):
             self.assertEqual(mounts, sorted([str(base / 'data'), str(base / 'key'), str(base / 'absent')]))
             self.assertEqual((baseline.SERVER_IMAGES, baseline.SERVER_MEMORY), (harness.SERVER_IMAGES, harness.SERVER_MEMORY))
 
+    def test_a_setting_reaches_the_container_even_when_the_caller_already_holds_it(self):
+        for outside in ('on', 'off', None):
+            with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ):
+                os.environ.pop('ESKI_AVX512', None)
+                if outside:
+                    os.environ['ESKI_AVX512'] = outside
+                command = harness.container_command('n', 'sha256:x', Path(folder), [], None, None, {'ESKI_AVX512': 'off'})
+                self.assertEqual([part for flag, part in itertools.pairwise(command) if flag == '-e'], ['ESKI_AVX512=off'])
+
+    def test_the_settings_a_server_holds_are_read_from_docker_or_from_its_start(self):
+        server = harness.Server.__new__(harness.Server)
+        server.image, server.name = 'sha256:x', 'n'
+        with mock.patch.object(harness, 'docker', return_value=mock.Mock(stdout='["PATH=/bin","ESKI_AVX512=off"]\n')) as docker:
+            self.assertEqual([server.received(name) for name in ('ESKI_AVX512', 'ESKI_AVX')], ['off', None])
+            self.assertEqual(docker.call_args[0][0::3], ('inspect', 'n'))
+        with mock.patch.object(harness, 'docker', return_value=mock.Mock(stdout='')):
+            self.assertIsNone(server.received('ESKI_AVX512'))
+        server.image, server.started_with = None, {'ESKI_AVX512': 'on'}
+        self.assertEqual([server.received(name) for name in ('ESKI_AVX512', 'PATH')], ['on', None])
+
 
 class ReferenceExamTests(unittest.TestCase):
     def exam(self, folder, name, *extra):

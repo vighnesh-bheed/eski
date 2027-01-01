@@ -464,6 +464,28 @@ class Pieces(unittest.TestCase):
                 self.assertEqual(state, {'cached': True})
                 self.assertFalse(rented_run.download_state(good)['cached'])
 
+    def test_a_required_kernel_comparison_reaches_the_plan_and_refuses_a_processor_without_the_kernels(self):
+        module = rented_run.load_plan()
+        every = [*module.paths_module().BASE_FLAGS, 'avx512f', 'avx512bw', 'avx512_vnni', 'avx512_vpopcntdq', 'sse2']
+        steps = [{'name': module.PATHS_STEP}]
+        self.assertEqual(rented_run.paths_refusals(module, steps, every), [])
+        for flag in ('avx2', 'avx512f', 'avx512bw', 'avx512_vnni', 'avx512_vpopcntdq'):
+            [found] = rented_run.paths_refusals(module, steps, [name for name in every if name != flag])
+            self.assertIn(f'the processor lacks {flag}, so vector-paths', found)
+        self.assertIn('no step vector-paths', rented_run.paths_refusals(module, [], every)[0])
+        options, defaults = rented_run.parser()
+        self.assertIs(options.parse_args(['run', '--require-vector-paths']).require_vector_paths, True)
+        with tempfile.TemporaryDirectory() as folder:
+            run = Path(folder) / 'run-1'
+            run.mkdir()
+            rented_run.write_json(run / 'summary.json', {'settings': {'require_vector_paths': True}})
+            resumed = options.parse_args(['run', '--resume', str(run)])
+            rented_run.complete_settings(resumed, defaults)
+            self.assertIs(resumed.require_vector_paths, True)
+        for wanted in (None, True):
+            context = rented_run.plan_context(arguments(Path('/srv/x'), require_vector_paths=wanted), Path('/srv/x'), Path('/srv/x/bin'), {}, {}, dict(rented_run.FULL_SIZES))
+            self.assertIs(context['require_vector_paths'], bool(wanted))
+
     def test_call_graphs_without_perf_are_a_finding(self):
         with mock.patch.object(rented_run.shutil, 'which', lambda name: None):
             probe = rented_run.call_graph_probe()

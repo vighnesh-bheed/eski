@@ -14,7 +14,7 @@ sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import exam_metrics as metrics
-from harness import GUARD_DIR, MEMORY_LOG, Server
+from harness import GUARD_DIR, MEMORY_LOG, Server, processor
 
 SCHEMA = 'eski-baseline-step-v1'
 NOT_QUALIFYING = 'rehearsal size on a machine that is not the measurement host; the figures prove the code path and are not read'
@@ -49,15 +49,14 @@ def filesystem(path):
 def host_record(out, server_cpus, client_cpus):
     cpus = sorted(metrics.cpu_set(server_cpus) | metrics.cpu_set(client_cpus)) if server_cpus and client_cpus else []
     policy = metrics.frequency_policy(cpus) if cpus else {}
-    microcode = sorted({line.split(':', 1)[1].strip() for line in (read('/proc/cpuinfo') or '').splitlines() if line.startswith('microcode')})
-    model = next((line.split(':', 1)[1].strip() for line in (read('/proc/cpuinfo') or '').splitlines() if line.startswith('model name')), None)
+    chip = processor()
     memory = {line.split(':')[0]: line.split(':')[1].strip() for line in (read('/proc/meminfo') or '').splitlines()[:3] if ':' in line}
     try:
         stat = os.statvfs(out)
         free = stat.f_bavail * stat.f_frsize
     except OSError:
         free = None
-    return dict(time=time.time(), kernel=platform.release(), cpu_model=model, microcode=microcode, cmdline=read('/proc/cmdline'),
+    return dict(time=time.time(), kernel=platform.release(), cpu_model=chip['model'][0] if chip['model'] else None, microcode=chip['microcode'], cpu_flags=chip['flags'], cmdline=read('/proc/cmdline'),
                 smt=read('/sys/devices/system/cpu/smt/control'), thp=read('/sys/kernel/mm/transparent_hugepage/enabled'),
                 thp_defrag=read('/sys/kernel/mm/transparent_hugepage/defrag'), no_turbo=read('/sys/devices/system/cpu/intel_pstate/no_turbo'),
                 loadavg=read('/proc/loadavg'), memory=memory, output_filesystem=filesystem(out), output_free_bytes=free,

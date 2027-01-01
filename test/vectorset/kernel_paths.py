@@ -1,4 +1,5 @@
 import argparse
+import json
 import os
 from pathlib import Path
 import socket
@@ -9,10 +10,10 @@ import unittest
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / 'bench'))
+sys.path[:0] = [str(ROOT / 'bench'), str(ROOT / 'bench/vectorset')]
 from harness import Server, processor, vector_kernels
+import paths
 
-SETTING = 'ESKI_AVX512'
 BINARY = ROOT / 'bin/eski'
 GROUPS = {'f32,f64': ('avx512f', {'avx512f'}), 'f16,bf16,byte-l2': ('avx512bw', {'avx512f', 'avx512bw'}),
           'byte-dot': ('avx512vnni', {'avx512f', 'avx512bw', 'avx512_vnni'}), 'binary': ('avx512vpopcntdq', {'avx512f', 'avx512_vpopcntdq'})}
@@ -31,9 +32,9 @@ class KernelPaths(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
 
     def named(self, setting):
-        env = {key: value for key, value in os.environ.items() if key != SETTING}
+        env = {key: value for key, value in os.environ.items() if key != paths.SETTING}
         if setting is not None:
-            env[SETTING] = setting
+            env[paths.SETTING] = setting
         folder = Path(self.temporary.name) / ('server-%s' % setting)
         server = Server(BINARY, free_port(), folder, env=env)
         try:
@@ -64,12 +65,21 @@ class KernelPaths(unittest.TestCase):
     def test_an_unknown_value_stops_the_start(self):
         for value in ('', 'no', 'OFF', 'off ', '0'):
             done = subprocess.run([str(BINARY), '--bind', '127.0.0.1', '--port', str(free_port()), '--dir', self.temporary.name, '--save', ''],
-                                  env=dict(os.environ, **{SETTING: value}), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
-            self.assertEqual((done.returncode, done.stderr), (2, 'eski: %s must be on or off\n' % SETTING), repr(value))
+                                  env=dict(os.environ, **{paths.SETTING: value}), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+            self.assertEqual((done.returncode, done.stderr), (2, 'eski: %s must be on or off\n' % paths.SETTING), repr(value))
+
+    def test_replies_and_graphs_are_the_same_with_and_without_them(self):
+        for dim in (7, 45, 96):
+            out = Path(self.temporary.name) / ('compared-%d' % dim)
+            code = paths.run(paths.parsed(['--server', str(BINARY), '--server-cpus', ','.join(map(str, sorted(os.sched_getaffinity(0)))), '--port', str(free_port()),
+                                           '--out', str(out), '--elements', '300', '--dim', str(dim), '--queries', '8', '--verify-only']))
+            summary = json.loads((out / 'summary.json').read_text())
+            self.assertEqual((code, summary['problems']), (0, []))
 
 
 if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description='The kernels that vector distances use: what the server logs, and the setting that leaves AVX-512 out.')
+    parser = argparse.ArgumentParser(description='The kernels that vector distances use: what the server logs, the setting that leaves AVX-512 out, and equal '
+                                                 'replies, scores and graphs with and without it.')
     parser.add_argument('--server', type=Path, default=BINARY)
     args, rest = parser.parse_known_args()
     BINARY = args.server.resolve()

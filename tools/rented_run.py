@@ -58,7 +58,7 @@ VIRTUAL_TIMEOUT = 90
 FUNCTIONAL_ALLOWANCE = 2 * GIB
 FIELDS = ('revision', 'server_cpus', 'client_cpus', 'control_cpus', 'capture', 'observed', 'expected', 'modern_python',
           'llama_python', 'input_sums', 'port_base', 'min_free_gib', 'first_seed', 'seeds', 'steps', 'cycles', 'transactions',
-          'plan_profile', 'rehearsal', 'reference', 'spare_cpus', 'stock_native', 'timing_first', 'candidate', 'earlier')
+          'plan_profile', 'rehearsal', 'reference', 'spare_cpus', 'stock_native', 'timing_first', 'candidate', 'earlier', 'require_vector_paths')
 ORDER = ('builds', 'correctness (functional, virtual, native, the probes)', 'verify outcomes', 'baseline steps', 'summary and bundle')
 TIMING_FIRST_ORDER = ('builds', 'baseline steps', 'correctness (functional, virtual, native, the probes)', 'verify outcomes', 'summary and bundle')
 DURATIONS = 'tools/recorded_durations.json'
@@ -259,6 +259,13 @@ def plan_downloads(module, names=None):
     return checked
 
 
+def paths_refusals(module, steps, flags):
+    if module.PATHS_STEP not in {step['name'] for step in steps}:
+        return [f'--require-vector-paths: this plan has no step {module.PATHS_STEP}']
+    missing = module.paths_module().missing_flags(flags)
+    return [f'--require-vector-paths: the processor lacks {", ".join(missing)}, so {module.PATHS_STEP} cannot compare every AVX-512 kernel'] if missing else []
+
+
 def plan_findings(module, context):
     if not hasattr(module, 'findings'):
         return []
@@ -376,14 +383,16 @@ def mount_of(path):
 
 
 def cpuinfo():
-    models, microcode = set(), set()
+    models, microcode, flags = set(), set(), []
     for line in read_text('/proc/cpuinfo', '').splitlines():
         key, _, value = line.partition(':')
         if key.strip() == 'model name':
             models.add(value.strip())
         elif key.strip() == 'microcode':
             microcode.add(value.strip())
-    return {'model': sorted(models), 'microcode': sorted(microcode)}
+        elif key.strip() == 'flags':
+            flags.append(set(value.split()))
+    return {'model': sorted(models), 'microcode': sorted(microcode), 'flags': sorted(set.intersection(*flags)) if flags else []}
 
 
 def meminfo():
@@ -475,7 +484,7 @@ def plan_context(args, out, binaries, images, limits, sizes):
             'limits': dict(limits), 'python': list(PYTHON),
             'seeds': {'first': sizes['first_seed'], 'count': sizes['seeds'], 'steps': sizes['steps']},
             'reference': [str(path) for path in references(args)], 'spare_cpus': getattr(args, 'spare_cpus', None) or '',
-            'stock_native': bool(getattr(args, 'stock_native', False)),
+            'stock_native': bool(getattr(args, 'stock_native', False)), 'require_vector_paths': bool(getattr(args, 'require_vector_paths', False)),
             'candidate': str(getattr(args, 'candidate', None) or ''), 'earlier': earlier_engines(args)}
 
 
@@ -685,6 +694,8 @@ def preflight(args):
             ready['plan_findings'] += vectordb_findings()
         if any(step['name'] == ANN_STEP for step in steps):
             ready['plan_findings'] += ann_findings()
+        if getattr(args, 'require_vector_paths', None):
+            ready['timing_refusals'] += paths_refusals(module, steps, (ready['host'].get('cpu') or {}).get('flags') or [])
         traces = [step['name'] for step in steps if step['area'] == 'trace']
         if traces:
             ready['call_graphs'] = call_graph_probe()
@@ -1645,6 +1656,9 @@ def parser():
     result.add_argument('--earlier', type=earlier_engine, action='append', metavar='NAME=DIR',
                         help='an engine of an earlier commit, written by tools/earlier_engine.sh, that the steps comparing before and after a '
                              'change measure as well; search-workers is the engine for the mixed searches and scoped-log the one for the change log')
+    result.add_argument('--require-vector-paths', action='store_const', const=True,
+                        help='the vector-paths step must be a complete comparison of every AVX-512 kernel: preflight refuses a processor without them, '
+                             'and the step fails when a round, a case, a valid measurement or the recall target is missing')
     result.add_argument('--only', type=names, help='comma-separated baseline steps or areas to run')
     result.add_argument('--skip', type=names, help='comma-separated baseline steps or areas to leave out')
     result.add_argument('--allow-unqualified', action='store_true',

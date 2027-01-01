@@ -275,7 +275,7 @@ def server_image(binary):
     raise SystemExit('no image result named in %s holds the binary %s (%s)' % (SERVER_IMAGES, binary, wanted))
 
 
-def container_command(name, image, folder, args, cpus=None, env=None):
+def container_command(name, image, folder, args, cpus=None, env=None, settings=None):
     command = ['docker', 'run', '--pull=never', '--name', name, '--network', 'host', '--user', '%d:%d' % (os.getuid(), os.getgid())]
     if cpus:
         command += ['--cpuset-cpus', str(cpus)]
@@ -288,13 +288,15 @@ def container_command(name, image, folder, args, cpus=None, env=None):
     for path in sorted(mounts):
         command += ['-v', '%s:%s%s' % (path, path, option)]
     for key, value in sorted((env or {}).items()):
-        if os.environ.get(key) != value:
+        if os.environ.get(key) != value and key not in (settings or {}):
             command += ['-e', '%s=%s' % (key, value)]
+    for key, value in sorted((settings or {}).items()):
+        command += ['-e', '%s=%s' % (key, value)]
     return command + [image] + args
 
 
 class Server:
-    def __init__(self, binary, port, workdir, args=(), cpus=None, env=None):
+    def __init__(self, binary, port, workdir, args=(), cpus=None, env=None, settings=None):
         self.binary = str(Path(binary).resolve())
         self.port = port
         self.image = server_image(self.binary)
@@ -306,10 +308,12 @@ class Server:
         argv = ['--bind', '127.0.0.1', '--port', str(port), '--dir', str(self.dir), '--save', '', '--appendonly', 'no',
                 '--memcached-port', '0'] + [str(a) for a in args]
         if self.image:
-            argv = container_command(self.name, self.image, self.dir, argv, cpus, env)
+            argv = container_command(self.name, self.image, self.dir, argv, cpus, env, settings)
             guard_add('container', self.name, self.name + '\n')
         else:
             argv = (['taskset', '-c', str(cpus)] if cpus else []) + [self.binary] + argv
+            env = dict(os.environ if env is None else env, **(settings or {}))
+            self.started_with = env
         self.log_path = self.dir / 'server.log'
         self.log = open(self.log_path, 'ab')
         self.proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=self.log, stderr=subprocess.STDOUT, env=None if self.image else env,
@@ -339,6 +343,12 @@ class Server:
     def conn(self, timeout=120):
         return Conn(self.port, timeout)
 
+    def received(self, name):
+        if self.image:
+            rows = json.loads(docker('inspect', '--format', '{{json .Config.Env}}', self.name).stdout or 'null') or []
+            return next((value for key, _, value in (row.partition('=') for row in rows) if key == name), None)
+        return self.started_with.get(name)
+
     def fatal_lines(self):
         text = self.log_path.read_text(errors='replace')
         return [line for line in text.splitlines() if 'fatal' in line.lower() or 'panic' in line.lower() or 'AddressSanitizer' in line]
@@ -366,7 +376,7 @@ class Server:
         if self.proc.poll() is None:
             if os.environ.get(MEMORY_LOG) and self.pid:
                 held = dict(container=self.name, image=self.image, cgroup=cgroup_memory(self.pid)) if self.image else {}
-                record_memory('eski', self.port, self.pid, dict(binary=self.binary, directory=str(self.dir), **held))
+                record_memory('eski', self.port, self.pid, dict(binary=self.binary, directory=str(self.dir), vector_kernels=vector_kernels(self.log_path), **held))
             self.signal(signal.SIGTERM)
             try:
                 self.proc.wait(timeout=30)
