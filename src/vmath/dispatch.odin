@@ -18,6 +18,20 @@ Extension :: enum u8 {
 
 Extensions :: bit_set[Extension; u8]
 
+Kernel_Group :: enum u8 {
+	Float,
+	Narrow,
+	Dot,
+	Hamming,
+}
+
+GROUP_EXTENSIONS :: [Kernel_Group]Extensions {
+	.Float   = {.Avx512f},
+	.Narrow  = {.Avx512f, .Avx512bw},
+	.Dot     = {.Avx512f, .Avx512bw, .Avx512_Vnni},
+	.Hamming = {.Avx512f, .Avx512_Vpopcntdq},
+}
+
 Cpu :: struct {
 	avx:              bool,
 	avx2:             bool,
@@ -168,6 +182,40 @@ extensions_supported :: proc "contextless" (cpu: Cpu) -> (extensions: Extensions
 	return
 }
 
+group_is_wide :: proc "contextless" (group: Kernel_Group, level: Level, extensions: Extensions) -> bool {
+	if level == .Base || group == .Dot && level == .Avx_Vnni_Int8 {
+		return false
+	}
+	needs := GROUP_EXTENSIONS
+	return needs[group] <= extensions
+}
+
+group_path :: proc "contextless" (group: Kernel_Group, level: Level, extensions: Extensions) -> string {
+	if group_is_wide(group, level, extensions) {
+		switch group {
+		case .Float:
+			return "avx512f"
+		case .Narrow:
+			return "avx512bw"
+		case .Dot:
+			return "avx512vnni"
+		case .Hamming:
+			return "avx512vpopcntdq"
+		}
+	}
+	switch level {
+	case .Base:
+		return "base"
+	case .Avx2:
+		return "avx2"
+	case .Avx_Vnni:
+		return "avxvnni" if group == .Dot else "avx2"
+	case .Avx_Vnni_Int8:
+		return "avxvnniint8" if group == .Dot else "avx2"
+	}
+	return ""
+}
+
 kernel_set :: proc "contextless" (level: Level, extensions := Extensions{}) -> (k: Kernel_Set) {
 	base_kernels(&k)
 	when ODIN_ARCH == .amd64 {
@@ -179,6 +227,18 @@ kernel_set :: proc "contextless" (level: Level, extensions := Extensions{}) -> (
 		}
 		if level == .Avx_Vnni_Int8 {
 			vnni_int8_kernels(&k)
+		}
+		if group_is_wide(.Float, level, extensions) {
+			avx512_float_kernels(&k)
+		}
+		if group_is_wide(.Narrow, level, extensions) {
+			avx512_narrow_kernels(&k)
+		}
+		if group_is_wide(.Dot, level, extensions) {
+			avx512_dot_kernels(&k)
+		}
+		if group_is_wide(.Hamming, level, extensions) {
+			avx512_hamming_kernels(&k)
 		}
 	}
 	when WIDE_SUMS {

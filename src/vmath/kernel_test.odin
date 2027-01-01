@@ -19,6 +19,9 @@ exact_f32_kernels :: proc() -> []F32_Kernel {
 		if level_supported(.Avx2, cpu_detect()) {
 			append(&out, F32_Kernel{"exact_avx2", dot_f32_exact_avx2})
 		}
+		if extensions_supported(cpu_detect()) >= {.Avx512f} {
+			append(&out, F32_Kernel{"exact_avx512", dot_f32_exact_avx512})
+		}
 	}
 	return out[:]
 }
@@ -29,6 +32,9 @@ fast_f32_kernels :: proc() -> []F32_Kernel {
 	when ODIN_ARCH == .amd64 {
 		if level_supported(.Avx2, cpu_detect()) {
 			append(&out, F32_Kernel{"fast_avx2", dot_f32_fast_avx2})
+		}
+		if extensions_supported(cpu_detect()) >= {.Avx512f} {
+			append(&out, F32_Kernel{"fast_avx512", dot_f32_fast_avx512})
 		}
 	}
 	return out[:]
@@ -48,6 +54,9 @@ i8_kernels :: proc() -> []Dot_I8_Proc {
 		if level_supported(.Avx_Vnni_Int8, cpu) {
 			append(&out, dot_i8_vnni_int8)
 		}
+		if extensions_supported(cpu) >= {.Avx512f, .Avx512bw, .Avx512_Vnni} {
+			append(&out, dot_i8_avx512)
+		}
 	}
 	return out[:]
 }
@@ -66,6 +75,9 @@ u8_kernels :: proc() -> []Dot_U8_Proc {
 		if level_supported(.Avx_Vnni_Int8, cpu) {
 			append(&out, dot_u8_vnni_int8)
 		}
+		if extensions_supported(cpu) >= {.Avx512f, .Avx512bw, .Avx512_Vnni} {
+			append(&out, dot_u8_avx512)
+		}
 	}
 	return out[:]
 }
@@ -76,6 +88,9 @@ hamming_kernels :: proc() -> []Hamming_Proc {
 	when ODIN_ARCH == .amd64 {
 		if level_supported(.Avx2, cpu_detect()) {
 			append(&out, hamming_avx2)
+		}
+		if extensions_supported(cpu_detect()) >= {.Avx512f, .Avx512_Vpopcntdq} {
+			append(&out, hamming_avx512)
 		}
 	}
 	return out[:]

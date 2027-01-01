@@ -285,6 +285,18 @@ bench_dots :: proc(b: ^strings.Builder, r: ^Rng) {
 			append(&list, Bench_Kernel{name = "int8 vnni-int8", elem = .Int8, i8 = dot_i8_vnni_int8})
 			append(&list, Bench_Kernel{name = "u8 vnni-int8", elem = .U8, u8 = dot_u8_vnni_int8})
 		}
+		extensions := extensions_supported(cpu)
+		if extensions >= {.Avx512f} {
+			append(&list, Bench_Kernel{name = "f32 exact avx512", elem = .F32, f32 = dot_f32_exact_avx512})
+			append(&list, Bench_Kernel{name = "f32 fast avx512", elem = .F32, f32 = dot_f32_fast_avx512})
+		}
+		if extensions >= {.Avx512f, .Avx512bw, .Avx512_Vnni} {
+			append(&list, Bench_Kernel{name = "int8 avx512", elem = .Int8, i8 = dot_i8_avx512})
+			append(&list, Bench_Kernel{name = "u8 avx512", elem = .U8, u8 = dot_u8_avx512})
+		}
+		if extensions >= {.Avx512f, .Avx512_Vpopcntdq} {
+			append(&list, Bench_Kernel{name = "bin avx512", elem = .Bin, bin = hamming_avx512})
+		}
 	}
 	bench_header(b, fmt.tprintf("\nns per dot product, vectors resident in L1, kernels %v", kernels_in_use()))
 	for k in list {
