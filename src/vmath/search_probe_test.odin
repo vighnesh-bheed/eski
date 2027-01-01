@@ -274,22 +274,13 @@ search_probe_run :: proc(t: ^testing.T, table: []Search_Case) -> (cases: int, ro
 	return
 }
 
-search_probe_levels :: proc() -> []Level {
-	out := make([dynamic]Level, context.temp_allocator)
-	cpu := cpu_detect()
-	for level in Level {
-		if level_supported(level, cpu) {
-			append(&out, level)
-		}
-	}
-	return out[:]
-}
-
 search_probe_all_levels :: proc(t: ^testing.T, table: []Search_Case) -> (cases: int, rows: int) {
-	saved := kernels.level
-	defer use_level(saved)
-	for level in search_probe_levels() {
-		use_level(level)
+	saved := kernels_in_use()
+	defer use_choice(saved)
+	choices := test_choices()
+	defer delete(choices)
+	for choice in choices {
+		use_choice(choice)
 		cases, rows = search_probe_run(t, table)
 		free_all(context.temp_allocator)
 	}

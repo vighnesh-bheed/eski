@@ -285,7 +285,7 @@ bench_flatindex :: proc(t: ^testing.T) {
 	if !bench_enabled() {
 		return
 	}
-	log.infof("kernel level %v", vmath.search_kernels.level)
+	log.infof("kernels %v", kernels_in_use())
 	bench_footprint()
 	bench_topk()
 	bench_filtered()

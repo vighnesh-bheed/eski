@@ -9,16 +9,41 @@ Level :: enum u8 {
 	Avx_Vnni_Int8,
 }
 
-Cpu :: struct {
-	avx:            bool,
-	avx2:           bool,
-	fma:            bool,
-	popcnt:         bool,
-	f16c:           bool,
-	avx_vnni:       bool,
-	avx_vnni_int8:  bool,
-	avx_ne_convert: bool,
+Extension :: enum u8 {
+	Avx512f,
+	Avx512bw,
+	Avx512_Vnni,
+	Avx512_Vpopcntdq,
 }
+
+Extensions :: bit_set[Extension; u8]
+
+Cpu :: struct {
+	avx:              bool,
+	avx2:             bool,
+	fma:              bool,
+	popcnt:           bool,
+	f16c:             bool,
+	avx_vnni:         bool,
+	avx_vnni_int8:    bool,
+	avx_ne_convert:   bool,
+	avx512f:          bool,
+	avx512bw:         bool,
+	avx512_vnni:      bool,
+	avx512_vpopcntdq: bool,
+}
+
+Cpu_Words :: struct {
+	ecx1:  u32,
+	xcr0:  u32,
+	ebx7:  u32,
+	ecx7:  u32,
+	eax71: u32,
+	edx71: u32,
+}
+
+XCR0_AVX :: u32(0x06)
+XCR0_AVX512 :: u32(0xE6)
 
 Distance_Proc :: #type proc "contextless" (a: [^]u8, aux_a: f32, b: [^]u8, aux_b: f32, dim: int) -> f32
 Score_Proc :: #type proc "contextless" (a: [^]u8, aux_a: f32, b: [^]u8, aux_b: f32, dim: int) -> f64
@@ -40,6 +65,7 @@ Kernels :: struct {
 	dot_u8:        Dot_U8_Proc,
 	hamming:       Hamming_Proc,
 	level:         Level,
+	extensions:    Extensions,
 	family:        Family,
 }
 
@@ -49,36 +75,51 @@ kernels: Kernels
 search_kernels: Kernels
 BASE_KERNELS: Kernels
 
-cpu_detect :: proc "contextless" () -> (cpu: Cpu) {
+cpu_read :: proc "contextless" () -> (w: Cpu_Words) {
 	when ODIN_ARCH == .amd64 {
 		top, _, _, _ := intrinsics.x86_cpuid(0, 0)
 		if top < 1 {
 			return
 		}
-		_, _, ecx1, _ := intrinsics.x86_cpuid(1, 0)
-		cpu.popcnt = ecx1 & (1 << 23) != 0
-		if ecx1 & (1 << 27) == 0 || ecx1 & (1 << 28) == 0 {
-			return
+		_, _, w.ecx1, _ = intrinsics.x86_cpuid(1, 0)
+		if w.ecx1 & (1 << 27) != 0 {
+			w.xcr0, _ = intrinsics.x86_xgetbv(0)
 		}
-		xcr0, _ := intrinsics.x86_xgetbv(0)
-		if xcr0 & 6 != 6 {
-			return
-		}
-		cpu.avx = true
-		cpu.fma = ecx1 & (1 << 12) != 0
-		cpu.f16c = ecx1 & (1 << 29) != 0
 		if top >= 7 {
-			sub, ebx7, _, _ := intrinsics.x86_cpuid(7, 0)
-			cpu.avx2 = ebx7 & (1 << 5) != 0
+			sub: u32
+			sub, w.ebx7, w.ecx7, _ = intrinsics.x86_cpuid(7, 0)
 			if sub >= 1 {
-				eax71, _, _, edx71 := intrinsics.x86_cpuid(7, 1)
-				cpu.avx_vnni = eax71 & (1 << 4) != 0
-				cpu.avx_vnni_int8 = edx71 & (1 << 4) != 0
-				cpu.avx_ne_convert = edx71 & (1 << 5) != 0
+				w.eax71, _, _, w.edx71 = intrinsics.x86_cpuid(7, 1)
 			}
 		}
 	}
 	return
+}
+
+cpu_decode :: proc "contextless" (w: Cpu_Words) -> (cpu: Cpu) {
+	cpu.popcnt = w.ecx1 & (1 << 23) != 0
+	if w.ecx1 & (1 << 27) == 0 || w.ecx1 & (1 << 28) == 0 || w.xcr0 & XCR0_AVX != XCR0_AVX {
+		return
+	}
+	cpu.avx = true
+	cpu.fma = w.ecx1 & (1 << 12) != 0
+	cpu.f16c = w.ecx1 & (1 << 29) != 0
+	cpu.avx2 = w.ebx7 & (1 << 5) != 0
+	cpu.avx_vnni = w.eax71 & (1 << 4) != 0
+	cpu.avx_vnni_int8 = w.edx71 & (1 << 4) != 0
+	cpu.avx_ne_convert = w.edx71 & (1 << 5) != 0
+	if w.xcr0 & XCR0_AVX512 != XCR0_AVX512 {
+		return
+	}
+	cpu.avx512f = w.ebx7 & (1 << 16) != 0
+	cpu.avx512bw = w.ebx7 & (1 << 30) != 0
+	cpu.avx512_vnni = w.ecx7 & (1 << 11) != 0
+	cpu.avx512_vpopcntdq = w.ecx7 & (1 << 14) != 0
+	return
+}
+
+cpu_detect :: proc "contextless" () -> Cpu {
+	return cpu_decode(cpu_read())
 }
 
 level_supported :: proc "contextless" (level: Level, cpu: Cpu) -> bool {
@@ -110,7 +151,24 @@ best_level :: proc "contextless" (cpu: Cpu) -> Level {
 	return .Base
 }
 
-kernel_set :: proc "contextless" (level: Level) -> (k: Kernel_Set) {
+extensions_supported :: proc "contextless" (cpu: Cpu) -> (extensions: Extensions) {
+	if !level_supported(.Avx2, cpu) || !cpu.avx512f {
+		return
+	}
+	extensions = {.Avx512f}
+	if cpu.avx512bw {
+		extensions += {.Avx512bw}
+	}
+	if cpu.avx512_vnni {
+		extensions += {.Avx512_Vnni}
+	}
+	if cpu.avx512_vpopcntdq {
+		extensions += {.Avx512_Vpopcntdq}
+	}
+	return
+}
+
+kernel_set :: proc "contextless" (level: Level, extensions := Extensions{}) -> (k: Kernel_Set) {
 	base_kernels(&k)
 	when ODIN_ARCH == .amd64 {
 		if level >= .Avx2 {
@@ -128,13 +186,14 @@ kernel_set :: proc "contextless" (level: Level) -> (k: Kernel_Set) {
 	}
 	for family in Family {
 		k[family].level = level
+		k[family].extensions = extensions
 		k[family].family = family
 	}
 	return
 }
 
-kernels_for :: proc "contextless" (level: Level, family := Family.Vector_Set) -> Kernels {
-	set := kernel_set(level)
+kernels_for :: proc "contextless" (level: Level, family := Family.Vector_Set, extensions := Extensions{}) -> Kernels {
+	set := kernel_set(level, extensions)
 	return set[family]
 }
 
@@ -142,22 +201,24 @@ family_kernels :: proc "contextless" (family: Family) -> ^Kernels {
 	return &search_kernels if family == .Search else &kernels
 }
 
-use_level :: proc "contextless" (level: Level) {
-	set := kernel_set(level)
+use_level :: proc "contextless" (level: Level, extensions: Extensions) {
+	set := kernel_set(level, extensions)
 	kernels = set[.Vector_Set]
 	search_kernels = set[.Search]
 }
 
-select_kernels :: proc "contextless" (level: Level) -> bool {
-	if !level_supported(level, cpu_detect()) {
+select_kernels :: proc "contextless" (level: Level, extensions: Extensions) -> bool {
+	cpu := cpu_detect()
+	if !level_supported(level, cpu) || !(extensions <= extensions_supported(cpu)) {
 		return false
 	}
-	use_level(level)
+	use_level(level, extensions)
 	return true
 }
 
 @(init)
 init_kernels :: proc "contextless" () {
 	BASE_KERNELS = kernels_for(.Base)
-	use_level(best_level(cpu_detect()))
+	cpu := cpu_detect()
+	use_level(best_level(cpu), extensions_supported(cpu))
 }

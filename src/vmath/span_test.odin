@@ -10,18 +10,15 @@ SPAN_ROWS :: 97
 span_gives_the_kernel_distance_for_every_vector_it_passes :: proc(t: ^testing.T) {
 	r: Rng
 	rng_seed(&r, 4711)
-	cpu := cpu_detect()
-	checked, passed, levels := 0, 0, 0
-	for level in Level {
-		if !level_supported(level, cpu) {
-			continue
-		}
-		levels += 1
-		set := kernel_set(level)
+	checked, passed := 0, 0
+	choices := test_choices()
+	defer delete(choices)
+	for choice in choices {
+		set := kernel_set(choice.level, choice.extensions)
 		for metric in Metric {
 			span := set[.Search].span[.F32][metric]
 			kernel := set[.Search].distance[.F32][metric]
-			if !testing.expectf(t, span != nil, "%v %v has no span", level, metric) {
+			if !testing.expectf(t, span != nil, "%v %v has no span", choice, metric) {
 				continue
 			}
 			for dim in TEST_DIMS {
@@ -73,13 +70,13 @@ span_gives_the_kernel_distance_for_every_vector_it_passes :: proc(t: ^testing.T)
 						if want[i] > limit {
 							continue
 						}
-						if !testing.expectf(t, at < n && int(picks[at]) == i, "%v %v dim %d limit %v: row %d is missing", level, metric, dim, limit, i) {
+						if !testing.expectf(t, at < n && int(picks[at]) == i, "%v %v dim %d limit %v: row %d is missing", choice, metric, dim, limit, i) {
 							break
 						}
-						testing.expectf(t, transmute(u32)dists[at] == transmute(u32)want[i], "%v %v dim %d row %d: span %v, kernel %v", level, metric, dim, i, dists[at], want[i])
+						testing.expectf(t, transmute(u32)dists[at] == transmute(u32)want[i], "%v %v dim %d row %d: span %v, kernel %v", choice, metric, dim, i, dists[at], want[i])
 						at += 1
 					}
-					testing.expectf(t, at == n, "%v %v dim %d limit %v: %d rows passed, %d expected", level, metric, dim, limit, n, at)
+					testing.expectf(t, at == n, "%v %v dim %d limit %v: %d rows passed, %d expected", choice, metric, dim, limit, n, at)
 					checked += SPAN_ROWS
 					passed += n
 				}
@@ -97,7 +94,7 @@ span_gives_the_kernel_distance_for_every_vector_it_passes :: proc(t: ^testing.T)
 			}
 		}
 	}
-	log.infof("%d levels: %d span distances against the kernel, %d passed a limit", levels, checked, passed)
+	log.infof("%d kernel choices: %d span distances against the kernel, %d passed a limit", len(choices), checked, passed)
 	testing.expect(t, checked > 0 && passed > 0 && passed < checked)
 }
 

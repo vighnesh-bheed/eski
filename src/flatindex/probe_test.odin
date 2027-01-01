@@ -249,13 +249,15 @@ probe_table_header :: proc(t: ^testing.T) {
 
 @(test)
 probe_knn_matches_reference :: proc(t: ^testing.T) {
-	saved := vmath.search_kernels.level
-	defer vmath.use_level(saved)
-	for level in supported_levels() {
-		vmath.use_level(level)
+	saved := kernels_in_use()
+	defer use_choice(saved)
+	choices := supported_choices()
+	defer delete(choices)
+	for choice in choices {
+		use_choice(choice)
 		cases, rows, exact, ordered := probe_run(t)
 		testing.expect_value(t, cases, len(PROBE_CASES))
-		log.infof("level %v: %d recorded cases, %d rows, %d exact doubles, %d cases in recorded order", level, cases, rows, exact, ordered)
+		log.infof("%v: %d recorded cases, %d rows, %d exact doubles, %d cases in recorded order", choice, cases, rows, exact, ordered)
 	}
 }
 
@@ -321,10 +323,12 @@ remainder_of :: proc(d: f64) -> f64 {
 
 @(test)
 probe_contract_distances :: proc(t: ^testing.T) {
-	saved := vmath.search_kernels.level
-	defer vmath.use_level(saved)
-	for level in supported_levels() {
-		vmath.use_level(level)
+	saved := kernels_in_use()
+	defer use_choice(saved)
+	choices := supported_choices()
+	defer delete(choices)
+	for choice in choices {
+		use_choice(choice)
 		rows := 0
 		remainders := 0
 		ordered := 0
@@ -358,10 +362,10 @@ probe_contract_distances :: proc(t: ^testing.T) {
 						}
 					}
 				}
-				testing.expectf(t, found, "%s %v row %d: doc %d out of place", s.name, level, i, doc)
-				testing.expectf(t, digits_match(f[1], h.dist), "%s %v %v %v dim %d doc %d: recorded %s, computed %v", s.name, level, s.elem, s.metric, s.dim, doc, f[1], h.dist)
+				testing.expectf(t, found, "%s %v row %d: doc %d out of place", s.name, choice, i, doc)
+				testing.expectf(t, digits_match(f[1], h.dist), "%s %v %v %v dim %d doc %d: recorded %s, computed %v", s.name, choice, s.elem, s.metric, s.dim, doc, f[1], h.dist)
 				if finite(h.dist) && len(f) > 2 && f[2] != "" {
-					testing.expectf(t, digits_match(f[2], remainder_of(h.dist)), "%s %v %v %v dim %d doc %d: recorded remainder %s, computed %v", s.name, level, s.elem, s.metric, s.dim, doc, f[2], remainder_of(h.dist))
+					testing.expectf(t, digits_match(f[2], remainder_of(h.dist)), "%s %v %v %v dim %d doc %d: recorded remainder %s, computed %v", s.name, choice, s.elem, s.metric, s.dim, doc, f[2], remainder_of(h.dist))
 					remainders += 1
 				}
 				rows += 1
@@ -372,7 +376,7 @@ probe_contract_distances :: proc(t: ^testing.T) {
 			destroy(&ix)
 			free_all(context.temp_allocator)
 		}
-		log.infof("contract probe at %v: %d indexes, %d rows, %d remainders, %d in recorded order", level, len(CONTRACT_SETS), rows, remainders, ordered)
+		log.infof("contract probe at %v: %d indexes, %d rows, %d remainders, %d in recorded order", choice, len(CONTRACT_SETS), rows, remainders, ordered)
 		testing.expect_value(t, rows, 372)
 	}
 }

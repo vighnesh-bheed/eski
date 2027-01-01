@@ -199,13 +199,15 @@ search_random_blob :: proc(r: ^Rng, elem: Elem, dim: int, wide: bool) -> []u8 {
 
 @(test)
 search_kernels_match_scalar_reference :: proc(t: ^testing.T) {
-	saved := kernels.level
-	defer use_level(saved)
+	saved := kernels_in_use()
+	defer use_choice(saved)
 	r: Rng
 	rng_seed(&r, 61)
 	checked := 0
-	for level in search_probe_levels() {
-		use_level(level)
+	choices := test_choices()
+	defer delete(choices)
+	for choice in choices {
+		use_choice(choice)
 		for elem in SEARCH_ELEMS {
 			for metric in Metric {
 				for dim in SEARCH_TEST_DIMS {
@@ -221,9 +223,9 @@ search_kernels_match_scalar_reference :: proc(t: ^testing.T) {
 					for slot in 0 ..< u32(8) {
 						got := arena_query_score(&a, q, slot)
 						want := search_ref(elem, metric, q.data[:a.stride], q.aux, arena_bytes(&a, slot), arena_aux(&a, slot))
-						testing.expectf(t, transmute(u64)got == transmute(u64)want, "%v %v %v dim %d slot %d: %v against %v", level, elem, metric, dim, slot, got, want)
+						testing.expectf(t, transmute(u64)got == transmute(u64)want, "%v %v %v dim %d slot %d: %v against %v", choice, elem, metric, dim, slot, got, want)
 						d := arena_query_distance(&a, q, slot)
-						testing.expectf(t, transmute(u32)d == transmute(u32)f32(want), "%v %v %v dim %d distance %v against %v", level, elem, metric, dim, d, want)
+						testing.expectf(t, transmute(u32)d == transmute(u32)f32(want), "%v %v %v dim %d distance %v against %v", choice, elem, metric, dim, d, want)
 						checked += 1
 					}
 					arena_destroy(&a)

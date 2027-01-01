@@ -8,7 +8,7 @@
   "src/vmath/kernel_base.odin": "e2baf943d05c07e393f174fe447f2f84ac7ec00a9761dd3fb88a610cb402aec1",
   "src/vmath/kernel_avx2.odin": "97f68d0266d61490088b005dbcf227bd4401a3aa5b1a09e9d5b9e14f8993cf15",
   "src/vmath/kernel_vnni.odin": "e29266157d9ddbcaea633c2265a4e11e9904c8e19bfbb2fe99af1b432aee2dcb",
-  "src/vmath/dispatch.odin": "a35f61c04e8d6f9a945fb4dcd7479c2bd968727adafbf5f4966be2ff0f258492",
+  "src/vmath/dispatch.odin": "d3fb8578fd55c3ea3a90b4fce62eaf816ac108048cf1f78f2962c0ae556e635a",
   "src/hnsw/heap.odin": "c6e30aeceb58b6e4d6beb54c6c8595f7e26114ef5905bd3e144470f53e87259d",
   "src/hnsw/visited.odin": "adea61082b6b7be1906e1a93f47e6fd13834d0e4611afb7acb0dbdcff3b2a62f",
   "src/hnsw/insert.odin": "8fe39f549e765bf91cbf2dcc49c90f06fa66c8bb19ce45ac058d645797671f30",

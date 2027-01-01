@@ -170,19 +170,21 @@ knn_matches_brute_force :: proc(t: ^testing.T) {
 
 @(test)
 knn_on_every_kernel_level :: proc(t: ^testing.T) {
-	saved := vmath.search_kernels.level
-	defer vmath.use_level(saved)
-	for level in supported_levels() {
-		vmath.use_level(level)
+	saved := kernels_in_use()
+	defer use_choice(saved)
+	choices := supported_choices()
+	defer delete(choices)
+	for choice in choices {
+		use_choice(choice)
 		for elem in ALL_ELEMS {
 			for metric in ALL_METRICS {
 				spec := spec_default(elem, metric, 40)
 				spec.block_size = 32
 				c: Corpus
-				corpus_build(t, &c, spec, 120, u64(level) * 7 + u64(elem) * 3 + u64(metric), true, true)
+				corpus_build(t, &c, spec, 120, u64(choice.level) * 7 + u64(elem) * 3 + u64(metric), true, true)
 				r: vmath.Rng
 				vmath.rng_seed(&r, 5)
-				check_queries(t, &c, &r, fmt.tprintf("%v %v %v", level, elem, metric), 3)
+				check_queries(t, &c, &r, fmt.tprintf("%v %v %v", choice, elem, metric), 3)
 				corpus_destroy(&c)
 				free_all(context.temp_allocator)
 			}

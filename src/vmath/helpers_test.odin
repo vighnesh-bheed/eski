@@ -9,6 +9,40 @@ Named_Vector :: struct {
 	values: []string,
 }
 
+Choice :: struct {
+	level:      Level,
+	extensions: Extensions,
+}
+
+ALL_EXTENSIONS :: Extensions{.Avx512f, .Avx512bw, .Avx512_Vnni, .Avx512_Vpopcntdq}
+
+EXTENSION_STEPS :: [?]Extensions{{}, {.Avx512f}, {.Avx512f, .Avx512bw}, {.Avx512f, .Avx512bw, .Avx512_Vnni}, {.Avx512f, .Avx512_Vpopcntdq}, ALL_EXTENSIONS}
+
+test_choices :: proc(allocator := context.allocator) -> []Choice {
+	out := make([dynamic]Choice, 0, len(Level) * len(EXTENSION_STEPS), allocator)
+	cpu := cpu_detect()
+	has := extensions_supported(cpu)
+	for level in Level {
+		if !level_supported(level, cpu) {
+			continue
+		}
+		for extensions in EXTENSION_STEPS {
+			if extensions == {} || level != .Base && extensions <= has {
+				append(&out, Choice{level, extensions})
+			}
+		}
+	}
+	return out[:]
+}
+
+kernels_in_use :: proc() -> Choice {
+	return {kernels.level, kernels.extensions}
+}
+
+use_choice :: proc(choice: Choice) {
+	use_level(choice.level, choice.extensions)
+}
+
 resp_line :: proc(s: string) -> (line: string, rest: string, ok: bool) {
 	i := strings.index(s, "\r\n")
 	if i < 0 {
