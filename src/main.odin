@@ -40,6 +40,10 @@ main :: proc() {
 		config_load_file(filename, from_stdin, options)
 	}
 	config_startup()
+	if !vector_kernels_startup() {
+		write_fd(2, "eski: " + VECTOR_KERNELS_SETTING + " must be on or off\n")
+		linux.exit_group(2)
+	}
 	if mc_port != 0 && mc_port == srv.port {
 		write_fd(2, "eski: the memcached port must differ from the port\n")
 		linux.exit_group(2)

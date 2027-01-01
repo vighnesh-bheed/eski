@@ -2,6 +2,7 @@ import hashlib
 import itertools
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -16,6 +17,7 @@ SERVER_IMAGES = 'ESKI_BENCH_SERVER_IMAGES'
 SERVER_MEMORY = 'ESKI_BENCH_SERVER_MEMORY'
 INFO_MEMORY_FIELDS = ('used_memory', 'used_memory_rss', 'used_memory_peak', 'used_memory_dataset', 'used_memory_overhead',
                       'mem_fragmentation_ratio', 'allocator_allocated', 'allocator_resident')
+KERNEL_LINE = re.compile(r'eski vector kernels: (.+)$', re.MULTILINE)
 
 
 class ServerError(Exception):
@@ -234,6 +236,28 @@ def port_free(port):
         except OSError:
             return False
     return True
+
+
+def processor(path='/proc/cpuinfo'):
+    found = {'model name': set(), 'microcode': set(), 'flags': set()}
+    try:
+        lines = Path(path).read_text().splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        key, _, value = line.partition(':')
+        if key.strip() in found:
+            found[key.strip()].add(value.strip())
+    flags = [set(value.split()) for value in found['flags']]
+    return dict(model=sorted(found['model name']), microcode=sorted(found['microcode']), flags=sorted(set.intersection(*flags)) if flags else [])
+
+
+def vector_kernels(path):
+    try:
+        found = KERNEL_LINE.findall(Path(path).read_text(errors='replace'))
+    except OSError:
+        found = []
+    return dict(part.partition('=')[::2] for part in found[-1].split()) if found else {}
 
 
 def server_image(binary):
